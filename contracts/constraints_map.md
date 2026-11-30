@@ -38,6 +38,8 @@
 | 模特身着衣服和商品图片一致 | `cover.garment_match` | detect_garment_match + QC 复测 | ✅（2026-10-24 接入：约束真正生效，候选阶段计算 + QC 独立复测） | CLIP→BLOCK / 直方图→WARN / 占位图→跳过 |
 | 人体关键点置信度 | `cover.landmark_visibility_min` | — | ❌ **未实现**（MediaPipe 自带置信度，未额外设阈） | — |
 | 头顶/脚底/身高上限构图约束 | `cover.feet_target_ratio` / `head_floor_ratio` / `head_top_min_ratio` / `person_height_max_ratio` | extract_cover_candidates | ✅（2026-10-24 接线，原为硬编码死值） | — |
+| 抖音竖版封面 3:4 尺寸标准 | `cover.resolution` / `cover.aspect_ratio` | extract_cover_candidates + cover_renderer + QC | ✅ **1080×1440 (3:4)**（2026-11-30 v1.8，与 9:16 视频解耦） | BLOCK |
+| 封面底图非黑屏/非占位校验 | `cover.blank_std_min` / `cover.blank_mean_min` | extract_cover_candidates + QC `_audit_cover_visual_health` | ✅（2026-11-30 v1.8，严禁纯黑/纯灰占位封面） | BLOCK |
 | 水平边距比例 | `cover.horizontal_margin_ratio` | — | ⚠️ **未接线**（1:6:1 语义已由 person_width_ratio 承载） | — |
 
 ## 商品名称（固定视频下方）
@@ -71,6 +73,8 @@
 | :-- | :-- | :-- | :-- | :-- |
 | 填表：有则做，无则使用默认方式 | `job_spec` 字段可选 + 默认值 + 路径校验 | spec_creator + schema 校验 | ✅ | BLOCK |
 | 输出符合要求的 45-65s 视频 | `video.duration_range` | ffprobe + QC | ✅ | BLOCK |
+| 默认播放倍速（1.1~1.2x 提节奏） | `video.playback_speed`（受 `features.yaml` `speech_rate` 控制） | plan_compiler + validate_plan + video_assembler | ✅ **默认 1.15x**（2026-11-30 v1.8，音画字幕与时长同步折算） | BLOCK（总时长区间） |
+| 切点音频防爆音与平滑微淡化 | `slicing_rules.transition_style.micro_afade_sec` | cut_style_rules + video_assembler | ✅ **25ms (`0.025s`)**（2026-11-30 v1.8） | WARN |
 | 竖屏成片 | `video.resolution` | ffprobe + QC | ✅ | BLOCK |
 | 音画/口型同步 | `video.av_sync_error_max_ms` | assemble 双轨 PTS 归零 | ⚠️ **未做QC 抽检**（PTS 归零已保证物理同步，但无独立量化断言；键也未被消费） | — |
 | 音频质量 | `audio.loudness_lufs` / `audio.true_peak_dbtp` | loudness（ebur128） | ✅ | BLOCK |
@@ -116,3 +120,4 @@
 | 2026-10-25 | v1.5 死键修复轮：`zoom_effect.max_zoom` / `mirror_effect.min_occlusion_ratio` 接线（新增 `zoom_effect.zoom`），死键 27 → 25；推镜倍率与镜像覆盖率改为约束驱动 |
 | 2026-10-25 | v1.3 审计基线轮：新增「关联文档」段落，指向 `contracts/requirements.yaml`（43 条既定需求机器可读基线）与 AST 审计引擎；确认 27 个死键并逐条登记（R-X01~R-X10）；补记 `video.av_sync_error_max_ms` 已接线（此前记为未接线） |
 | 2026-10-25 | v1.4 规格全局统一轮：**帧率 30fps → 60fps**（覆盖原决策 4，`video.fps` 与 SKILL.md §5 口径对齐）；**Hook 标题卡统一 720×168**（原 940~980 口径作废），新增 `hook_card` 段（width/height/y_min/y_max/face_top_gap_px），决策网关与 Agent Director 均改为从约束读取 |
+| 2026-11-30 | v1.8 抖音 3:4 封面与连贯倍速升级轮：**封面画布升级为抖音竖版 3:4 (`1080×1440`)**（`cover.resolution` / `cover.aspect_ratio`），与 9:16 视频解耦；新增**零黑屏封面硬门禁**（`cover.blank_std_min` / `cover.blank_mean_min`）与浅景深主体 ROI 清晰度校准；启用默认 **`1.15x` 播放倍速**（`video.playback_speed` / `features.yaml` `speech_rate`）及同源连续口播合并 + **`25ms` 音频微淡化**（`micro_afade_sec: 0.025`） |

@@ -1,7 +1,7 @@
-# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.3)
+# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.4)
 
 一套高确定性、工业级、零口型漂移、零外部视觉 API 费用的**抖音带货短视频 AI Agent 视觉导演剪辑系统与高定封面工具链**。
-聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒** 黄金高转化成片，配套完整防篡改哈希链、视觉联系表审片、成片接缝回看 Critic Loop 与双层质量硬门禁。
+聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒（默认 `1.15x` 干脆节奏 + 同源连续口播无缝合并）** 黄金高转化成片，同步输出 **抖音 `3:4` 标准竖版高定封面（`1080×1440`，零黑屏门禁）**，并配套完整防篡改哈希链、视觉联系表审片、成片接缝与图层回看 Critic Loop、安卓真机防风控素材采集器及双层质量硬门禁。
 
 ---
 
@@ -18,19 +18,26 @@
 
 ---
 
-## V3.3 视觉导演全流程（Universal CLI Pipeline）
+## V3.4 视觉导演全流程（Universal CLI Pipeline）
 
-### 0. 素材配置与商品链接一键抓取（精简 4 步 Windows EXE 向导 / CLI）
+### 0. 素材采集、商品链接一键抓取与任务配置（Windows EXE / CLI / 安卓真机采集器）
 1. 运行根目录 `启动任务配置器.exe`（或 `SpecCreator.exe`）：
    - **① 项目工作区**：选择已有项目（支持 `raw/`、`素材/`、`materials/`、`input/`）或新建项目；
    - **② 素材与商品链接**：直接粘贴抖音/抖店商品链接，点击 **「⚡ 一键解析商品」** 自动抓取商品名称、品牌、款号、品类、事实卖点与高清主图（下载至 `<project_root>/product_ref/`，彻底省去手动填写“商品与标签”步骤；需要微调时可展开折叠区）；勾选原始直播视频；
-   - **③ 剪辑与风格**：确认时长、节奏、字幕与封面策略卡片；
+   - **③ 剪辑与风格**：确认时长、节奏（默认 `1.15x` 倍速，可选 `1.0 / 1.1 / 1.15 / 1.2`）、字幕与封面策略卡片；
    - **④ 生成任务与交付**：点击 **「📋 生成任务并交给 Agent」**，一键复制任务指令交给本地多模态 Agent（AGY / Codex / Claude Code）。
 2. 或直接通过 CLI 一键从链接生成 `job_spec.json`：
 ```bash
 python -m src.cli fetch-product --url "<抖音商品链接>" --project "<项目目录>" --spec-out "<job_spec.json输出路径>"
 ```
-> 仅读取公开商品基础信息与主图，绝不绕过登录墙或验证码；遇到风控拦截会明确上报 `BLOCKED`。
+3. **可选：安卓真机「久一坊」防风控素材采集器**（纯外部 Wi-Fi/USB ADB + RapidOCR 视觉定位 + 拟人触控 + 强制停顿 + 时钟校验 + 风控即时熔断）：
+```bash
+# 检查连接与当前屏幕 OCR（零点击）
+python scripts/jiuyifang_collector.py --mode inspect
+# 从工作台完整采集指定商品的主号讲解切片、商品链接并自动生成 job_spec.json
+python scripts/jiuyifang_collector.py --mode full --product-index 0 --segments all
+```
+> 仅读取公开商品基础信息与主图 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
 
 ### 1. 初始化环境与资产白名单（`prepare`）
 ```bash
@@ -70,7 +77,10 @@ python -m src.cli validate-plan --run "<work_dir>" --proposal "<work_dir>/decisi
 ```bash
 python -m src.cli render --run "<work_dir>"
 ```
-- 核验计划哈希与磁盘源视频完整 SHA-256，原子输出 1080×1920 60FPS `output/<run_id>/final.mp4`、`cover.jpg`、`copywriting.md` 与 `render_manifest.json`。
+- 核验计划哈希与磁盘源视频完整 SHA-256，原子输出：
+  - **`9:16` 1080×1920 60FPS `output/<run_id>/final.mp4`**：默认 `1.15x` 倍速（视频 `setpts` + 音频 `atempo` + 字幕/贴纸全同步），自动合并同源相邻连续口播并施加 `25ms` 音频微淡化，成片总时长严格锁定 `45–65s`；
+  - **`3:4` 1080×1440 抖音标准竖版 `output/<run_id>/cover.jpg`**：匹配抖音创作者平台/主页竖封面比例（零上下裁切），兼容浅景深直播间主体 ROI 清晰度与零黑屏兜底；
+  - `copywriting.md` 与不可变 `render_manifest.json`。
 
 ### 6. 成片接缝视觉回看 Critic Loop（`inspect-render`）
 ```bash
@@ -82,7 +92,7 @@ python -m src.cli inspect-render --run "<work_dir>"
 ```bash
 python -m src.cli qc --run "<work_dir>"
 ```
-- 工程技术 QC（`technical_qc.json`：时长/分辨率/60FPS/−14 LUFS 响度/黑帧/零价格/压脸安全/成片 ASR 复检）+ 接缝连续性审计（`continuity_review.json`）+ 内容 Editorial QC（`editorial_qc.json`，含 `SeamContinuityGate`）。
+- 工程技术 QC（`technical_qc.json`：时长/分辨率/60FPS/−14 LUFS 响度/黑帧/零价格/压脸安全/成片 ASR 复检/封面 `3:4 1080×1440` 尺寸与零黑屏底图校验）+ 接缝连续性审计（`continuity_review.json`）+ 内容 Editorial QC（`editorial_qc.json`，含 `SeamContinuityGate`）。
 
 ### 8. 正式不可变交付签署（`deliver`）
 ```bash
@@ -96,14 +106,16 @@ python -m src.cli deliver --run "<work_dir>"
 
 ```text
 dy-live-ecommerce-editor/
-├── .agents/skills/live-ecommerce-video-editor/SKILL.md  # 外部 Agent V3.3 视觉导演技能规范
+├── .agents/skills/live-ecommerce-video-editor/SKILL.md  # 外部 Agent V3.4 视觉导演技能规范
 ├── contracts/
-│   ├── constraints.yaml               # 量化约束唯一事实源（含 vision_v33 阈值）
+│   ├── constraints.yaml               # 量化约束唯一事实源（v1.8：含 3:4 封面/1.15x 倍速/vision_v33 阈值）
+│   ├── features.yaml                  # 统一功能开关（v2：speech_rate 默认 1.15x）
 │   ├── profiles/womenswear.yaml       # 女装品类档案（数据驱动词表/ROI策略/配额）
 │   └── schemas/                       # job_spec / sequence_proposals_v33 等 JSON Schema
 ├── docs/                              # ADR-001/002、V3.3/V3.4 架构总方案与任务卡
+├── scripts/                           # 回归测试入口、EXE 打包、久一坊安卓 ADB 采集器等运维脚本
 ├── src/
-│   ├── cli.py                         # V3.3 统一阶段 CLI 入口
+│   ├── cli.py                         # V3.4 统一阶段 CLI 入口
 │   ├── runtime/
 │   │   ├── stages/                    # prepare / analyze / inspect / validate_plan / render / qc_deliver / status / security
 │   │   └── stage_services.py          # 向后兼容门面
@@ -113,10 +125,10 @@ dy-live-ecommerce-editor/
 │   │   ├── category_profile.py        # 品类档案插件加载器
 │   │   ├── frame_provider.py          # 顺序 3 点批抽 + 500ms 桶去重
 │   │   ├── sku_tracker.py / candidate_ranker.py / plan_compiler.py / video_assembler.py
-│   ├── graphics/                      # 品牌封面渲染 / ASS 字幕 / 动态贴片
+│   ├── graphics/                      # 3:4 品牌封面渲染 / ASS 字幕 / 动态贴片
 │   ├── qc/                            # qc_auditor / editorial_qc / continuity_qc
 │   └── tools/                         # 底层确定性原子工具集（价格/违规/人脸/OCR/气口/切片规则/OpenChatCut桥接）
-└── tests/                             # 42 套自动化回归测试（python -u scripts/run_regression.py --quick）
+└── tests/                             # 45 套自动化回归测试（python -u scripts/run_regression.py --quick）
 ```
 
 ---
@@ -133,7 +145,8 @@ python -u scripts/run_regression.py --quick
 
 | 能力 | 模块入口 | 核心职责 |
 | :--- | :--- | :--- |
-| **封面候选与构图** | `src/tools/extract_cover_candidates.py` | 人脸偏航角 ≤12° / EAR / MAR / 清晰度 / 构图比例 / OCR 背景纯净度 |
+| **封面候选与构图** | `src/tools/extract_cover_candidates.py` | 抖音 `3:4`（`1080×1440`）构图、主体 ROI 清晰度、零黑屏三级兜底、OCR 背景纯净度 |
+| **真机素材采集器** | `scripts/jiuyifang_collector.py` | 安卓 Wi-Fi/USB ADB + RapidOCR 视觉定位 + 拟人触控 + 熔断保护 + 自动产出 `job_spec.json` |
 | **衣着躯干匹配** | `src/tools/detect_garment_match.py` | MediaPipe Pose 躯干 ROI 裁切 + 商品图去白底前景掩码 |
 | **价格与违规三通道** | `src/tools/detect_price.py` · `detect_violation.py` · `apply_violation_handling.py` | 中文数字价格拦截、抖音极限词检测与字幕/语音/OCR 三通道处置 |
 | **气口与切片风格** | `src/tools/detect_speech_pauses.py` · `extract_shot_features.py` · `slicing_rules.py` · `cut_style_rules.py` | 相对凹陷气口、全身景别/视角多样性、R1–R10 剪辑风格量化 |

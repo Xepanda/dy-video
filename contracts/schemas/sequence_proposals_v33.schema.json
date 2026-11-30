@@ -11,13 +11,32 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "enum": ["3.2", "3.3"],
+      "enum": ["3.2", "3.3", "3.4"],
       "default": "3.3"
     },
     "run_id": { "type": "string" },
     "candidate_pool_hash": { "type": "string", "minLength": 8 },
     "proposal_id": { "type": "string" },
     "agent_name": { "type": "string" },
+    "playback_speed": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 1.35,
+      "default": 1.15,
+      "description": "成片播放倍速（默认 1.15x，视频/音频/字幕/时长门禁同步折算）"
+    },
+    "merge_contiguous": {
+      "type": "boolean",
+      "default": true,
+      "description": "是否自动合并同源相邻的连续口播候选，减少句内多余硬切"
+    },
+    "merge_contiguous_max_gap_sec": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 3.0,
+      "default": 1.2,
+      "description": "同源相邻口播合并允许的最大气口间隔（秒）"
+    },
     "style": {
       "type": "string",
       "enum": ["balanced", "fast_paced", "showcase", "fast", "detailed"],
@@ -29,6 +48,34 @@
       "items": { "type": "string" }
     },
     "chosen_cover_id": { "type": ["string", "null"] },
+    "hook_card": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "dur": { "type": "number", "minimum": 1.0, "maximum": 5.0 },
+        "y": { "type": "integer", "minimum": 150, "maximum": 430 }
+      }
+    },
+    "cta": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "dur": { "type": "number", "minimum": 1.0, "maximum": 5.0 }
+      }
+    },
+    "subtitle_keywords": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "subtitle_replacements": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "受审计的 ASR 同音错字精校映射（错词 -> 正词）"
+    },
+    "highlight_keywords_override": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
     "hook_card_override": {
       "type": "object",
       "properties": {
@@ -55,7 +102,8 @@
           "y_anchor": { "type": "number", "minimum": 0.2, "maximum": 0.8 },
           "effect": { "type": "string", "enum": ["none", "hflip"] },
           "sticker_text": { "type": "string", "maxLength": 24 },
-          "category": { "type": "string", "enum": ["hook", "fabric", "fit", "styling", "decision_closing"] }
+          "category": { "type": "string", "enum": ["hook", "fabric", "craft_detail", "fit", "styling", "decision_closing"] },
+          "keep_separate": { "type": "boolean", "default": false }
         }
       }
     },

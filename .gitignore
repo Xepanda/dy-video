@@ -54,6 +54,7 @@ data/*.wav
 
 # Scratch & Temporary Logs
 scripts/scratch/
+.pytest_cache/
 *.log
 
 # 本地运行日志与报告（全部不入库）

@@ -711,6 +711,7 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         "editorial_qc.json",
         "continuity_review.json",
         "seams_review.jpg",
+        "overlay_review.jpg",
     ]
     for df in downstream_files:
         df_p = os.path.join(output_dir, df)
@@ -726,8 +727,10 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-    _write_run_state(work_dir, "PLAN_VALIDATED", "validate_plan", 0.65, f"提案审计通过 ({len(selected_cands)} 分镜, {total_dur_s:.1f}s)，计划已冻结")
-    _log_event(work_dir, "PLAN_VALIDATED", f"分镜计划编译成功: {len(selected_cands)} 个分镜", audit_report)
+    compiled_clips = compiled_plan.get("clips") or []
+    compiled_dur_s = round(float(compiled_plan.get("total_expected_duration", total_dur_s) or total_dur_s), 2)
+    _write_run_state(work_dir, "PLAN_VALIDATED", "validate_plan", 0.65, f"提案审计通过 ({len(selected_cands)} 候选 → {len(compiled_clips)} 连续分镜, {compiled_dur_s:.1f}s @{playback_speed:.2f}x)，计划已冻结")
+    _log_event(work_dir, "PLAN_VALIDATED", f"分镜计划编译成功: {len(selected_cands)} 候选 → {len(compiled_clips)} 连续分镜", audit_report)
 
     return {
         "schema_version": "3.3",
@@ -736,7 +739,10 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         "plan_path": plan_path,
         "audit_path": audit_path,
         "clips_count": len(selected_cands),
+        "compiled_clips_count": len(compiled_clips),
+        "playback_speed": playback_speed,
         "total_duration_s": round(total_dur_s, 2),
+        "compiled_duration_s": compiled_dur_s,
         "chosen_cover_id": selected_cover.get("id") if selected_cover else None,
         "agent_visual_overrides_count": len(approved_visual_overrides),
         "warnings": warnings,
