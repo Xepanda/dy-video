@@ -17,6 +17,7 @@ from src.core.project_context import (
     normalize_project_path,
 )
 from src.core.video_assembler import VideoAssembler
+from src.tools.extract_cover_candidates import _load_constraints
 from src.tools.render_cover_tool import render_cover_with_meta
 from src.runtime.stages._compat import resolve_dep
 from src.runtime.stages.common import _log_event, _write_run_state, resolve_run_dir
@@ -201,7 +202,8 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
         render_cover_fn(cover_source_img, spec, final_cover_path, cover_meta_path)
     else:
         from PIL import Image
-        Image.new("RGB", (1080, 1920), color=(20, 20, 20)).save(final_cover_path)
+        _cov_res = (_load_constraints().get("cover", {}) or {}).get("resolution") or [1080, 1440]
+        Image.new("RGB", (int(_cov_res[0]), int(_cov_res[1])), color=(20, 20, 20)).save(final_cover_path)
 
     tmp_final_video = os.path.join(output_dir, f"temp_final_{uuid.uuid4().hex[:6]}.mp4")
     final_video = os.path.join(output_dir, "final.mp4")
@@ -212,7 +214,13 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-    assembler = assembler_cls(work_dir=work_dir)
+    constraints = _load_constraints()
+    try:
+        from src.tools.feature_flags import apply as apply_feature_flags
+        constraints = apply_feature_flags(constraints, spec)
+    except Exception:
+        pass
+    assembler = assembler_cls(work_dir=work_dir, constraints=constraints)
     try:
         assembler.assemble_final_video(plan, tmp_final_video)
     except Exception as e:

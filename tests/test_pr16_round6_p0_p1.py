@@ -297,13 +297,13 @@ class TestPR16Round6P0P1(unittest.TestCase):
         with open(os.path.join(work_dir, "spec_snapshot.json"), "w", encoding="utf-8") as f:
             json.dump(spec, f)
 
-        # 构造时长 40s 的候选 (超过 35s 硬上限)
+        # 构造时长 45s 的候选 (即便按默认 1.15x 倍速仍为 39.1s，严格超过 35s 硬上限)
         cands = [{
             "candidate_id": "cand_long_01",
             "source_id": "s1",
             "source_file": "v1.mp4",
             "source_start_ms": 0,
-            "source_end_ms": 40000,  # 40s
+            "source_end_ms": 45000,  # 45s
             "text": "这是一件非常修身的风衣外套，秋季必备单品。",
             "product_relation": "SAME_SKU",
             "eligible": True,
@@ -314,7 +314,7 @@ class TestPR16Round6P0P1(unittest.TestCase):
             json.dump({"scores": [{"candidate_id": "cand_long_01", "eligible": True, "product_relation": "SAME_SKU"}]}, f)
 
         import hashlib
-        hash_payload = [{"id": "cand_long_01", "source_id": "s1", "st": 0, "en": 40000, "rel": "SAME_SKU", "eligible": True, "text": cands[0]["text"]}]
+        hash_payload = [{"id": "cand_long_01", "source_id": "s1", "st": 0, "en": 45000, "rel": "SAME_SKU", "eligible": True, "text": cands[0]["text"]}]
         p_hash = hashlib.sha256(json.dumps(hash_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
         with open(os.path.join(analysis_dir, "candidate_pool_snapshot.json"), "w", encoding="utf-8") as f:
             json.dump({"schema_version": "3.2", "candidate_pool_hash": p_hash}, f)

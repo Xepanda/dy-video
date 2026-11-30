@@ -77,6 +77,9 @@ UNIT_TESTS = [
     "tests/test_v33_visual_director.py",
     "tests/test_fetch_product_link.py",
     "tests/test_v34_clip_selection_and_reflection.py",
+    "tests/test_cover_3x4_and_no_blank.py",
+    "tests/test_playback_speed_and_continuity.py",
+    "tests/test_jiuyifang_collector.py",
 ]
 
 PYTHON = sys.executable

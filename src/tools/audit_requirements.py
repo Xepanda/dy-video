@@ -184,6 +184,8 @@ class SourceIndex:
                     a = node.args
                     params = [x.arg for x in
                               list(a.posonlyargs) + list(a.args) + list(a.kwonlyargs)]
+                    if params and params[0] in ("self", "cls"):
+                        params = params[1:]
                     self.functions.setdefault(node.name, (params, p))
                 elif isinstance(node, ast.ClassDef):
                     # 类 → 其 __init__ 形参（构造时形参实参与方法内一致）
@@ -197,6 +199,8 @@ class SourceIndex:
                         a = init.args
                         params = [x.arg for x in
                                   list(a.posonlyargs) + list(a.args) + list(a.kwonlyargs)]
+                        if params and params[0] in ("self", "cls"):
+                            params = params[1:]
                         self.functions.setdefault(node.name, (params, p))
                         self.class_init[node.name] = params
 

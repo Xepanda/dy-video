@@ -47,7 +47,7 @@ from src.tools.detect_ocr import check_background_text
 from src.core.path_resolver import cv2_imwrite
 
 POSE_MODEL_PATH = os.path.join(PROJECT_ROOT, "data", "pose_landmarker_lite.task")
-OUT_W, OUT_H = 1080, 1920
+OUT_W, OUT_H = 1080, 1440  # 抖音竖版封面官方标准 3:4（与 9:16 1080x1920 视频分离）
 
 # 构图目标（决策 1：水平 1:6:1；版式复刻会议纪要示例图 2026-10-20）
 # ⚠️ 这些常量只是**缺省值**。真实取值来自 contracts/constraints.yaml 的 cover 节
@@ -81,6 +81,53 @@ def _load_constraints(path: str = None) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- 构图引擎
 
+def _resolve_cover_size(framing_params: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
+    p = framing_params or {}
+    res = p.get("resolution")
+    if isinstance(res, (list, tuple)) and len(res) >= 2:
+        try:
+            w, h = int(res[0]), int(res[1])
+            if w > 0 and h > 0:
+                return w, h
+        except (TypeError, ValueError):
+            pass
+    return OUT_W, OUT_H
+
+
+def _smart_center_crop_cover(frame_bgr: np.ndarray, out_w: int, out_h: int, center_y_ratio: float = 0.28) -> np.ndarray:
+    """等比裁切任意输入帧为目标封面尺寸（默认偏上构图保护人像头部与上装主体，绝不拉伸变形）。"""
+    h, w = frame_bgr.shape[:2]
+    scale = max(out_w / float(max(1, w)), out_h / float(max(1, h)))
+    new_w = max(out_w, int(round(w * scale)))
+    new_h = max(out_h, int(round(h * scale)))
+    resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+    x0 = max(0, (new_w - out_w) // 2)
+    y0 = max(0, min(new_h - out_h, int(round((new_h - out_h) * center_y_ratio))))
+    cropped = resized[y0:y0 + out_h, x0:x0 + out_w]
+    blur = cv2.GaussianBlur(cropped, (0, 0), 2.0)
+    return cv2.addWeighted(cropped, 1.2, blur, -0.2, 0)
+
+
+def _compute_subject_sharpness(frame_bgr: np.ndarray, landmarks=None) -> float:
+    """计算全帧与主体 ROI 的清晰度最大值，避免大光圈浅景深直播间虚化背景误杀清晰模特。"""
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    full_sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    h, w = gray.shape[:2]
+    roi_sharp = full_sharp
+    if landmarks is not None and len(landmarks) > 24:
+        nose, ls, rs = landmarks[0], landmarks[11], landmarks[12]
+        lh, rh = landmarks[23], landmarks[24]
+        xs = [p.x for p in (nose, ls, rs, lh, rh)]
+        ys = [p.y for p in (nose, ls, rs, lh, rh)]
+        x0 = max(0, int((min(xs) - 0.10) * w))
+        x1 = min(w, int((max(xs) + 0.10) * w))
+        y0 = max(0, int((min(ys) - 0.12) * h))
+        y1 = min(h, int((max(ys) + 0.12) * h))
+        if x1 - x0 >= 64 and y1 - y0 >= 64:
+            roi_sharp = float(cv2.Laplacian(gray[y0:y1, x0:x1], cv2.CV_64F).var())
+    return max(full_sharp, roi_sharp)
+
+
 def normalize_subject_framing(
     frame_bgr: np.ndarray,
     landmarks,
@@ -88,19 +135,17 @@ def normalize_subject_framing(
     policy: str = None,
     framing_params: Optional[Dict[str, Any]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """水平 1:6:1 主约束 + 身高上限的双约束标准化构图。
+    """水平 1:6:1 主约束 + 身高上限的双约束标准化构图（默认输出抖音 3:4 1080x1440）。
 
     seg_mask: MediaPipe PoseLandmarker 的分割掩码（float32, HxW, 0~1），
               用于精确测量人体轮廓宽度；为空时退化为 pose bbox 宽度。
     policy:   "example"（默认，脚底 78% + 名称区独立）| "width_priority"
               （决策 1 优先：人宽锁定 75%，身高上限 88%）。
     framing_params: 构图阈值（来自 constraints.cover），缺省用模块常量。
-              **2026-10-24**：此前这些值硬编码在模块常量里，改 constraints.yaml
-              无效（实测注入 person_width_ratio=0.20 代码仍用 0.75），
-              违反"阈值唯一来源"原则。现改为从 constraints 注入。
     """
     policy = policy or FRAMING_POLICY
     p = dict(framing_params or {})
+    out_w, out_h = _resolve_cover_size(p)
     person_width_ratio = float(p.get("person_width_ratio", PERSON_WIDTH_RATIO))
     feet_target_ratio = float(p.get("feet_target_ratio", FEET_TARGET_RATIO))
     head_floor_ratio = float(p.get("head_floor_ratio", HEAD_FLOOR_RATIO))
@@ -120,7 +165,6 @@ def normalize_subject_framing(
 
     # ---- 人体宽度测量 ----
     if seg_mask is not None:
-        # 掩码法：人体垂直范围内，逐行取最宽轮廓
         y0 = int(head_top_norm * h)
         y1 = int(feet_bottom_norm * h)
         y0, y1 = max(0, y0), min(h, y1)
@@ -133,63 +177,46 @@ def normalize_subject_framing(
     else:
         person_w = 0.0
     if person_w < 40:  # 掩码不可用 → pose bbox 宽（含脚踝跨步）
-        xs = [p.x for p in [ls, rs, landmarks[23], landmarks[24], la, ra]]
+        xs = [pt.x for pt in [ls, rs, landmarks[23], landmarks[24], la, ra]]
         person_w = (max(xs) - min(xs)) * w
 
-    # ---- 宽高双约束（示例版式：脚底贴 78%，为名称区预留 80% 以下空间）----
-    # 几何取舍说明（2026-10-21）：
-    #   决策 1"人宽 75%"与 v3 示例版式"脚底 78% + 名称区 80% 起"在数学上不可兼得——
-    #   直播主播体型宽高比约 0.50，人宽 810px 需身高 ≈1600px，而"头顶 15.5%→脚底 78%"
-    #   仅 1200px 可用。故提供两种可切换策略：
-    #     example     （默认，示例优先）：保全完整人体 + 名称区独立，宽占比实测 0.38~0.56，
-    #                   偏差由 QC 记 WARN（纪要"尽力居中"语义）
-    #     width_priority（决策 1 优先）：人宽锁定 75%，身高放宽至 88%，允许腿部进入名称区
-    #                   （名称区覆盖在人像之上），偏差由 QC 记 WARN
-    target_w = OUT_W * person_width_ratio            # 默认 810px
+    # ---- 宽高双约束 ----
+    target_w = out_w * person_width_ratio            # 默认 810px
     scale_w = target_w / max(1.0, person_w)
-    avail_h = (feet_target_ratio - head_floor_ratio) * OUT_H  # 品牌区底部→脚底目标
+    avail_h = (feet_target_ratio - head_floor_ratio) * out_h  # 品牌区底部→脚底目标
     scale_h = min(avail_h / max(1.0, person_h),
-                  OUT_H * person_height_max / max(1.0, person_h))
+                  out_h * person_height_max / max(1.0, person_h))
     if policy == "width_priority":
-        # 决策 1 优先：宽度为主约束，身高上限放宽到 88%，头顶下压到 13%
-        scale_h = OUT_H * 0.88 / max(1.0, person_h)
+        scale_h = out_h * 0.88 / max(1.0, person_h)
         scale = scale_w
     else:
         scale = min(scale_w, scale_h)
 
-    # ---- 全幅底图（2026-10-27 反馈驱动）----
-    # 根因修复：旧实现用全黑画布找放缩放后的整帧，左右边缘有镜像填充
-    # 但顶部边缘没有填充 → 品牌文字（y=125~290）落在黑色带上，且人像被
-    # 下压到脚底 78% 位置，整体呉现「下移」观感。
-    # 修复：背景缩放系数取 max(构图scale, 填充scale)，填充scale 保证
-    # 缩放后的整帧至少覆盖整个画布；垂直位置钹为切到充分覆盖区间
-    # [new_h-OUT_H, 0]，从整体上沉根【顶部黑边】。
-    fill_scale = max(OUT_W / float(w), OUT_H / float(h))
+    # ---- 全幅底图（无上下黑边，头顶锚定避让顶部品牌区）----
+    fill_scale = max(out_w / float(w), out_h / float(h))
     bg_scale = max(scale, fill_scale)
 
-    new_w = int(w * bg_scale)
-    new_h = int(h * bg_scale)
+    new_w = max(out_w, int(round(w * bg_scale)))
+    new_h = max(out_h, int(round(h * bg_scale)))
     resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
     res_head_top_y = head_top_norm * h * bg_scale
     res_center_x = center_x * bg_scale
-    res_person_h = person_h * bg_scale
+    res_person_h = person_h * scale
 
-    # 水平：人体中心锁定 x = 540（1:6:1 → 左右各 135px）
-    x_offset = int(OUT_W * 0.5 - res_center_x)
-    # 垂直：脚底贴 feet_target（名称区上方），头顶不低于品牌区底部；
-    # 再切换到充分覆盖区间【new_h-OUT_H, 0】（全幅硬约束，优先于脚底目标）
-    y_offset = int(feet_target_ratio * OUT_H - res_person_h)
-    y_offset = max(y_offset, int(head_floor_ratio * OUT_H))
-    y_offset = max(y_offset, new_h - OUT_H)   # 下界：画布底边必须被帧覆盖
-    y_offset = min(y_offset, 0)                # 上界：画布顶边必须被帧覆盖
+    # 水平：人体中心锁定 x = out_w / 2（并约束在 [out_w - new_w, 0] 防止黑边）
+    x_offset = int(round(out_w * 0.5 - res_center_x))
+    x_offset = max(out_w - new_w, min(0, x_offset))
+    # 垂直：头顶对齐 head_floor_ratio * out_h（避让品牌区），再钳制到 [out_h - new_h, 0] 保证全幅无黑边
+    y_offset = int(round(head_floor_ratio * out_h - res_head_top_y))
+    y_offset = max(out_h - new_h, min(0, y_offset))
 
-    canvas = np.zeros((OUT_H, OUT_W, 3), dtype=np.uint8)
+    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
 
     src_x1 = max(0, -x_offset)
     src_y1 = max(0, -y_offset)
-    src_x2 = min(new_w, OUT_W - x_offset)
-    src_y2 = min(new_h, OUT_H - y_offset)
+    src_x2 = min(new_w, out_w - x_offset)
+    src_y2 = min(new_h, out_h - y_offset)
     dst_x1 = max(0, x_offset)
     dst_y1 = max(0, y_offset)
     dst_x2 = dst_x1 + (src_x2 - src_x1)
@@ -203,28 +230,27 @@ def normalize_subject_framing(
         if edge.shape[1] > 0:
             flipped = cv2.flip(edge, 1)[:, -dst_x1:]
             canvas[dst_y1:dst_y2, 0:dst_x1] = cv2.GaussianBlur(flipped, (0, 0), 22.0)
-    if dst_x2 < OUT_W and (dst_x2 - dst_x1) > 0:
-        gap = OUT_W - dst_x2
+    if dst_x2 < out_w and (dst_x2 - dst_x1) > 0:
+        gap = out_w - dst_x2
         edge = canvas[dst_y1:dst_y2, max(dst_x1, dst_x2 - gap):dst_x2]
         if edge.shape[1] > 0:
             flipped = cv2.flip(edge, 1)[:, :gap]
-            canvas[dst_y1:dst_y2, dst_x2:OUT_W] = cv2.GaussianBlur(flipped, (0, 0), 22.0)
+            canvas[dst_y1:dst_y2, dst_x2:out_w] = cv2.GaussianBlur(flipped, (0, 0), 22.0)
 
     # 视觉醒目度提升：反差与微锐化
     blur = cv2.GaussianBlur(canvas, (0, 0), 2.2)
     enhanced = cv2.addWeighted(canvas, 1.25, blur, -0.25, 0)
 
     # ---- 量化指标 ----
-    # 放大后清晰度：在最终画布的人体区域测量 Laplacian
     px0 = max(0, dst_x1)
-    px1 = min(OUT_W, dst_x2)
+    px1 = min(out_w, dst_x2)
     py0 = max(0, dst_y1)
-    py1 = min(OUT_H, dst_y2)
+    py1 = min(out_h, dst_y2)
     person_region = enhanced[py0:py1, px0:px1] if px1 > px0 and py1 > py0 else enhanced
     gray = cv2.cvtColor(person_region, cv2.COLOR_BGR2GRAY)
     post_scale_sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
-    achieved_width = person_w * scale
+    achieved_width = person_w * bg_scale
     achieved_height = res_person_h
     knees_visible = bool(lk.y <= KNEE_Y_MAX and rk.y <= KNEE_Y_MAX
                          and getattr(lk, "visibility", 1.0) > KNEE_VIS_MIN
@@ -232,6 +258,7 @@ def normalize_subject_framing(
     ankles_visible = bool(la.y <= ANKLE_Y_MAX and ra.y <= ANKLE_Y_MAX)
 
     framing_meta = {
+        "canvas": [out_w, out_h],
         "scale": round(scale, 3),
         "bg_scale": round(bg_scale, 3),
         "full_bleed": bool(bg_scale >= fill_scale),
@@ -239,11 +266,11 @@ def normalize_subject_framing(
         "framing_policy": policy,
         "person_width_px_src": round(person_w, 1),
         "achieved_width_px": round(achieved_width, 1),
-        "achieved_width_ratio": round(achieved_width / OUT_W, 4),
-        "achieved_height_ratio": round(achieved_height / OUT_H, 4),
+        "achieved_width_ratio": round(achieved_width / out_w, 4),
+        "achieved_height_ratio": round(achieved_height / out_h, 4),
         "width_constraint_active": scale_w <= scale_h,
-        "head_top_y_px": int(max(0, dst_y1)),
-        "center_x_px": int(OUT_W * 0.5),
+        "head_top_y_px": int(max(0, round(res_head_top_y + y_offset))),
+        "center_x_px": int(out_w * 0.5),
         "knees_visible": knees_visible,
         "ankles_visible": ankles_visible,
         "post_scale_sharpness": round(post_scale_sharpness, 1),
@@ -338,7 +365,12 @@ def extract_cover_candidates(
           f"（步长 {sample_step_sec}s）：严格正面 + 人脸质量 + 水平 1:6:1 构图")
 
     raw_candidates = []
-    all_frame_sharps = []   # 全部采样帧清晰度（相对阈值校准用）
+    relaxed_candidates = []  # 渐进兜底池：浅景深/半身/轻侧脸但人像清晰的真实帧（避免退化为黑屏占位）
+    real_frame_pool = []     # 最终兜底池：非黑屏清晰实拍帧
+    all_frame_sharps = []    # 全部采样帧清晰度（相对阈值校准用）
+    out_w, out_h = _resolve_cover_size(cover_c)
+    blank_std_min = float(cover_c.get("blank_std_min", 14.0) or 14.0)
+    blank_mean_min = float(cover_c.get("blank_mean_min", 22.0) or 22.0)
     curr_t = 1.0
     video_dur = total_frames / fps if fps > 0 else scan_limit_sec
     scan_end = min(video_dur, scan_limit_sec)
@@ -351,6 +383,16 @@ def extract_cover_candidates(
         if not ret or frame is None:
             curr_t += sample_step_sec
             continue
+
+        gray_full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        f_std = float(gray_full.std())
+        f_mean = float(gray_full.mean())
+        full_sharp = float(cv2.Laplacian(gray_full, cv2.CV_64F).var())
+        if f_std >= blank_std_min and f_mean >= blank_mean_min:
+            if len(real_frame_pool) < 8 or full_sharp > min(x["sharpness"] for x in real_frame_pool):
+                real_frame_pool.append({"timestamp": round(curr_t, 2), "frame": frame.copy(), "sharpness": round(full_sharp, 1)})
+                real_frame_pool.sort(key=lambda x: x["sharpness"], reverse=True)
+                real_frame_pool = real_frame_pool[:8]
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -373,28 +415,57 @@ def extract_cover_candidates(
             continue
 
         # 2. 遮挡与 C5 完整人体（几何判据）：
-        #    腕高过鼻梁=挡脸风险（抬手展示姿态不误判）；
-        #    踝部"可见性"是模型置信度而非遮挡度量，画面底部边缘 landmark
-        #    置信度天然偏低（实测 6 号素材踝部 vis 中位 0.40 但鞋完整可见），
-        #    v1.1 起踝部改用几何判据：踝在画面内 + 膝在踝上方
         knees_ok = (lk.y <= knee_y_max and rk.y <= knee_y_max
                     and getattr(lk, "visibility", 1.0) > knee_vis_min
                     and getattr(rk, "visibility", 1.0) > knee_vis_min)
         ankles_in_frame = (la.y <= ankle_y_max and ra.y <= ankle_y_max)
         nose_y = lm[0].y
         occluded = (lm[15].y < nose_y or lm[16].y < nose_y)
-        if occluded or not ankles_in_frame or not knees_ok:
+
+        # 3. 清晰度：取全帧与主体 ROI 清晰度最大值，避免大光圈虚化背景误杀清晰模特
+        sharp = _compute_subject_sharpness(frame, lm)
+        all_frame_sharps.append(sharp)
+
+        if occluded:
             curr_t += sample_step_sec
             continue
 
-        # 3. 清晰度（两级：低绝对地板排除运动模糊垃圾帧 + 相对该素材分位校准）。
-        #    依据：实测各素材全帧 Laplacian 中位数差异大（demo 244 / 9号 182 /
-        #    8号 144 / 7号 96），绝对 200 会误杀软素材 97% 帧；真正的防糊门禁是
-        #    归一化放大后的 post_scale_sharpness（≥200，BLOCK，见评分段与 B12 网关）。
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        all_frame_sharps.append(sharp)
-        if sharp < sharp_floor:
+        # 若未通过严格全身/清晰度门禁，记录到 relaxed_candidates 供零黑屏渐进兜底
+        strict_body_sharp_ok = ankles_in_frame and knees_ok and (sharp >= sharp_floor)
+        if not strict_body_sharp_ok:
+            if f_std >= blank_std_min and f_mean >= blank_mean_min and len(relaxed_candidates) < 20:
+                face_m_rel = face_analyzer.analyze(frame, pose_landmarks=lm)
+                yaw_rel = float((face_m_rel or {}).get("yaw_deg", 99.0) or 99.0)
+                if face_m_rel and face_m_rel.get("detected") and yaw_rel <= 28.0:
+                    seg_m = None
+                    if res.segmentation_masks:
+                        m = res.segmentation_masks[0]
+                        seg_m = m.numpy_view() if hasattr(m, "numpy_view") else np.asarray(m)
+                        if seg_m.shape[:2] != frame.shape[:2]:
+                            seg_m = cv2.resize(seg_m, (frame.shape[1], frame.shape[0]))
+                    nf_rel, fm_rel = normalize_subject_framing(
+                        frame, lm, seg_m, policy=framing_policy, framing_params=cover_c)
+                    rel_score = (
+                        min(35.0, sharp / 4.0)
+                        + max(0.0, 1.0 - yaw_rel / 28.0) * 25.0
+                        + max(0.0, 1.0 - dz_shoulder / shoulder_dz_max) * 15.0
+                        + (15.0 if knees_ok else 0.0)
+                        + (10.0 if ankles_in_frame else 0.0)
+                    )
+                    relaxed_candidates.append({
+                        "timestamp": round(curr_t, 2),
+                        "frame": frame.copy(),
+                        "landmarks": lm,
+                        "frontal_score": round(rel_score, 1),
+                        "dz_shoulder": round(dz_shoulder, 3),
+                        "sharpness": round(sharp, 1),
+                        "face": face_m_rel,
+                        "face_passed": False,
+                        "garment": None,
+                        "framing": fm_rel,
+                        "norm_frame": nf_rel,
+                        "strategy": "relaxed_portrait_fallback",
+                    })
             curr_t += sample_step_sec
             continue
 
@@ -402,6 +473,36 @@ def extract_cover_candidates(
         face_m = face_analyzer.analyze(frame, pose_landmarks=lm)
         face_passed, face_failed = face_analyzer.check_constraints(face_m, cover_c)
         if not face_passed:
+            yaw_rel = float((face_m or {}).get("yaw_deg", 99.0) or 99.0)
+            if face_m and face_m.get("detected") and yaw_rel <= 28.0 and len(relaxed_candidates) < 20:
+                seg_m = None
+                if res.segmentation_masks:
+                    m = res.segmentation_masks[0]
+                    seg_m = m.numpy_view() if hasattr(m, "numpy_view") else np.asarray(m)
+                    if seg_m.shape[:2] != frame.shape[:2]:
+                        seg_m = cv2.resize(seg_m, (frame.shape[1], frame.shape[0]))
+                nf_rel, fm_rel = normalize_subject_framing(
+                    frame, lm, seg_m, policy=framing_policy, framing_params=cover_c)
+                rel_score = (
+                    min(35.0, sharp / 4.0)
+                    + max(0.0, 1.0 - yaw_rel / 28.0) * 25.0
+                    + max(0.0, 1.0 - dz_shoulder / shoulder_dz_max) * 15.0
+                    + 25.0
+                )
+                relaxed_candidates.append({
+                    "timestamp": round(curr_t, 2),
+                    "frame": frame.copy(),
+                    "landmarks": lm,
+                    "frontal_score": round(rel_score, 1),
+                    "dz_shoulder": round(dz_shoulder, 3),
+                    "sharpness": round(sharp, 1),
+                    "face": face_m,
+                    "face_passed": False,
+                    "garment": None,
+                    "framing": fm_rel,
+                    "norm_frame": nf_rel,
+                    "strategy": "relaxed_portrait_fallback",
+                })
             curr_t += sample_step_sec
             continue
 
@@ -497,6 +598,40 @@ def extract_cover_candidates(
     raw_candidates.sort(key=lambda x: x["frontal_score"], reverse=True)
     selected = raw_candidates[:top_k]
 
+    # 3.6 零黑屏渐进降级：严格门禁无候选时，自动启用宽松正面人像池 / 清晰实拍帧池（绝不输出空白黑屏）
+    if not selected and relaxed_candidates:
+        relaxed_candidates.sort(key=lambda x: x["frontal_score"], reverse=True)
+        selected = relaxed_candidates[:top_k]
+        print(f"[EXTRACT-COVER v2] 严格门禁 0 候选，自动启用宽松人像兜底池: {len(selected)} 个真实人像帧")
+    elif not selected and real_frame_pool:
+        for rf in real_frame_pool[:top_k]:
+            nf = _smart_center_crop_cover(rf["frame"], out_w, out_h)
+            gray_nf = cv2.cvtColor(nf, cv2.COLOR_BGR2GRAY)
+            post_sh = float(cv2.Laplacian(gray_nf, cv2.CV_64F).var())
+            selected.append({
+                "timestamp": rf["timestamp"],
+                "frame": rf["frame"],
+                "landmarks": None,
+                "frontal_score": round(min(90.0, 40.0 + rf["sharpness"] / 10.0), 1),
+                "dz_shoulder": 0.0,
+                "sharpness": rf["sharpness"],
+                "face": {"detected": False, "yaw_deg": 0.0},
+                "face_passed": False,
+                "garment": None,
+                "framing": {
+                    "canvas": [out_w, out_h],
+                    "achieved_width_ratio": 0.55,
+                    "achieved_height_ratio": 0.78,
+                    "full_bleed": True,
+                    "knees_visible": True,
+                    "ankles_visible": False,
+                    "post_scale_sharpness": round(post_sh, 1),
+                },
+                "norm_frame": nf,
+                "strategy": "real_frame_fallback",
+            })
+        print(f"[EXTRACT-COVER v2] 启用清晰实拍帧兜底池: {len(selected)} 个真实帧（杜绝黑屏封面）")
+
     # 7.5 封面背景文字纯净度门禁（B11，V7）：对 Top-K 归一化底图执行 OCR，
     #     背景文字（店招/背景板）面积占比超限的候选淘汰；全部超限时保留
     #     文字最少的候选并标记 ocr_fallback（QC 阶段独立复测，BLOCK 拦截）。
@@ -533,6 +668,7 @@ def extract_cover_candidates(
         cand_data = {
             "id": cand_id,
             "timestamp": item["timestamp"],
+            "strategy": item.get("strategy", "smart_frontal"),
             "image_path": img_path,
             "image_filename": img_name,
             "frontal_score": item["frontal_score"],

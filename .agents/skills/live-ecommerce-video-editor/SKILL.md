@@ -89,7 +89,7 @@ python -m src.cli validate-plan --run "<work_dir>" --proposal "<work_dir>/decisi
 ```bash
 python -m src.cli render --run "<work_dir>"
 ```
-- Renders 1080×1920 60FPS `output/<run_id>/final.mp4`, `cover.jpg`, `copywriting.md`, and immutable `render_manifest.json`.
+- Renders `9:16` 1080×1920 60FPS `output/<run_id>/final.mp4` (default `1.15x` playback speed, `45–65s` output duration, contiguous speech block merging + `25ms` micro-afade), **`3:4` 1080×1440 Douyin vertical `cover.jpg`** (matching Douyin Creator Center / homepage vertical cover slot with zero top/bottom text cropping), `copywriting.md`, and immutable `render_manifest.json`.
 
 ### 6. Phase `inspect-render`: Visual Critic Loop (Seam + Finished-Frame Reflection)
 ```bash
@@ -118,3 +118,4 @@ python -m src.cli deliver --run "<work_dir>"
 3. **No Fabricated Facts**: Do not invent selling points, certifications, fabric composition, or prices in stickers/Hook/CTA.
 4. **Read-Only Raw Assets**: Never rename, move, overwrite, or delete user raw footage or historical rendered videos.
 5. **No Blind Stamping**: Never override `OTHER_SKU` or fabricate `inspected_frame_refs`.
+6. **Douyin 3:4 Cover & Zero Black-Screen Cover Gate**: Vertical video is `9:16` (`1080×1920`), whereas Douyin vertical `cover.jpg` MUST be rendered at **`3:4` (`1080×1440`)** from a real, non-blank, on-SKU frame (`contracts/constraints.yaml` `cover.resolution: [1080, 1440]`). Never deliver a dark/solid `fallback_placeholder` cover; Technical QC enforces both `1080×1440` dimension and non-blank subject-region luminance/variance checks as `BLOCK`.

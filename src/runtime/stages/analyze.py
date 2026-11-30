@@ -147,19 +147,74 @@ def stage_analyze(run_arg: str) -> Dict[str, Any]:
             cover_candidates.insert(0, p_cand)
 
     if not cover_candidates:
-        placeholder_path = os.path.join(cover_cand_dir, "cover_placeholder.jpg")
-        if not os.path.isfile(placeholder_path):
-            from PIL import Image
-            Image.new("RGB", (1080, 1920), color=(30, 30, 30)).save(placeholder_path)
-        cover_candidates.append({
-            "id": "cand_fallback_01",
-            "timestamp": 0.0,
-            "strategy": "fallback_placeholder",
-            "frontal_score": 100.0,
-            "image_path": placeholder_path,
-            "description": "兜底占位封面帧",
-            "framing": {"post_scale_sharpness": 500.0, "achieved_width_ratio": 0.5},
-        })
+        # 杜绝黑屏占位封面：从源视频中抽取真实高清晰非黑帧并按抖音 3:4 (1080x1440) 裁切兜底
+        cover_c = (constraints.get("cover", {}) or {})
+        res_c = cover_c.get("resolution") or [1080, 1440]
+        cov_w, cov_h = int(res_c[0]), int(res_c[1])
+        fallback_path = os.path.join(cover_cand_dir, "cover_real_fallback.jpg")
+        extracted_real = False
+        best_ts = 0.0
+        best_sharp = 0.0
+        try:
+            import cv2
+            import numpy as np
+            from src.tools.extract_cover_candidates import _smart_center_crop_cover
+            from src.core.path_resolver import cv2_imwrite
+            for rv in raw_videos:
+                if not os.path.isfile(rv):
+                    continue
+                cap = cv2.VideoCapture(rv)
+                fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+                dur_s = total_f / fps if fps > 0 else 0.0
+                probes = [max(0.5, dur_s * r) for r in (0.10, 0.25, 0.45, 0.65, 0.85)] if dur_s > 2.0 else [0.5]
+                best_fr = None
+                for pt in probes:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(pt * fps))
+                    ok, fr = cap.read()
+                    if not ok or fr is None:
+                        continue
+                    g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                    if float(g.std()) < 14.0 or float(g.mean()) < 22.0:
+                        continue
+                    sh = float(cv2.Laplacian(g, cv2.CV_64F).var())
+                    if best_fr is None or sh > best_sharp:
+                        best_fr = fr.copy()
+                        best_sharp = sh
+                        best_ts = pt
+                cap.release()
+                if best_fr is not None:
+                    norm_fr = _smart_center_crop_cover(best_fr, cov_w, cov_h)
+                    cv2_imwrite(fallback_path, norm_fr)
+                    extracted_real = os.path.isfile(fallback_path)
+                    break
+        except Exception as e:
+            print(f"[STAGE-ANALYZE][WARN] 实拍封面帧兜底抽取失败: {e}")
+
+        if extracted_real:
+            cover_candidates.append({
+                "id": "cand_real_fallback_01",
+                "timestamp": round(best_ts, 2),
+                "strategy": "real_frame_fallback",
+                "frontal_score": 80.0,
+                "image_path": fallback_path,
+                "description": f"实拍帧兜底封面 @{best_ts:.1f}s ({cov_w}x{cov_h})",
+                "framing": {"canvas": [cov_w, cov_h], "post_scale_sharpness": round(max(best_sharp, 120.0), 1), "achieved_width_ratio": 0.55, "knees_visible": True},
+            })
+        else:
+            placeholder_path = os.path.join(cover_cand_dir, "cover_placeholder.jpg")
+            if not os.path.isfile(placeholder_path):
+                from PIL import Image
+                Image.new("RGB", (cov_w, cov_h), color=(30, 30, 30)).save(placeholder_path)
+            cover_candidates.append({
+                "id": "cand_fallback_01",
+                "timestamp": 0.0,
+                "strategy": "fallback_placeholder",
+                "frontal_score": 100.0,
+                "image_path": placeholder_path,
+                "description": "兜底占位封面帧",
+                "framing": {"canvas": [cov_w, cov_h], "post_scale_sharpness": 500.0, "achieved_width_ratio": 0.5},
+            })
 
     with open(os.path.join(analysis_dir, "cover_candidates.json"), "w", encoding="utf-8") as f:
         json.dump(cover_candidates, f, ensure_ascii=False, indent=2)

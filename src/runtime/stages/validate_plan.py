@@ -560,19 +560,37 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
                 if any(m.get("severity") == "BLOCK" for m in find_violation_matches(ks)):
                     violations.append(f"highlight_keywords_override 含违规极限词: '{ks}'")
 
-    # 3. 成片时长约束检查
+    # 3. 播放倍速与成片时长约束检查（倍速后最终成片总时长仍须落在目标区间 [min_s, max_s]）
+    from src.core.plan_compiler import resolve_playback_speed
+
+    if "playback_speed" in proposal and proposal["playback_speed"] is not None:
+        try:
+            _req_speed = float(proposal["playback_speed"])
+            if not (1.0 <= _req_speed <= 1.35):
+                violations.append(f"playback_speed ({_req_speed}) 超出安全区间 [1.0, 1.35]")
+        except (TypeError, ValueError):
+            violations.append(f"playback_speed 非法取值: {proposal['playback_speed']!r}")
+    playback_speed = resolve_playback_speed(proposal, spec, constraints)
+
     dur_range_str = str(spec.get("options", {}).get("duration_range", "45-65"))
     try:
         min_s, max_s = [float(x.strip()) for x in dur_range_str.split("-")]
     except Exception:
         min_s, max_s = 45.0, 65.0
-    total_dur_s = total_dur_ms / 1000.0
+    raw_total_dur_s = total_dur_ms / 1000.0
+    total_dur_s = raw_total_dur_s / playback_speed
 
     hard_max_s = float(auto_cfg.get("hard_max_duration") or spec.get("options", {}).get("hard_max_duration") or (max_s + 5.0))
     if total_dur_s > hard_max_s:
-        violations.append(f"成片预计总时长 ({total_dur_s:.1f}s) 严重超过目标硬性上限 ({hard_max_s:.1f}s)")
+        violations.append(
+            f"成片预计总时长 ({total_dur_s:.1f}s @ {playback_speed:.2f}x, 原始 {raw_total_dur_s:.1f}s) "
+            f"严重超过目标硬性上限 ({hard_max_s:.1f}s)"
+        )
     elif total_dur_s < min_s - 5.0 or total_dur_s > max_s:
-        warnings.append(f"成片预计总时长 ({total_dur_s:.1f}s) 偏离目标区间 [{min_s}, {max_s}]s")
+        warnings.append(
+            f"成片预计总时长 ({total_dur_s:.1f}s @ {playback_speed:.2f}x, 原始 {raw_total_dur_s:.1f}s) "
+            f"偏离目标区间 [{min_s}, {max_s}]s"
+        )
 
     # 4. 封面有效性校验
     gateway = DecisionGateway(constraints=constraints)
@@ -601,6 +619,8 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         "violations": violations,
         "warnings": warnings,
         "total_selected_clips": len(selected_cands),
+        "playback_speed": playback_speed,
+        "raw_total_duration_s": round(raw_total_dur_s, 2),
         "total_duration_s": round(total_dur_s, 2),
         "chosen_cover_id": selected_cover.get("id") if selected_cover else None,
         "agent_visual_overrides": list(approved_visual_overrides.values()),

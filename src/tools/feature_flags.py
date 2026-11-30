@@ -83,6 +83,12 @@ _DERIVE: Dict[str, Dict[str, Dict[str, Any]]] = {
         # 纯记录：字幕动作置 off，assembler 不删不改，只保留判定清单
         "record_only": {"violation_words.handling.subtitle_action": "off"},
     },
+    "speech_rate": {
+        "1.0": {"video.playback_speed": 1.0},
+        "1.1": {"video.playback_speed": 1.1},
+        "1.15": {"video.playback_speed": 1.15},
+        "1.2": {"video.playback_speed": 1.2},
+    },
 }
 
 _DEFS_CACHE: Optional[Dict[str, Any]] = None

@@ -188,28 +188,37 @@ def stage_inspect_render(run_arg: str) -> Dict[str, Any]:
                     "reason": s.get("notes", "接缝微调"),
                 }
 
-    # 计算成片时间轴上的物理接缝点（若 timeline.json 存在优先采用实测时间，否则累加 dur）
+    # 计算成片时间轴上的物理接缝点（若 timeline.json 存在优先采用实测时间，否则按倍速折算累加 dur）
     seam_times: List[float] = []
+    timeline_dict: Dict[str, Any] = {}
     timeline_path = os.path.join(work_dir, "timeline.json")
     if os.path.isfile(timeline_path):
         try:
             with open(timeline_path, "r", encoding="utf-8") as tf:
                 tl = json.load(tf)
-            tl_clips = tl if isinstance(tl, list) else (tl.get("clips") or [])
-            if len(tl_clips) == len(clips) and len(tl_clips) >= 2:
-                for item in tl_clips[:-1]:
-                    if "timeline_end" in item:
-                        seam_times.append(float(item["timeline_end"]))
-                    elif "out_end" in item:
-                        seam_times.append(float(item["out_end"]))
+            if isinstance(tl, dict) and all(c.get("id") in tl for c in clips):
+                timeline_dict = tl
+                if len(clips) >= 2:
+                    for c in clips[:-1]:
+                        entry = tl.get(c["id"], {})
+                        seam_times.append(round(float(entry.get("start", 0.0)) + float(entry.get("dur", 0.0)), 3))
+            else:
+                tl_clips = tl if isinstance(tl, list) else (tl.get("clips") or [])
+                if len(tl_clips) == len(clips) and len(tl_clips) >= 2:
+                    for item in tl_clips[:-1]:
+                        if "timeline_end" in item:
+                            seam_times.append(float(item["timeline_end"]))
+                        elif "out_end" in item:
+                            seam_times.append(float(item["out_end"]))
         except Exception:
             seam_times = []
 
     if len(seam_times) != max(0, len(clips) - 1):
         seam_times = []
         acc = 0.0
+        speed = float(plan.get("playback_speed", 1.0) or 1.0)
         for c in clips[:-1]:
-            dur = float(c.get("dur", max(0.0, float(c.get("end", 0)) - float(c.get("st", 0)))))
+            dur = float(c.get("output_dur") or (float(c.get("dur", max(0.0, float(c.get("end", 0)) - float(c.get("st", 0))))) / speed))
             acc += dur
             seam_times.append(round(acc, 3))
 
@@ -276,18 +285,25 @@ def stage_inspect_render(run_arg: str) -> Dict[str, Any]:
     if clips and os.path.isfile(final_video):
         sample_points: List[Dict[str, Any]] = []
         acc_t = 0.0
+        plan_speed = float(plan.get("playback_speed", 1.0) or 1.0)
         for idx, c in enumerate(clips):
-            dur = float(c.get("dur", max(0.0, float(c.get("end", 0)) - float(c.get("st", 0)))))
+            tl_entry = timeline_dict.get(c.get("id")) if isinstance(timeline_dict, dict) else None
+            if isinstance(tl_entry, dict) and "start" in tl_entry and "dur" in tl_entry:
+                clip_start = float(tl_entry["start"])
+                dur = float(tl_entry["dur"])
+            else:
+                clip_start = acc_t
+                dur = float(c.get("output_dur") or (float(c.get("dur", max(0.0, float(c.get("end", 0)) - float(c.get("st", 0))))) / plan_speed))
             if idx == 0:
                 sample_points.append({
                     "t": min(1.2, max(0.2, dur * 0.35)),
                     "label": f"C01 Hook ({c.get('sticker_text') or '无贴纸'})",
                 })
             sample_points.append({
-                "t": acc_t + dur * 0.5,
+                "t": clip_start + dur * 0.5,
                 "label": f"C{idx + 1:02d} {c.get('category', '')} ({c.get('sticker_text') or '无贴纸'})",
             })
-            acc_t += dur
+            acc_t = max(acc_t + dur, clip_start + dur)
         if acc_t > 2.0:
             sample_points.append({"t": max(0.2, acc_t - 1.1), "label": "结尾 CTA 帧"})
 

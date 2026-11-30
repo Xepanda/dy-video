@@ -2,8 +2,8 @@
 # 依据《会议纪要》+ 2026-10-20 客户决策编制；每个 metric key 在 constraints_map.md 登记纪要原文。
 # 规则：阈值只改本文件，不改代码；本文件版本进入缓存键与 QC 报告。
 
-version: 1.7
-updated: "2026-10-28"
+version: 1.8
+updated: "2026-11-30"
 
 # ============ 变更记录 ============
 # v1.4 (2026-10-27) 工作流重构（反馈驱动）：
@@ -55,11 +55,15 @@ hook_card:
   y_max: 430                      # 纵向定位上限（px）
   face_top_gap_px: 30             # 卡底与人脸顶的最小安全间距（px）
 
-# ============ 封面底图约束（C1~C7, V7）============
+# ============ 封面底图约束（C1~C7, V7；2026-11-30 升级为抖音竖版封面 3:4 标准 1080x1440）============
 cover:
-  sharpness_min: 200              # C1 归一化放大后清晰度门禁（post_scale_sharpness，BLOCK）
-  sharp_admission_min: 80         # C1 扫描期全帧清晰度绝对地板（排除运动模糊垃圾帧）
-  sharp_relative_ratio: 0.8       # C1 扫描期相对校准：准入线 = max(地板, 素材全帧清晰度中位数×0.8)
+  resolution: [1080, 1440]        # 抖音竖版封面标准 3:4（与 9:16 1080x1920 视频分离，上传创作者平台/主页零裁切）
+  aspect_ratio: "3:4"
+  blank_std_min: 14.0             # 封面底图内容活性下限（BLOCK：严禁黑屏/纯色占位封面）
+  blank_mean_min: 22.0            # 封面底图平均亮度下限（BLOCK：严禁暗黑空图）
+  sharpness_min: 100              # C1 归一化放大后清晰度门禁（兼容浅景深直播间虚化背景，仍拦截运动糊脸）
+  sharp_admission_min: 20         # C1 扫描期清晰度绝对地板（配合主体 ROI 清晰度与相对分位校准，避免误杀大光圈直播间）
+  sharp_relative_ratio: 0.8       # C1 扫描期相对校准：准入线 = max(地板, 素材清晰度中位数×0.8)
   face_sharpness_min: 150         # C1 人脸区域清晰度（防放大糊脸）
   # ⚠️ 以下 3 个键**当前无任何代码消费**（2026-10-24 审计确认），保留仅为登记需求。
   #    改它们不会改变任何行为——若要实现，请同步更新 contracts_map.md 的状态列。
@@ -121,16 +125,17 @@ ocr:
   min_box_area_px: 400              # 忽略小于该面积的噪点框（px²）
   enforce_level: BLOCK              # BLOCK（默认）| WARN（店招密集直播间可降级）
 
-# ============ 文本排版约束（C8~C10, C15~C16；版式复刻会议纪要示例图）============
+# ============ 文本排版约束（C8~C10, C15~C16；适配抖音 3:4 1080x1440 竖版封面）============
 text:
   wrap_width_ratio: 0.92          # C9/C16 单行超过 92% 画布宽触发换行
-  line_spacing_ratio: 1.22
-  font_size_base: 96              # C10 商品名基础字号（示例图实测 ~100pt 等效）
-  font_size_min: 64               # C10 商品名字号下限
-  product_name_top_ratio: 0.80    # 名称区顶部（画幅比例，示例图 y≈80%）
+  line_spacing_ratio: 1.18
+  font_size_base: 84              # C10 商品名基础字号（适配 1080x1440 3:4 画幅）
+  font_size_min: 56               # C10 商品名字号下限
+  product_name_top_ratio: 0.78    # 名称区顶部（1440 * 0.78 = 1123px，底部留白 >= 60px）
   product_name_stroke_width: 5    # 商品名深褐描边宽度
-  brand_font_size_en: 74          # C15 品牌英文主标字号
-  brand_font_size_cn: 52          # C15 品牌中文副标字号
+  brand_top_y: 72                 # C15 顶部品牌区起始纵坐标（适配 1080x1440）
+  brand_font_size_en: 68          # C15 品牌英文主标字号
+  brand_font_size_cn: 46          # C15 品牌中文副标字号
   brand_en_gradient: ["#C9A66B", "#8A652F"]   # 品牌青铜渐变（示例图采样校准）
   # —— 决策 2：商品名标准色 = 金色 ——
   product_name_gradient: ["#FFE9A8", "#E8A91E"]
@@ -144,9 +149,9 @@ text:
   brand_cn_fill: "#FFFFFF"
   brand_cn_stroke: "#381E11"
 
-# ============ 封面贴图约束（C11~C14）============
+# ============ 封面贴图约束（C11~C14；适配抖音 3:4 1080x1440 竖版封面）============
 sticker:
-  size: 280                       # C11 正方形边长
+  size: 240                       # C11 正方形边长（1080x1440 双图垂直堆叠不压顶底文字）
   # 2026-10-28 自然过渡贴图（反馈：右侧商品图不得生硬）
   use_adapter_edges: true         # 启用羽化/渐变融合/去晕边缘处理
   sticker_feather_px: 10          # 贴图外边缘淡化宽度（反馈收敛：只要边缘柔和一些）
@@ -174,7 +179,7 @@ sticker:
       alpha_scale: 0.42           # 投影浓度 0~1
       color: "#1A0D07"
   margin_a: 32                    # C12 靠左/靠右距离 a
-  gap_a: 32                       # C13 两图间距 a
+  gap_a: 28                       # C13 两图间距 a
   side: right                     # C12 left | right
   # 2026-10-24 需求变更：原先并排（horizontal）→ 改为**靠右对齐、从上到下垂直堆叠**。
   # vertical 时两张贴图整体垂直居中（vertical_center），左内容区（人物）不受影响。
@@ -184,7 +189,7 @@ sticker:
   radius: 20                      # C14 贴图圆角半径
   border_color: "#E2E8F0"         # C14 贴图描边色
   border_width: 0                 # 2026-10-28 反馈：浅色描边即"白边"，默认关闭（0=无描边）
-  vertical_center: 960            # C13 两图组合块中心 y
+  vertical_center: 720            # C13 两图组合块中心 y（1440 * 0.50 = 720）
 
 # ============ 视频顶部平台标识条（2026-10-24 新增）============
 # 视频画面最上方的平台/店铺账号标识区（抖音生态的"账号角标"位置）。
@@ -260,6 +265,7 @@ split_effect:
 # ============ 视频成片约束（V1~V6, V8）============
 video:
   duration_range: [45, 65]        # V1
+  playback_speed: 1.15            # 默认播放倍速（1.1~1.2x 提节奏，成片总时长仍锁定 duration_range）
   resolution: [1080, 1920]        # V2
   fps: 60                         # 全局统一 60fps（2026-10-25 决策，覆盖原决策 4 的 30fps）
   subtitle_margin_v_min: 220      # V5 小黄车避让
@@ -382,8 +388,8 @@ slicing_rules:
     # 音频侧是否随视频做交叉淡化（acrossfade）。
     # 参考片实测：硬切处是数字静音 → 不同步淡化（false）。
     audio_crossfade: false
-    # 10ms 防爆音微淡化（D1 §1.5.3 / 改进 1 / C12）：消除硬切接缝处零交叉截断导致的 Click/Pop
-    micro_afade_sec: 0.01
+    # 25ms 防爆音与呼吸平滑微淡化：消除硬切接缝处的截断生硬感与 Click/Pop
+    micro_afade_sec: 0.025
     # 硬切时是否在切点插入极短静音（"接缝静音"）。
     # 参考片实测切点处为数字静音，但那是**拼接产物**而非有意设计，
     # 故默认 false——不刻意制造静音，靠素材本身的自然气口。

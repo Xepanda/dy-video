@@ -172,19 +172,19 @@ class TestFramingNormalization(unittest.TestCase):
 
         frame = np.full((1920, 1088, 3), 128, dtype=np.uint8)
         landmarks = [MockLandmark(0.5, 0.5) for _ in range(33)]
-        # 半身构图：鼻 0.30、肩 0.38、膝 0.55、踝 0.62（人体高 ~891px）
+        # 半身宽幅构图（3:4 1080x1440 画布）：鼻 0.30、肩 0.38、膝 0.50、踝 0.55（人体高 ~660px，人宽 650px）
         landmarks[0] = MockLandmark(0.5, 0.30)
         landmarks[11] = MockLandmark(0.30, 0.38)
         landmarks[12] = MockLandmark(0.70, 0.38)
-        landmarks[25] = MockLandmark(0.36, 0.55)
-        landmarks[26] = MockLandmark(0.64, 0.55)
-        landmarks[27] = MockLandmark(0.38, 0.62)
-        landmarks[28] = MockLandmark(0.62, 0.62)
+        landmarks[25] = MockLandmark(0.36, 0.46)
+        landmarks[26] = MockLandmark(0.64, 0.46)
+        landmarks[27] = MockLandmark(0.38, 0.50)
+        landmarks[28] = MockLandmark(0.62, 0.50)
 
         # 人体轮廓宽 650px（手臂张开）
         seg = np.zeros((1920, 1088), dtype=np.float32)
-        for y in range(400, 1300):
-            half = int(325 * (1 - abs(y - 850) / 450.0))
+        for y in range(400, 1120):
+            half = int(325 * (1 - abs(y - 760) / 360.0))
             cx = 544
             seg[y, cx - half:cx + half] = 1.0
 
