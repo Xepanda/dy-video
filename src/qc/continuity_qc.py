@@ -48,8 +48,10 @@ class ContinuityAuditor:
         for i in range(n - 1):
             left = ordered_clips[i]
             right = ordered_clips[i + 1]
-            cid_l = left.get("candidate_id") or left.get("id") or f"clip_{i}"
-            cid_r = right.get("candidate_id") or right.get("id") or f"clip_{i+1}"
+            left_merged = left.get("merged_candidate_ids") or []
+            right_merged = right.get("merged_candidate_ids") or []
+            cid_l = (left_merged[-1] if left_merged else None) or left.get("candidate_id") or left.get("id") or f"clip_{i}"
+            cid_r = (right_merged[0] if right_merged else None) or right.get("candidate_id") or right.get("id") or f"clip_{i+1}"
             seam_id = f"seam_{i+1:03d}"
 
             cand_l = candidates_map.get(cid_l, left)

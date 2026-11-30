@@ -21,6 +21,119 @@ from src.tools.build_plan import build_plan, build_blocks, is_blacklisted, _deri
 from src.core.category_profile import load_category_profile
 
 
+DEFAULT_PLAYBACK_SPEED = 1.15
+MIN_PLAYBACK_SPEED = 0.8
+MAX_PLAYBACK_SPEED = 1.5
+
+
+def resolve_playback_speed(
+    proposal: Optional[Dict[str, Any]] = None,
+    spec_data: Optional[Dict[str, Any]] = None,
+    constraints: Optional[Dict[str, Any]] = None,
+) -> float:
+    """解析生效播放倍速（优先级：proposal > spec.options.playback_speed/features.speech_rate > constraints.video.playback_speed > 1.15）。"""
+    cand_val = None
+    if isinstance(proposal, dict) and proposal.get("playback_speed") is not None:
+        cand_val = proposal.get("playback_speed")
+    if cand_val is None and isinstance(spec_data, dict):
+        opts = spec_data.get("options") or {}
+        if opts.get("playback_speed") is not None:
+            cand_val = opts.get("playback_speed")
+        else:
+            feats = opts.get("features") or {}
+            if isinstance(feats, dict) and feats.get("speech_rate") is not None:
+                cand_val = feats.get("speech_rate")
+    if cand_val is None and isinstance(constraints, dict):
+        v_cfg = constraints.get("video") or {}
+        if v_cfg.get("playback_speed") is not None:
+            cand_val = v_cfg.get("playback_speed")
+        else:
+            f_vals = (constraints.get("features") or {}).get("values") or {}
+            if f_vals.get("speech_rate") is not None:
+                cand_val = f_vals.get("speech_rate")
+    try:
+        speed = float(cand_val) if cand_val is not None else DEFAULT_PLAYBACK_SPEED
+    except (TypeError, ValueError):
+        speed = DEFAULT_PLAYBACK_SPEED
+    return round(min(MAX_PLAYBACK_SPEED, max(MIN_PLAYBACK_SPEED, speed)), 3)
+
+
+def merge_contiguous_clips(
+    clips: List[Dict[str, Any]],
+    max_gap_sec: float = 1.2,
+    clip_overrides: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """合并相邻且来自同一源素材、时间连续的切片（gap <= max_gap_sec），消除同段连续口播被硬切打断的突兀感。"""
+    if len(clips) <= 1:
+        return clips
+    overrides = clip_overrides or {}
+    merged: List[Dict[str, Any]] = []
+    for cur in clips:
+        if not merged:
+            item = dict(cur)
+            item["merged_candidate_ids"] = [cur["candidate_id"]]
+            merged.append(item)
+            continue
+        prev = merged[-1]
+        cur_ov = overrides.get(cur["candidate_id"]) if isinstance(overrides.get(cur["candidate_id"]), dict) else {}
+        same_src = (
+            prev.get("source_file")
+            and cur.get("source_file")
+            and os.path.normcase(str(prev["source_file"])) == os.path.normcase(str(cur["source_file"]))
+        )
+        gap = round(float(cur["st"]) - float(prev["end"]), 3)
+        # 仅在同一源素材、正向连续（0 <= gap <= max_gap_sec）、无特效切换（如 hflip/split）、无显式独立贴纸覆写时合并
+        can_merge = (
+            same_src
+            and -0.05 <= gap <= max_gap_sec
+            and prev.get("effect", "none") == cur.get("effect", "none")
+            and prev.get("effect", "none") != "split"
+            and abs(float(prev.get("zoom", 1.0)) - float(cur.get("zoom", 1.0))) < 0.01
+            and not cur_ov.get("keep_separate")
+            and ("sticker_text" not in cur_ov or cur_ov.get("sticker_text") == prev.get("sticker_text"))
+        )
+        if can_merge:
+            prev["end"] = max(float(prev["end"]), float(cur["end"]))
+            prev["dur"] = round(float(prev["end"]) - float(prev["st"]), 3)
+            prev["source_end_ms"] = max(int(prev.get("source_end_ms", 0)), int(cur.get("source_end_ms", 0)))
+            prev_txt = str(prev.get("text", "") or "").strip()
+            cur_txt = str(cur.get("text", "") or "").strip()
+            if cur_txt and cur_txt not in prev_txt:
+                joined = f"{prev_txt} {cur_txt}".strip()
+                prev["text"] = joined
+                prev["full_text"] = joined
+                prev["desc"] = (joined[:24] + "…") if len(joined) > 24 else joined
+            prev["merged_candidate_ids"] = list(prev.get("merged_candidate_ids") or [prev["candidate_id"]]) + [cur["candidate_id"]]
+            # 合并后保留更长的 evidence_refs 与 matched_selling_points；
+            # 尾部截断类风险（INCOMPLETE_SENTENCE/TRUNCATED_WORD/ACTION_BREAK）随内部切点消除，仅以新尾段 cur 为准
+            for list_key in ("evidence_refs", "matched_selling_points"):
+                comb = list(prev.get(list_key) or [])
+                for v in (cur.get(list_key) or []):
+                    if v not in comb:
+                        comb.append(v)
+                prev[list_key] = comb
+            _tail_boundary_risks = {"INCOMPLETE_SENTENCE", "TRUNCATED_WORD", "ACTION_BREAK"}
+            merged_risks = [r for r in (prev.get("risks") or []) if r not in _tail_boundary_risks]
+            for r in (cur.get("risks") or []):
+                if r not in merged_risks:
+                    merged_risks.append(r)
+            prev["risks"] = merged_risks
+        else:
+            item = dict(cur)
+            item["merged_candidate_ids"] = [cur["candidate_id"]]
+            merged.append(item)
+
+    # 重编连续的 clip id，并确保末段保持 decision_closing 标记
+    for i, c in enumerate(merged, 1):
+        cat = c.get("category", "fit")
+        if i == 1:
+            c["is_hook"] = True
+        else:
+            c["is_hook"] = False
+        c["id"] = f"c{i:02d}_{cat}"
+    return merged
+
+
 def _derive_verified_sticker(
     cat: str,
     role: str,
@@ -203,6 +316,11 @@ def compile_v3_plan(
             clip_obj["agent_visual_override"] = cand["agent_visual_override"]
         clips.append(clip_obj)
 
+    # 若开启连续口播段合并（默认 True），把同源时间无缝衔接的相邻候选合并为单段自然口播，消除段内硬切割裂
+    if proposal.get("merge_contiguous", True):
+        max_gap = float(proposal.get("merge_contiguous_max_gap_sec", 1.2) or 1.2)
+        clips = merge_contiguous_clips(clips, max_gap_sec=max_gap, clip_overrides=clip_overrides)
+
     # 若 Agent 未显式指定 effect，保留默认规则：允许 1 处镜像打破站位单一感
     if not has_explicit_effect_override:
         for clip in clips[1:]:
@@ -211,7 +329,13 @@ def compile_v3_plan(
                 clip["effect_reason"] = "打破连续分镜的站位单一感（SKILL 2.1）"
                 break
 
-    total_dur = round(sum(c["dur"] for c in clips), 3)
+    playback_speed = resolve_playback_speed(proposal, spec_data, constraints)
+    for clip in clips:
+        clip["playback_speed"] = playback_speed
+        clip["output_dur"] = round(float(clip["dur"]) / playback_speed, 3)
+
+    raw_total_dur = round(sum(c["dur"] for c in clips), 3)
+    total_dur = round(raw_total_dur / playback_speed, 3)
 
     sources_in_plan = sorted({c["source_file"] for c in clips if c.get("source_file")})
     primary_video = raw_video_path or (sources_in_plan[0] if sources_in_plan else "")
@@ -234,6 +358,8 @@ def compile_v3_plan(
         "generator": "v33_visual_director",
         "proposal_id": proposal.get("proposal_id"),
         "style": proposal.get("style"),
+        "playback_speed": playback_speed,
+        "raw_total_duration": raw_total_dur,
         "total_duration": total_dur,
         "selling_points": proposal.get("selling_point_coverage", []),
         "domain_profile": cat_profile.get("profile_id", "womenswear"),
@@ -262,6 +388,8 @@ def compile_v3_plan(
         "raw_video_path": os.path.abspath(primary_video) if primary_video else "",
         "multi_source": len(sources_in_plan) > 1,
         "sources_used": sources_in_plan,
+        "playback_speed": playback_speed,
+        "raw_total_duration": raw_total_dur,
         "total_expected_duration": total_dur,
         "clips": clips,
         "brand": spec_data.get("brand", {}) or {},

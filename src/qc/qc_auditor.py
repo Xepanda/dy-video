@@ -568,6 +568,10 @@ class QcAuditor:
                 self._assert(True, "字幕无繁体字",
                              f"字形审计不可用（跳过）: {str(e)[:60]}", level="WARN")
 
+        # ---- B10a 封面尺寸比例与非黑屏底图校验（抖音竖版 3:4 1080x1440 + 零黑屏门禁）----
+        if cover_path and os.path.exists(cover_path):
+            self._audit_cover_visual_health(cover_path, self.constraints.get("cover", {}) or {})
+
         # ---- B10 封面渲染几何复测 ----
         if cover_meta_path and os.path.exists(cover_meta_path):
             self._audit_cover_geometry(cover_meta_path)
@@ -1064,36 +1068,93 @@ class QcAuditor:
                              metric_key="final_asr_verify",
                              measured=c.get("measured"), threshold=c.get("threshold"))
 
+    def _audit_cover_visual_health(self, cover_path: str, cover_c: Dict[str, Any]) -> None:
+        """封面尺寸比例（抖音竖版 3:4 1080x1440）与非黑屏底图门禁（BLOCK）。"""
+        exp_res = cover_c.get("resolution") or [1080, 1440]
+        exp_w, exp_h = int(exp_res[0]), int(exp_res[1])
+        std_min = float(cover_c.get("blank_std_min", 14.0) or 14.0)
+        mean_min = float(cover_c.get("blank_mean_min", 22.0) or 22.0)
+        try:
+            import cv2
+            img = cv2_imread(cover_path)
+            if img is None:
+                self._assert(False, "封面尺寸与比例合规性", f"无法读取封面图像: {cover_path}",
+                             metric_key="cover.resolution")
+                self._assert(False, "封面底图非黑屏校验", f"无法读取封面图像: {cover_path}",
+                             metric_key="cover.blank_std_min")
+                return
+            h, w = img.shape[:2]
+            ok_dim = (w == exp_w and h == exp_h)
+            self._assert(
+                ok_dim,
+                "封面尺寸与比例合规性",
+                f"实测 {w}x{h}（抖音竖版封面标准 {exp_w}x{exp_h}，比例 {cover_c.get('aspect_ratio', '3:4')}）",
+                metric_key="cover.resolution",
+                measured=[w, h],
+                threshold=[exp_w, exp_h],
+            )
+            # 抽样主画幅中左区域（避开顶部品牌字、底部商品名与右侧商品贴图），拦截纯黑/纯灰占位底图
+            y0, y1 = int(h * 0.22), int(h * 0.74)
+            x0, x1 = int(w * 0.08), int(w * 0.66)
+            roi = img[y0:y1, x0:x1]
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            std_val = float(gray.std())
+            mean_val = float(gray.mean())
+            ok_visual = (std_val >= std_min and mean_val >= mean_min)
+            self._assert(
+                ok_visual,
+                "封面底图非黑屏校验",
+                f"主画面区域 std={std_val:.1f}（要求 >= {std_min}），亮度均值={mean_val:.1f}（要求 >= {mean_min}）"
+                + ("" if ok_visual else "｜疑似黑屏或纯色占位封面，禁止交付"),
+                metric_key="cover.blank_std_min",
+                measured={"std": round(std_val, 2), "mean": round(mean_val, 2)},
+                threshold={"std_min": std_min, "mean_min": mean_min},
+            )
+        except Exception as e:
+            self._assert(False, "封面底图非黑屏校验", f"封面图像检测异常: {e}",
+                         metric_key="cover.blank_std_min")
+
     def _audit_cover_geometry(self, cover_meta_path: str) -> None:
-        """封面渲染几何复测：元素坐标与 meta 一致性 + 安全区。"""
+        """封面渲染几何复测：元素坐标与 meta 一致性 + 安全区（自适应画布尺寸）。"""
         with open(cover_meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
         elements = meta.get("elements", {})
+        cover_c = self.constraints.get("cover", {}) or {}
+        text_c = self.constraints.get("text", {}) or {}
+        default_res = cover_c.get("resolution") or [1080, 1440]
+        canvas = meta.get("canvas") or default_res
+        out_w = int(canvas[0]) if len(canvas) >= 2 else int(default_res[0])
+        out_h = int(canvas[1]) if len(canvas) >= 2 else int(default_res[1])
 
-        # 品牌区在顶部（y < 400，允许无品牌包装）
+        # 品牌区在顶部安全区（y < 0.25 * out_h，允许无品牌包装）
         brand = elements.get("brand_en", {})
         is_plain = brand.get("plain") is True or not brand.get("lines")
-        ok_brand = is_plain or (bool(brand) and brand.get("top_y", 9999) < 400 and brand.get("center_x") == 540)
+        brand_y_limit = int(round(out_h * 0.25))
+        ok_brand = is_plain or (bool(brand) and brand.get("top_y", 9999) < brand_y_limit and brand.get("center_x") == out_w // 2)
         self._assert(ok_brand, "封面品牌区几何",
                      "无品牌包装模式豁免" if is_plain else (
-                         f"品牌标 top_y={brand.get('top_y')}, center_x={brand.get('center_x')}"
+                         f"品牌标 top_y={brand.get('top_y')}, center_x={brand.get('center_x')} (画布 {out_w}x{out_h})"
                          if brand else "缺少品牌区 meta"),
                      metric_key="text.brand_bbox")
 
-        # 商品名在下方（y >= 1536 即 80% 画幅）且底部留白 >= 80px（避让小黄车）
+        # 商品名在下方（y >= product_name_top_ratio * out_h）且底部留白 >= 60px
         prod = elements.get("product_name", {})
-        ok_prod = bool(prod) and prod.get("top_y", 0) >= 1536 and \
-            (1920 - prod.get("bottom_y", 1920)) >= 80
+        top_ratio = float(text_c.get("product_name_top_ratio", 0.78) or 0.78)
+        min_top_y = int(out_h * min(top_ratio, 0.78)) - 4
+        min_bottom_margin = 60 if out_h <= 1500 else 80
+        bottom_margin = out_h - prod.get("bottom_y", out_h)
+        ok_prod = bool(prod) and prod.get("top_y", 0) >= min_top_y and bottom_margin >= min_bottom_margin
         self._assert(ok_prod, "封面商品名几何",
                      f"商品名 top_y={prod.get('top_y')}, bottom_y={prod.get('bottom_y')}, "
-                     f"底部留白 {1920 - prod.get('bottom_y', 1920)}px（>=80 避让小黄车）"
+                     f"底部留白 {bottom_margin}px（>={min_bottom_margin}，画布高 {out_h}）"
                      if prod else "缺少商品名 meta",
                      metric_key="text.product_name_bbox")
 
-        # 贴图几何（280 正方形 + 边距 32；支持 horizontal/vertical 布局）
+        # 贴图几何（支持 horizontal/vertical 布局，按 constraints.sticker 校验）
         sticker_c = self.constraints.get("sticker", {}) or {}
-        size = sticker_c.get("size", 280)
-        margin_a = sticker_c.get("margin_a", 32)
+        size = int(sticker_c.get("size", 240) or 240)
+        margin_a = int(sticker_c.get("margin_a", 32) or 32)
+        gap_a = int(sticker_c.get("gap_a", 28) or 28)
         ok_sticker = True
         detail = "无贴图"
         for key in ("sticker_1", "sticker_2"):
@@ -1106,18 +1167,16 @@ class QcAuditor:
                 continue
             w, h = box[2] - box[0], box[3] - box[1]
             side = st.get("side", "right")
-            layout = st.get("layout", "horizontal")
+            layout = st.get("layout", "vertical")
             if key == "sticker_1":
                 if layout == "horizontal" and elements.get("sticker_2"):
-                    expect_x = 1080 - margin_a - size * 2 - sticker_c.get("gap_a", 32) \
-                        if side == "right" else margin_a
+                    expect_x = out_w - margin_a - size * 2 - gap_a if side == "right" else margin_a
                 else:
-                    expect_x = 1080 - size - margin_a if side == "right" else margin_a
+                    expect_x = out_w - size - margin_a if side == "right" else margin_a
             else:
-                # sticker_2：并排时为右侧卡片，堆叠时为下方卡片
                 s1 = elements.get("sticker_1", {}).get("box", [0, 0, 0, 0])
                 if layout == "horizontal":
-                    expect_x = s1[2] + sticker_c.get("gap_a", 32) if side == "right" else s1[2] + sticker_c.get("gap_a", 32)
+                    expect_x = s1[2] + gap_a
                 else:
                     expect_x = s1[0]
             if not (w == size and h == size and box[0] == expect_x):

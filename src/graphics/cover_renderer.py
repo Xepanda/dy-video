@@ -23,10 +23,10 @@ import json
 import math
 from typing import List, Dict, Any, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops, ImageOps
 
 OUT_W = 1080
-OUT_H = 1920
+OUT_H = 1440  # 抖音竖版封面官方标准 3:4（与 9:16 1080x1920 视频独立）
 
 FONT_BOLD = "C:/Windows/Fonts/msyhbd.ttc" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_HEAVY = "C:/Windows/Fonts/simhei.ttf" if os.name == "nt" else FONT_BOLD
@@ -47,27 +47,32 @@ PRODUCT_GRADIENT_TOP = (255, 233, 170, 255)    # #FFE9A8
 PRODUCT_GRADIENT_BOTTOM = (232, 169, 30, 255)  # #E8A91E
 
 DEFAULTS = {
+    "cover": {
+        "resolution": [OUT_W, OUT_H],
+        "aspect_ratio": "3:4",
+    },
     "text": {
         "wrap_width_ratio": 0.92,
-        "line_spacing_ratio": 1.22,
-        "font_size_base": 96,
-        "font_size_min": 64,
-        "brand_font_size_en": 74,
-        "brand_font_size_cn": 52,
+        "line_spacing_ratio": 1.18,
+        "font_size_base": 84,
+        "font_size_min": 56,
+        "brand_top_y": 72,
+        "brand_font_size_en": 68,
+        "brand_font_size_cn": 46,
         "product_name_shear": -0.12,
         "product_name_stroke_width": 5,
-        "product_name_top_ratio": 0.80,   # 名称区顶部（画幅比例）
+        "product_name_top_ratio": 0.78,   # 名称区顶部（画幅比例）
     },
     "sticker": {
-        "size": 280,
+        "size": 240,
         "margin_a": 32,
-        "gap_a": 32,
+        "gap_a": 28,
         "side": "right",
         "layout": "vertical",           # vertical（上下堆叠，靠右对齐）| horizontal（两张并排）
         "radius": 20,
         "border_color": "#E2E8F0",
-        "border_width": 2,
-        "vertical_center": 960,
+        "border_width": 0,
+        "vertical_center": 720,
     },
 }
 
@@ -238,8 +243,14 @@ def wrap_text_to_width(
 class MixCityCoverRenderer:
     def __init__(self, constraints: Dict[str, Any] = None):
         constraints = constraints or _load_constraints()
+        cover_c = {**DEFAULTS["cover"], **(constraints.get("cover", {}) or {})}
+        res = cover_c.get("resolution") or [OUT_W, OUT_H]
+        self.out_w = int(res[0]) if isinstance(res, (list, tuple)) and len(res) >= 2 else OUT_W
+        self.out_h = int(res[1]) if isinstance(res, (list, tuple)) and len(res) >= 2 else OUT_H
+        self.aspect_ratio = str(cover_c.get("aspect_ratio") or f"{self.out_w}:{self.out_h}")
         text_c = {**DEFAULTS["text"], **(constraints.get("text", {}) or {})}
         sticker_c = {**DEFAULTS["sticker"], **(constraints.get("sticker", {}) or {})}
+        self.cover_c = cover_c
         self.text_c = text_c
         self.sticker_c = sticker_c
         self.font_h1 = ImageFont.truetype(FONT_HEAVY, int(text_c["brand_font_size_en"]))
@@ -259,21 +270,23 @@ class MixCityCoverRenderer:
         output_path: str,
         meta_output_path: str = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """生成标准 1080x1920 MIXCITY 封面，并返回渲染几何 meta（供 QC 复测）。"""
+        """生成抖音标准 3:4（1080x1440）MIXCITY 封面，并返回渲染几何 meta（供 QC 复测）。"""
         if not os.path.exists(base_frame_path):
             raise FileNotFoundError(f"底图文件未找到: {base_frame_path}")
 
+        out_w, out_h = self.out_w, self.out_h
         base = Image.open(base_frame_path).convert("RGBA")
-        if base.size != (OUT_W, OUT_H):
-            if base.size[1] == OUT_H and base.size[0] > OUT_W:
-                left = (base.size[0] - OUT_W) // 2
-                base = base.crop((left, 0, left + OUT_W, OUT_H))
-            else:
-                base = base.resize((OUT_W, OUT_H), Image.LANCZOS)
+        if base.size != (out_w, out_h):
+            # 等比居中偏上裁切（centering y=0.28 保护人像头部与上装主体，杜绝 9:16→3:4 拉伸变形）
+            base = ImageOps.fit(base, (out_w, out_h), method=Image.LANCZOS, centering=(0.5, 0.28))
 
-        overlay = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
+        overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
-        meta: Dict[str, Any] = {"canvas": [OUT_W, OUT_H], "elements": {}}
+        meta: Dict[str, Any] = {
+            "canvas": [out_w, out_h],
+            "aspect_ratio": self.aspect_ratio,
+            "elements": {},
+        }
 
         # -------------------------------------------------------------
         # 1. 顶部品牌区（自动换行 C16）
@@ -291,15 +304,15 @@ class MixCityCoverRenderer:
         else:
             brand_cn = "深圳高端女装" if brand_en == "MIXCITY" else ""
 
-        max_text_w = OUT_W * self.text_c["wrap_width_ratio"]
-        y_after_en = 125
+        max_text_w = out_w * self.text_c["wrap_width_ratio"]
+        y_en = int(self.text_c.get("brand_top_y", round(out_h * 0.05)))
+        y_after_en = y_en
 
         if brand_en:
             en_lines, f_en = wrap_text_to_width(
                 draw, brand_en, self.font_h1, max_text_w,
                 min_font_size=int(self.text_c["brand_font_size_cn"]),
                 base_size=int(self.text_c["brand_font_size_en"]))
-            y_en = 125
             line_h = int(self.text_c["brand_font_size_en"] * 1.15)
             for li, line in enumerate(en_lines):
                 yy = y_en + li * line_h
@@ -311,43 +324,43 @@ class MixCityCoverRenderer:
                 shadow, _ = render_gradient_sheared_text(
                     line, f_en, COLOR_BRAND_SHADOW, COLOR_BRAND_SHADOW,
                     COLOR_BRAND_SHADOW, stroke_width=4, shear=0.0)
-                pos_x = (OUT_W - strip.width) // 2
+                pos_x = (out_w - strip.width) // 2
                 overlay.alpha_composite(shadow, (pos_x + 2, yy + 4))
                 overlay.alpha_composite(strip, (pos_x, yy))
             y_after_en = y_en + len(en_lines) * line_h
             meta["elements"]["brand_en"] = {
                 "lines": en_lines, "font_size": f_en.size,
                 "top_y": y_en, "bottom_y": y_after_en,
-                "center_x": OUT_W // 2,
+                "center_x": out_w // 2,
             }
         else:
             meta["elements"]["brand_en"] = {
                 "lines": [], "font_size": 0, "top_y": 0, "bottom_y": 0,
-                "center_x": OUT_W // 2, "plain": True,
+                "center_x": out_w // 2, "plain": True,
             }
 
         if brand_cn:
             cn_lines, f_cn = wrap_text_to_width(
                 draw, brand_cn, self.font_sub, max_text_w,
-                min_font_size=36, base_size=int(self.text_c["brand_font_size_cn"]))
+                min_font_size=34, base_size=int(self.text_c["brand_font_size_cn"]))
             y_cn = y_after_en + 4
             for li, line in enumerate(cn_lines):
                 yy = y_cn + li * int(self.text_c["brand_font_size_cn"] * 1.15)
-                draw.text((OUT_W // 2 + 1, yy + 3), line, font=f_cn,
+                draw.text((out_w // 2 + 1, yy + 3), line, font=f_cn,
                           fill=COLOR_BRAND_SHADOW, anchor="mt", stroke_width=3,
                           stroke_fill=COLOR_BRAND_SHADOW)
-                draw.text((OUT_W // 2, yy), line, font=f_cn,
+                draw.text((out_w // 2, yy), line, font=f_cn,
                           fill=COLOR_WHITE, anchor="mt", stroke_width=3.5,
                           stroke_fill=COLOR_BRAND_STROKE)
             meta["elements"]["brand_cn"] = {
                 "lines": cn_lines, "font_size": f_cn.size,
                 "top_y": y_cn, "bottom_y": y_cn + len(cn_lines) * int(self.text_c["brand_font_size_cn"] * 1.15),
-                "center_x": OUT_W // 2,
+                "center_x": out_w // 2,
             }
         else:
             meta["elements"]["brand_cn"] = {
                 "lines": [], "font_size": 0, "top_y": 0, "bottom_y": 0,
-                "center_x": OUT_W // 2, "plain": True,
+                "center_x": out_w // 2, "plain": True,
             }
 
         # -------------------------------------------------------------
@@ -364,7 +377,9 @@ class MixCityCoverRenderer:
         gap_a = int(self.sticker_c["gap_a"])
         side = product_info.get("sticker_side") or self.sticker_c.get("side", "right")
         layout = self.sticker_c.get("layout", "horizontal")
-        v_center = int(self.sticker_c["vertical_center"])
+        v_center = int(self.sticker_c.get("vertical_center", out_h // 2))
+        if v_center > out_h - card_size // 2:
+            v_center = out_h // 2
 
         # 计算卡片位置列表（保持右侧靠边 a、整体垂直居中）
         card_boxes = []
@@ -372,14 +387,14 @@ class MixCityCoverRenderer:
             if layout == "horizontal" and num_cards == 2:
                 # 并排：整体宽 = 2*size + gap，靠右 margin_a，纵向居中
                 group_w = card_size * 2 + gap_a
-                gx0 = OUT_W - margin_a - group_w if side == "right" else margin_a
+                gx0 = out_w - margin_a - group_w if side == "right" else margin_a
                 gy0 = v_center - card_size // 2
                 card_boxes = [(gx0, gy0), (gx0 + card_size + gap_a, gy0)]
             else:
                 # 堆叠（或单张）：整体高 = n*size + (n-1)*gap，靠右 margin_a，纵向居中
                 group_h = card_size * num_cards + gap_a * (num_cards - 1)
                 gy0 = v_center - group_h // 2
-                gx0 = OUT_W - card_size - margin_a if side == "right" else margin_a
+                gx0 = out_w - card_size - margin_a if side == "right" else margin_a
                 for i in range(num_cards):
                     card_boxes.append((gx0, gy0 + i * (card_size + gap_a)))
 
@@ -552,11 +567,11 @@ class MixCityCoverRenderer:
                     line, f, self.gradient_top, self.gradient_bottom,
                     COLOR_PRODUCT_STROKE, stroke_width=stroke_w,
                     shear=float(self.text_c["product_name_shear"]))
-                pos_x = (OUT_W - strip.width) // 2
+                pos_x = (out_w - strip.width) // 2
                 overlay.alpha_composite(strip, (pos_x, y_pos + li * line_spacing))
             return len(lines) * line_spacing
 
-        pos1_y = int(OUT_H * float(self.text_c.get("product_name_top_ratio", 0.80)))
+        pos1_y = int(out_h * float(self.text_c.get("product_name_top_ratio", 0.78)))
         h1 = render_prod_line(t1, pos1_y)
         h2 = render_prod_line(t2, pos1_y + h1 + 8) if t2 else 0
         meta["elements"]["product_name"] = {
@@ -568,9 +583,13 @@ class MixCityCoverRenderer:
         }
 
         # -------------------------------------------------------------
-        # 3.5 可读性渐变遮罩（2026-10-27：全幅底图下保证文字可读）
+        # 3.5 可读性渐变遮罩（2026-10-27：全幅底图下保证文字可读，按画布高比例缩放）
         # -------------------------------------------------------------
-        base = apply_readability_scrims(base)
+        base = apply_readability_scrims(
+            base,
+            top_h=int(out_h * 0.24),
+            bottom_start_ratio=0.68,
+        )
 
         # -------------------------------------------------------------
         # 4. 合成输出

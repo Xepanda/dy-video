@@ -700,7 +700,7 @@ class TestQcAuditor(unittest.TestCase):
         # 版本号随阈值演进而递增（v1.0→v1.2），断言"已登记且 >=1"而非写死
         self.assertGreaterEqual(c.get("version", 0), 1)
         self.assertIn("funnel", c.get("video", {}))
-        self.assertEqual(c["sticker"]["size"], 280)
+        self.assertEqual(c["sticker"]["size"], 240)
 
 
 if __name__ == "__main__":

@@ -155,7 +155,11 @@ def ffprobe_get_duration(path: str) -> float:
     return float(out.strip())
 
 
-def build_clip_filter(clip: Dict[str, Any], zoom_c: Dict[str, Any] = None) -> str:
+def build_clip_filter(
+    clip: Dict[str, Any],
+    zoom_c: Dict[str, Any] = None,
+    playback_speed: float = 1.0,
+) -> str:
     """构建单切片滤镜链：可选镜像 → 居中裁切 1080x1920 → 定时缓动推镜 → 帧率锁定 + PTS归零。
 
     支持的 clip 效果参数（plan.schema.json）：
@@ -181,10 +185,13 @@ def build_clip_filter(clip: Dict[str, Any], zoom_c: Dict[str, Any] = None) -> st
     ya = float(clip.get("y_anchor", zoom_c.get("y_anchor", 0.35)) or 0.35)
     effect = clip.get("effect", "none")
 
+    speed = float(playback_speed or clip.get("playback_speed") or 1.0)
     parts = []
     if effect == "hflip":
         parts.append("hflip")
     parts.append(f"crop={OUT_W}:{OUT_H}:(iw-{OUT_W})/2:0")
+    if abs(speed - 1.0) > 1e-4:
+        parts.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")
     parts.append(f"fps={FPS}")
 
     zoom_on = bool(zoom_c.get("enabled", True))
@@ -668,13 +675,15 @@ class VideoAssembler:
             return {}
 
     def _extract_clip(self, c: Dict[str, Any], src: str,
-                      out_clip: str) -> None:
-        """抽取单个分镜：主滤镜链 + 放大镜 + 违规消音 + 违规打码。
+                      out_clip: str, playback_speed: float = 1.0) -> None:
+        """抽取单个分镜：主滤镜链 + 放大镜 + 违规消音 + 违规打码 + 可选倍速。
 
-        简单路径（无放大镜/打码）：-vf 主链 + -af 消音链（旧行为兼容）。
+        简单路径（无放大镜/打码）：-vf 主链 + -af 消音/倍速链（原速时与旧行为完全一致）。
         复合路径：-filter_complex（掩码 alphamerge + 像素化 overlay）。
         """
         dur = float(c.get("dur", 0))
+        speed = float(playback_speed or c.get("playback_speed") or 1.0)
+        out_dur = round(dur / speed, 3) if speed > 0 else dur
         magn_c = self.constraints.get("magnifier_effect", {}) or {}
         handling = ((self.violation_handling.get("clips", {}) or {})
                     .get(c["id"], {}) or {})
@@ -687,31 +696,34 @@ class VideoAssembler:
         if magnifier_on and assets is None:
             magnifier_on = False
 
-        # —— 音频链：消音表达式（相对分镜本地时间）——
-        # 2026-10-28 接线 violation_words.handling.mute_fade_ms（此前硬编码 0.08）：
-        # 淡变时长从约束读取，改配置即生效（默认 80ms，防爆音）。
+        # —— 音频链：消音表达式（相对原速分镜本地时间）→ 可选 atempo 变速 ——
         vw_h = (self.constraints.get("violation_words", {}) or {}).get(
             "handling", {}) or {}
         mute_fade = float(vw_h.get("mute_fade_ms", 80) or 80) / 1000.0
         af_chain = ["asetpts=PTS-STARTPTS"]
         for (a, b) in mute_ranges:
             af_chain.append(self._mute_filter(a, b, fade=mute_fade))
+        if abs(speed - 1.0) > 1e-4:
+            af_chain.append(f"atempo={speed:.4f}")
+            af_chain.append("asetpts=PTS-STARTPTS")
 
         # —— 简单路径 -—
         if not magnifier_on and not mosaic_regions:
-            vf = build_clip_filter(c, self.constraints.get("zoom_effect", {}) or {})
+            vf = build_clip_filter(
+                c, self.constraints.get("zoom_effect", {}) or {}, playback_speed=speed
+            )
             self._run_cmd([
                 "ffmpeg", "-y",
                 "-ss", f"{c['st']:.3f}",
-                "-i", src,
                 "-t", f"{dur:.3f}",
+                "-i", src,
                 "-avoid_negative_ts", "make_zero",
                 "-vf", vf,
                 "-af", ",".join(af_chain),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 out_clip
-            ], desc=f"切片抽取 {c['id']} ({dur}s, st={c['st']:.2f}s)")
+            ], desc=f"切片抽取 {c['id']} ({dur}s->{out_dur}s @{speed:.2f}x, st={c['st']:.2f}s)")
             self.violation_report["applied"][c["id"]] = {
                 "audio_mute_ranges": mute_ranges, "mosaic_regions": 0,
                 "magnifier": False,
@@ -719,17 +731,19 @@ class VideoAssembler:
             return
 
         # —— 复合路径：filter_complex -—
-        main_vf = build_clip_filter(c, self.constraints.get("zoom_effect", {}) or {})
+        main_vf = build_clip_filter(
+            c, self.constraints.get("zoom_effect", {}) or {}, playback_speed=speed
+        )
         fc: List[str] = [f"[0:v]{main_vf}[base]"]
         cur = "base"
         idx = 0
 
-        # 违规打码（像素化）：crop → scale 缩小 → scale 放大(neighbor) → overlay 回原位
+        # 违规打码（像素化）：时间戳按倍速折算
         for reg in mosaic_regions:
             idx += 1
             x0, y0, x1, y1 = [int(v) for v in reg["box"][:4]]
             w, h = max(8, x1 - x0), max(8, y1 - y0)
-            t0, t1 = float(reg["t0"]), float(reg["t1"])
+            t0, t1 = float(reg["t0"]) / speed, float(reg["t1"]) / speed
             fc.append(f"[{cur}]split=2[mo{idx}a][mo{idx}b]")
             fc.append(
                 f"[mo{idx}b]crop=w={w}:h={h}:x={x0}:y={y0},"
@@ -739,7 +753,7 @@ class VideoAssembler:
                 f":enable='between(t,{t0:.3f},{t1:.3f})'[mo{idx}o]")
             cur = f"mo{idx}o"
 
-        # 放大镜圆圈
+        # 放大镜圆圈（时间戳按倍速折算）
         magnifier_applied = False
         if magnifier_on and assets:
             mask_png, ring_png, ring_size = assets
@@ -750,12 +764,12 @@ class VideoAssembler:
             cx = max(r + 8, min(OUT_W - r - 8, cx))
             cy = max(r + 100, min(OUT_H - r - 260, cy))
             z = float(m.get("zoom", magn_c.get("zoom", 1.8)) or 1.8)
-            t_in = float(m.get("t_in", 0.3))
-            t_out = float(m.get("t_out", max(t_in + 0.5, dur - 0.3)))
+            t_in = float(m.get("t_in", 0.3)) / speed
+            t_out = float(m.get("t_out", max(float(m.get("t_in", 0.3)) + 0.5, dur - 0.3))) / speed
             fade = float(magn_c.get("fade_in_sec", 0.35) or 0.35)
             ax = cx / float(OUT_W)
             ay = cy / float(OUT_H)
-            in_mask, in_ring = 1, 2   # 输入序号：0=源视频，1=掩码，2=金属环
+            in_mask, in_ring = 1, 2
             fc.append(f"[{cur}]split=2[mgA][mgB]")
             fc.append(
                 f"[mgB]crop=w='iw/{z:.3f}':h='ih/{z:.3f}'"
@@ -783,22 +797,19 @@ class VideoAssembler:
             magnifier_applied = True
 
         fc.append(f"[0:a]{','.join(af_chain)}[aout]")
-        # ⚠️ -t 位置：输入侧 -ss/-t 必须在 -i 之前（默认属于该输入）；
-        # 输出侧 -t 放在所有输入之后。若把输出侧 -t 写在下一个 -i 之前，
-        # 它会被当作那个输入的选项（已实测：对本切片无效，对掩码 PNG 生效）。
         cmd = ["ffmpeg", "-y",
                "-ss", f"{c['st']:.3f}", "-t", f"{dur:.3f}",
                "-i", src,
                "-avoid_negative_ts", "make_zero"]
         if magnifier_applied:
             cmd += ["-loop", "1", "-framerate", str(FPS),
-                    "-t", f"{dur:.3f}", "-i", mask_png,
+                    "-t", f"{out_dur:.3f}", "-i", mask_png,
                     "-loop", "1", "-framerate", str(FPS),
-                    "-t", f"{dur:.3f}", "-i", ring_png]
+                    "-t", f"{out_dur:.3f}", "-i", ring_png]
         cmd += ["-filter_complex", ";".join(fc),
                 "-map", "[mgout]" if magnifier_applied else f"[{cur}]",
                 "-map", "[aout]",
-                "-t", f"{dur:.3f}",
+                "-t", f"{out_dur:.3f}",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                 "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -824,6 +835,13 @@ class VideoAssembler:
         """
         default_src = os.path.abspath(plan["raw_video_path"])
         trans = max(0.0, float(transition_sec or 0.0))
+        plan_speed = float(
+            plan.get("playback_speed")
+            or (self.constraints.get("video") or {}).get("playback_speed")
+            or 1.0
+        )
+        if abs(plan_speed - 1.0) > 1e-4:
+            print(f"[ASSEMBLER] 启用播放倍速: {plan_speed:.2f}x（视频 setpts + 音频 atempo + 字幕时间轴同步折算）")
 
         # 1. 彻底清空切片目录，杜绝缓存 ID 碰撞导致的内容错位
         for f in os.listdir(self.clips_dir):
@@ -852,31 +870,40 @@ class VideoAssembler:
                 raise FileNotFoundError(f"分镜 {c['id']} 的源素材不存在: {src}")
             out_clip = os.path.join(self.clips_dir, f"{c['id']}.mp4")
 
+            clip_speed = float(c.get("playback_speed") or plan_speed or 1.0)
+            clip_out_dur = round(float(c["dur"]) / clip_speed, 3)
+
             if c.get("effect") == "split":
                 # 双色对比分屏：左半屏用本 clip，右半屏用 split_pair_st 指定的片段
                 pair_st = c.get("split_pair_st", c["st"])
                 half_w, half_h = OUT_W // 2, OUT_H
                 left_raw = os.path.join(self.clips_dir, f"{c['id']}_L.mp4")
                 right_raw = os.path.join(self.clips_dir, f"{c['id']}_R.mp4")
+                split_vf = (
+                    f"crop={half_w}:{half_h}:(iw-{half_w})/2:0,"
+                    + (f"setpts=(PTS-STARTPTS)/{clip_speed:.4f}," if abs(clip_speed - 1.0) > 1e-4 else "")
+                    + f"fps={FPS},setsar=1,setpts=PTS-STARTPTS"
+                )
+                split_af = (
+                    f"asetpts=PTS-STARTPTS,atempo={clip_speed:.4f},asetpts=PTS-STARTPTS"
+                    if abs(clip_speed - 1.0) > 1e-4
+                    else "asetpts=PTS-STARTPTS"
+                )
                 for raw_path, st in ((left_raw, c["st"]), (right_raw, pair_st)):
                     self._run_cmd([
                         "ffmpeg", "-y",
-                        "-ss", f"{st:.3f}", "-i", src,
-                        "-t", f"{c['dur']:.3f}",
+                        "-ss", f"{st:.3f}", "-t", f"{c['dur']:.3f}", "-i", src,
                         "-avoid_negative_ts", "make_zero",
-                        "-vf", f"crop={half_w}:{half_h}:(iw-{half_w})/2:0,fps={FPS},setsar=1,setpts=PTS-STARTPTS",
-                        "-af", "asetpts=PTS-STARTPTS",
+                        "-vf", split_vf,
+                        "-af", split_af,
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                         raw_path
-                    ], desc=f"分屏半场抽取 {os.path.basename(raw_path)} (st={st:.2f}s)")
+                    ], desc=f"分屏半场抽取 {os.path.basename(raw_path)} (st={st:.2f}s @{clip_speed:.2f}x)")
                 # hstack 合成（音频取左半场）
-                # 2026-10-24 补 SKILL 2.3：中缝金色发光分割线 + 左右独立胶囊标签
                 split_c = self.constraints.get("split_effect", {}) or {}
                 div_w = int(split_c.get("divider_width", 8) or 8)
                 div_rgb = _hex_to_rgb(split_c.get("divider_color", "#E8A91E"))
-                # drawbox 的颜色必须是 0xRRGGBB 形式（不是 R@G@B，后者会被
-                # 解析成 "Invalid 0xRRGGBB[AA] color string"）
                 div_hex = "0x%02X%02X%02X" % div_rgb
                 label_png = None
                 if split_c.get("enabled", True):
@@ -900,7 +927,7 @@ class VideoAssembler:
                 ] + label_in + [
                     "-filter_complex", vc,
                 ] + maps + ["-map", "0:a",
-                    "-t", f"{c['dur']:.3f}",
+                    "-t", f"{clip_out_dur:.3f}",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                     out_clip
@@ -911,34 +938,31 @@ class VideoAssembler:
                     except OSError:
                         pass
             else:
-                self._extract_clip(c, src, out_clip)
+                self._extract_clip(c, src, out_clip, playback_speed=clip_speed)
 
-                # —— 镜像分镜：遮挡反向的背景文字（SKILL 2.1，2026-10-24）——
-                # 镜像后招牌/LOGO 文字会反向，必须用贴纸精确覆盖，
-                # 否则比不做镜像更违和。这里用 OCR 检测文字框定位遮挡区域。
                 if c.get("effect") == "hflip":
                     self._apply_mirror_occlusion(c, out_clip)
 
-            # 回测实际物理时长
+            # 回测实际物理时长（已包含倍速后的精确时长）
             actual_dur = ffprobe_get_duration(out_clip)
             # 转场折算：第 i 个分镜（i>=1）在成片中提前 i*trans 秒
             eff_start = max(0.0, accumulated_start - ci * trans)
             timeline[c["id"]] = {
                 "start": round(eff_start, 3),
                 "dur": round(actual_dur, 3),
+                "playback_speed": clip_speed,
                 "desc": c.get("desc", "")
             }
 
-            # 精准映射当前镜头内的每一句原声语音字幕，保证口型与字幕毫秒级咬合
-            # 多源：仅取与该分镜同源的 segments（不同文件时间轴互不相通）
+            # 精准映射当前镜头内的每一句原声语音字幕（按倍速同步折算，保证口型与字幕毫秒级咬合）
             b_end = c.get("end", c["st"] + c["dur"])
             for s in all_segs:
                 s_src = os.path.abspath(s["source_file"]) if s.get("source_file") else default_src
                 if s_src != src:
                     continue
                 if s["start"] >= c["st"] - 0.2 and s["end"] <= b_end + 0.2:
-                    rel_st = max(0.0, s["start"] - c["st"])
-                    rel_end = min(c["dur"], s["end"] - c["st"])
+                    rel_st = max(0.0, s["start"] - c["st"]) / clip_speed
+                    rel_end = min(actual_dur, min(c["dur"], s["end"] - c["st"]) / clip_speed)
                     if rel_end > rel_st:
                         sub_events.append({
                             "t_start": round(eff_start + rel_st, 3),

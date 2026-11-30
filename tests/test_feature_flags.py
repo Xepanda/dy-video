@@ -43,6 +43,7 @@ def test_defaults() -> None:
     assert v["promo_words"] == "allow_welfare"
     assert v["violation_action"] == "delete"
     assert v["transition"] == "on" and v["magnifier"] == "on"
+    assert v["speech_rate"] == "1.15"
     assert v["manual_review"] == "on"
     assert not res["forced"], "默认值不应触发组合规则"
     print("  [PASS] 默认值 = 推荐配置")
@@ -81,8 +82,10 @@ def test_validate_errors() -> None:
     """未知键 / 非法值 / 未开放项都必须被拦。"""
     assert ff.validate({"features": {"not_a_key": "x"}}), "未知开关未被拦"
     assert ff.validate({"features": {"render_profile": "pure"}}), "非法值未被拦"
-    errs = ff.validate({"features": {"speech_rate": "1.2"}})
+    errs = ff.validate({"features": {"auto_frame": "on"}})
     assert errs and "未开放" in errs[0], errs
+    assert not ff.validate({"features": {"speech_rate": "1.15"}}), "已开放的倍速开关被误拦"
+    assert not ff.validate({"features": {"speech_rate": "1.2"}}), "合法倍速被误拦"
     assert not ff.validate({"features": {"render_profile": "plain"}}), "合法值被误拦"
     assert not ff.validate({}), "空 payload 应合法"
     print("  [PASS] 校验：未知/非法/未开放全部拦截")
