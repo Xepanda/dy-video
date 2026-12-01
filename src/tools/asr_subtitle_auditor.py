@@ -217,9 +217,13 @@ def audit_run_subtitles(
             all_cands = json.load(f)
         cand_by_id = {str(c.get("candidate_id") or ""): c for c in all_cands if isinstance(c, dict)}
 
-    if proposal_path and os.path.isfile(proposal_path):
+    missing_candidate_ids: List[str] = []
+    if proposal_path:
+        abs_prop = os.path.abspath(proposal_path)
+        if not os.path.isfile(abs_prop):
+            raise FileNotFoundError(f"提案文件不存在: {abs_prop}")
         source_mode = "proposal"
-        with open(proposal_path, "r", encoding="utf-8") as f:
+        with open(abs_prop, "r", encoding="utf-8") as f:
             prop = json.load(f)
         if "proposals" in prop and isinstance(prop["proposals"], list) and prop["proposals"]:
             prop = prop["proposals"][0]
@@ -227,6 +231,8 @@ def audit_run_subtitles(
         for cid in prop.get("ordered_candidate_ids") or []:
             if str(cid) in cand_by_id:
                 target_clips.append(cand_by_id[str(cid)])
+            else:
+                missing_candidate_ids.append(str(cid))
     else:
         val_plan = os.path.join(work_dir, "validated_plan.json")
         if os.path.isfile(val_plan):
@@ -246,4 +252,6 @@ def audit_run_subtitles(
     )
     res["work_dir"] = os.path.abspath(work_dir)
     res["source_mode"] = source_mode
+    if missing_candidate_ids:
+        res["missing_candidate_ids"] = missing_candidate_ids
     return res

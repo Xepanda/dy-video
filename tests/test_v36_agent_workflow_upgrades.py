@@ -30,7 +30,7 @@ from scripts.jiuyifang_collector import (
     verify_copied_phone_files,
 )
 from src.qc.editorial_qc import EditorialQcAuditor
-from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles
+from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles, audit_run_subtitles
 from src.tools.build_plan import _derive_hook_text
 from src.tools.daily_excel_ledger import (
     append_product_record,
@@ -66,6 +66,10 @@ class TestV36AgentWorkflowUpgrades(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual(res["block_count"], 0)
         self.assertEqual(res["warn_count"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(FileNotFoundError):
+                audit_run_subtitles(td, proposal_path=os.path.join(td, "missing_proposal.json"))
 
     def test_editorial_qc_blocks_unproofread_typos_and_passes_after_fix(self):
         auditor = EditorialQcAuditor(policy="strict")

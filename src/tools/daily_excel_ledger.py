@@ -145,13 +145,19 @@ def append_product_record(
     key_sku = str(norm_rec.get("sku_id") or "").strip().upper()
     key_vfn = str(norm_rec.get("video_filename") or "").strip()
 
+    # 动态从 EXCEL_COLUMNS 定位唯一键列号，避免未来调列导致去重错位
+    col_index_by_key = {k: idx for idx, (k, _, _) in enumerate(EXCEL_COLUMNS, 1)}
+    date_col = col_index_by_key["date"]
+    sku_col = col_index_by_key["sku_id"]
+    vfn_col = col_index_by_key["video_filename"]
+
     # 查找是否已有相同 (日期, SKU, 成片文件名) 行
     target_row: Optional[int] = None
     action = "APPENDED"
     for r in range(2, ws.max_row + 1):
-        r_date = str(ws.cell(row=r, column=1).value or "").strip()
-        r_sku = str(ws.cell(row=r, column=2).value or "").strip().upper()
-        r_vfn = str(ws.cell(row=r, column=8).value or "").strip()
+        r_date = str(ws.cell(row=r, column=date_col).value or "").strip()
+        r_sku = str(ws.cell(row=r, column=sku_col).value or "").strip().upper()
+        r_vfn = str(ws.cell(row=r, column=vfn_col).value or "").strip()
         if r_date == key_date and r_sku == key_sku and r_vfn == key_vfn:
             target_row = r
             action = "UPDATED"
@@ -173,7 +179,16 @@ def append_product_record(
     tmp_path = f"{abs_excel}.tmp.xlsx"
     wb.save(tmp_path)
     wb.close()
-    os.replace(tmp_path, abs_excel)
+    try:
+        os.replace(tmp_path, abs_excel)
+    except PermissionError as e:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise PermissionError(
+            f"无法写入 Excel 台账（文件可能正被 Excel/WPS 占用，请先关闭后重试）: {abs_excel}"
+        ) from e
 
     return {
         "status": action,
