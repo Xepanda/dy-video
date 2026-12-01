@@ -18,6 +18,83 @@ from PIL import Image, ImageDraw, ImageFont
 
 from src.core.category_profile import load_category_profile
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DEFAULT_COMPETITOR_PLAYBOOK = os.path.join(_PROJECT_ROOT, "contracts", "competitor_playbooks.yaml")
+
+
+def load_competitor_guidelines(playbook_path: Optional[str] = None) -> List[str]:
+    """加载沉淀自竞品拆解的可执行导演规则（缺失或解析失败时静默返回空列表，绝不阻断主流程）。"""
+    path = playbook_path or _DEFAULT_COMPETITOR_PLAYBOOK
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        import yaml
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        items = data.get("active_director_guidelines") or []
+        return [str(x).strip() for x in items if str(x).strip()][:12]
+    except Exception:
+        return []
+
+
+def load_competitor_presets(playbook_path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """加载 `contracts/competitor_playbooks.yaml` 中沉淀的剪辑风格预设字典。"""
+    path = playbook_path or _DEFAULT_COMPETITOR_PLAYBOOK
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        import yaml
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        raw_presets = data.get("editing_presets") or {}
+        return {str(k): dict(v) for k, v in raw_presets.items() if isinstance(v, dict)}
+    except Exception:
+        return {}
+
+
+def match_competitor_preset(
+    product_profile: Optional[Dict[str, Any]],
+    presets: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """按商品名称/品类/卖点关键词自动匹配最契合的竞品剪辑风格预设。"""
+    pool = presets if presets is not None else load_competitor_presets()
+    if not pool:
+        return None
+    prof = product_profile or {}
+    haystack = " ".join(
+        str(x or "")
+        for x in (
+            prof.get("name"),
+            prof.get("category"),
+            prof.get("material"),
+            " ".join(prof.get("selling_points") or []) if isinstance(prof.get("selling_points"), list) else "",
+        )
+    )
+    best_key: Optional[str] = None
+    best_hits = 0
+    for key, cfg in pool.items():
+        kws = cfg.get("suitable_for") or []
+        hits = 0
+        for kw in kws:
+            kw_s = str(kw or "").strip()
+            if not kw_s:
+                continue
+            if kw_s in haystack:
+                hits += 2
+            elif len(kw_s) >= 2 and any(kw_s[i : i + 2] in haystack for i in range(0, len(kw_s) - 1)):
+                hits += 1
+        if hits > best_hits:
+            best_hits = hits
+            best_key = key
+    if not best_key:
+        return None
+    matched = dict(pool[best_key])
+    matched["preset_id"] = best_key
+    matched["match_score"] = best_hits
+    return matched
+
 
 def _load_cjk_font(size: int) -> ImageFont.ImageFont:
     """跨平台加载中文字体（Windows 微软雅黑粗体 / Linux 文泉驿或 NotoCJK），兜底默认字体。"""
@@ -399,6 +476,8 @@ def build_director_digest(
 
     featured_entries = [_compact_entry(c) for c in featured]
     gray_entries = [_compact_entry(c) for c in gray_zone]
+    competitor_guidelines = load_competitor_guidelines()
+    recommended_preset = match_competitor_preset(product_profile)
 
     brief_json = {
         "schema_version": "3.3",
@@ -407,6 +486,8 @@ def build_director_digest(
         "gray_zone_count": len(gray_entries),
         "storyboard_sheets": sheet_paths,
         "cover_sheet_path": cover_sheet_path,
+        "recommended_competitor_preset": recommended_preset,
+        "competitor_guidelines": competitor_guidelines,
         "featured_candidates": featured_entries,
         "gray_zone_candidates": gray_entries,
     }
@@ -429,6 +510,26 @@ def build_director_digest(
         "",
         "> **导演工作指引**：先用 `read_file` 查看上方 `cover_sheet.jpg` 与 `sheet_*.jpg` 联系表，结合下方精选台词编排 45–65s 漏斗叙事；若某条灰区候选画面确认是本品，可在 `sequence_proposal.json` 的 `visual_overrides` 中引用对应 `slot_ref` 与肉眼特征说明放行。",
         "",
+    ]
+    if competitor_guidelines or recommended_preset:
+        lines += [
+            "## 零、已沉淀竞品学习规则（来自 `contracts/competitor_playbooks.yaml`）",
+            "",
+        ]
+        if recommended_preset:
+            lines.append(
+                f"> **自动匹配推荐剪辑预设**：`{recommended_preset['preset_id']}` — "
+                f"{recommended_preset.get('label', '')} ｜ 建议均镜 `{recommended_preset.get('avg_shot_sec')}`s "
+                f"｜ 前10s切点 `{recommended_preset.get('hook_0_10s_cuts')}`"
+            )
+            if recommended_preset.get("key_structure"):
+                lines.append(f"> **推荐叙事结构**：{recommended_preset['key_structure']}")
+            lines.append("")
+        for idx_g, g in enumerate(competitor_guidelines, 1):
+            lines.append(f"{idx_g}. {g}")
+        lines.append("")
+
+    lines += [
         "## 一、精选合格候选池（按漏斗角色分组）",
         "",
     ]

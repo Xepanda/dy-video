@@ -90,6 +90,12 @@ def main() -> int:
     p_insp_c.add_argument("--gray-zone", action="store_true", default=False, help="仅筛选视觉灰区/UNCERTAIN 候选")
     p_insp_c.add_argument("--top", type=int, default=10, help="返回上限条数（默认 10）")
 
+    # 2.6 audit-subtitles (V3.6)
+    p_audit_sub = subparsers.add_parser("audit-subtitles", help="审计候选池/提案/成片计划中的 ASR 错字、直播过场废话与断句完整性")
+    p_audit_sub.add_argument("--run", required=True, help="work/<run_id> 目录路径")
+    p_audit_sub.add_argument("--proposal", default=None, help="可选：待审计的 sequence_proposal.json 路径")
+    p_audit_sub.add_argument("--strict", action="store_true", default=False, help="将句末悬空连词与未闭合断句提升为阻断项")
+
     # 3. validate-plan
     p_validate = subparsers.add_parser("validate-plan", help="审计外部 Agent 提交的分镜提案（支持 v3.2/v3.3 契约）")
     p_validate.add_argument("--run", required=True, help="work/<run_id> 目录路径")
@@ -110,6 +116,19 @@ def main() -> int:
     # 6. deliver
     p_deliver = subparsers.add_parser("deliver", help="核验双质检通过与文件指纹，签发正式交付清单")
     p_deliver.add_argument("--run", required=True, help="work/<run_id> 目录路径")
+
+    # 6.5 log-excel (V3.6)
+    p_excel = subparsers.add_parser("log-excel", help="将已交付视频的商品与质检信息追加写入每日 Excel 台账，或查询历史已做 SKU")
+    p_excel.add_argument("--run", default=None, help="已完成 deliver 的 work/<run_id> 目录路径")
+    p_excel.add_argument("--excel", default=None, help="Excel 文件路径（默认 workspace/daily_production_ledger.xlsx）")
+    p_excel.add_argument("--publish-video", default=None, help="可选：最终归档发布视频路径")
+    p_excel.add_argument("--publish-cover", default=None, help="可选：最终归档 3:4 封面路径")
+    p_excel.add_argument("--source-account", default=None, help="可选：素材来源账号标签（如 主号 / 矩阵号）")
+    p_excel.add_argument("--phone-cleaned", default=None, help="可选：手机临时素材清理状态")
+    p_excel.add_argument("--notes", default=None, help="可选：导演审片与字幕校对备注")
+    p_excel.add_argument("--date", default=None, help="可选：记录日期 YYYY-MM-DD")
+    p_excel.add_argument("--list", action="store_true", default=False, help="查询历史台账记录与已做 SKU 列表")
+    p_excel.add_argument("--check-sku", default=None, help="按 SKU 查询历史产出记录")
 
     # 7. status
     p_status = subparsers.add_parser("status", help="查询任务阶段进度与状态信息")
@@ -158,6 +177,17 @@ def main() -> int:
             )
             exit_code = 0 if res.get("status") == "OK" else 1
 
+        elif args.subcommand == "audit-subtitles":
+            from src.tools.asr_subtitle_auditor import audit_run_subtitles
+            from src.runtime.stages.common import resolve_run_dir
+
+            res = audit_run_subtitles(
+                work_dir=resolve_run_dir(args.run),
+                proposal_path=args.proposal,
+                strict_completeness=bool(args.strict),
+            )
+            exit_code = 0 if res.get("passed") else 1
+
         elif args.subcommand == "validate-plan":
             res = stage_validate_plan(run_arg=args.run, proposal_path=args.proposal)
             exit_code = 0 if res.get("status") == "PLAN_VALIDATED" else 1
@@ -177,6 +207,37 @@ def main() -> int:
         elif args.subcommand == "deliver":
             res = stage_deliver(run_arg=args.run)
             exit_code = 0 if res.get("status") == "DELIVERED" else 1
+
+        elif args.subcommand == "log-excel":
+            from src.tools.daily_excel_ledger import (
+                DEFAULT_EXCEL_PATH,
+                append_from_delivered_run,
+                query_ledger_records,
+            )
+            from src.runtime.stages.common import resolve_run_dir
+
+            excel_target = args.excel or DEFAULT_EXCEL_PATH
+            if args.list or args.check_sku:
+                res = query_ledger_records(
+                    excel_path=excel_target,
+                    sku_filter=args.check_sku,
+                    date_filter=args.date,
+                )
+                exit_code = 0
+            else:
+                if not args.run:
+                    raise ValueError("log-excel 追加模式必须提供 --run <work_dir>（查询请用 --list 或 --check-sku）")
+                res = append_from_delivered_run(
+                    work_dir=resolve_run_dir(args.run),
+                    excel_path=excel_target,
+                    publish_video_path=args.publish_video,
+                    publish_cover_path=args.publish_cover,
+                    source_account=args.source_account,
+                    phone_cleaned=args.phone_cleaned,
+                    review_notes=args.notes,
+                    date_str=args.date,
+                )
+                exit_code = 0
 
         elif args.subcommand == "status":
             res = stage_status(run_arg=args.run)

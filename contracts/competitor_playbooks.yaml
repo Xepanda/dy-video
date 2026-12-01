@@ -1,0 +1,116 @@
+# 竞品视频学习规则知识库（V3.5）
+# ====================================================================
+# 由 `scripts/learn_competitor_video.py --persist-playbook` 增量沉淀，
+# 并由 `src/core/director_digest.py` 自动注入每次任务的 `analysis/director_brief.md`，
+# 指导外部多模态 Agent 视觉导演进行选片、景别交替、包装克制与封面决策。
+
+schema_version: '1.0'
+updated: '2026-11-30'
+
+# 经多样本交叉验证沉淀的两大女装带货剪辑风格预设（按商品属性/素材密度选用）
+editing_presets:
+  trust_proof_three_stage:
+    label: 三段式深度信任型（参考 SSY410163 半身裙）
+    suitable_for: ["半身裙", "连衣裙", "高客单大衣", "羽绒服", "版型显瘦实测款"]
+    target_duration_sec: [45, 65]
+    transition_mode: hard_cut
+    avg_shot_sec: [4.5, 6.5]
+    hook_0_10s_cuts: [2, 4]
+    key_structure: "0-10s痛点快切(2~4切) → 10-40s核心长论证(8.5~13s走位/手部工艺特写) → 40-65s多色穿搭与选色收单"
+  high_energy_styling_fastcut:
+    label: 高频硬切多穿搭展示型（参考 唐小木 7713430032533693297 蕾丝打底衫）
+    suitable_for: ["打底衫", "毛衣内搭", "蕾丝上衣", "氛围感福利款", "多外套叠穿款"]
+    target_duration_sec: [45, 62]
+    transition_mode: hard_cut
+    avg_shot_sec: [2.0, 3.8]
+    hook_0_10s_cuts: [3, 5]
+    key_structure: "0-10s强情绪钩子+首轮大衣叠穿快闪(3~5切) → 中段「微距面料特写→全身弹性版型→手触领口袖口近景」三连击 → 尾段多外套(大衣/皮草/休闲裤)一衣多穿连续展示"
+
+# 生效中的视觉导演可复用规则（自动注入 director_brief.md，受合规红线约束）
+active_director_guidelines:
+  - "【硬切与句末对齐】100% 物理硬切（零叠化残影），优先切在 ASR 句末 ±0.15s 内，允许 ≤30% 句内 L-Cut 声画分离切至细节/换角度。"
+  - "【开场 10 秒提前透出视觉高潮】前 10 秒安排 2~5 次景别/穿搭切换（首镜 ≤4s）；若素材含高颜值外套叠穿，可在第 5~10s 快切 1~2s 提前透出穿搭效果，再展开细讲。"
+  - "【工艺实证三连击】讲解面料/做工时，优先串联「微距面料/领口特写 → 全身版型展示 → 主播手部拉扯/触碰细节近景」，避免连续 2 段以上静止远景站桩。"
+  - "【轻量化包装与贴纸克制】当直播间暖光虚焦、服饰细节密集（如蕾丝/提花/双主播画面）时，优先用底部安全区单行精简字幕 + 核心词黄字高亮，可按镜将 sticker_text 设为空串隐藏冗余侧边贴纸。"
+  - "【多场景一衣多穿闭环】内搭/打底类单品中后段尽量覆盖 2~3 种真实搭配场景（如单穿 + 搭大衣 + 搭皮草/牛仔裤），尾段给出明确穿搭/选色结论。"
+  - "【合规与封面红线（去芜存菁）】只吸收竞品的节奏、景别交替与精简视觉，绝不复制竞品口播中的价格数字、夸张承诺或模糊 9:16 首帧封面；坚持零价格/零极限词与 3:4 (1080×1440) 清晰闭嘴正面高定封面。"
+
+studied_videos:
+  - id: 'SSY410163_ref'
+    author: 参考样片（半身裙纯切片）
+    title: 'SSY410163 蝴蝶结高腰A字半身裙 直播切片参考'
+    share_url: ''
+    analyzed_at: '2026-11-03 00:00:00'
+    metrics:
+      duration_sec: 69.34
+      resolution: 1088x1920
+      shot_count: 11
+      cut_count: 10
+      hard_cut_ratio: 1.0
+      avg_shot_sec: 6.3
+      hook_cuts_0_3s: 0
+      hook_cuts_0_10s: 3
+      duration_sigma: 3.55
+      packaging_mode: raw_cut
+      bgm_likely: false
+      boom_present: false
+      integrated_lufs: -15.3
+      cover_aspect: '9:16'
+      cover_text_lines: 0
+      cover_text_area_ratio: 0.0
+    reusable_strengths:
+      - '10/10 全物理硬切（零叠化），零 BGM 零 Boom 纯人声裸轨（-15.3 LUFS / 语音密度 96.4%）。'
+      - '三段式长短镜张力显著（σ=3.55s）：开场 0~10s 3 切抓痛点，中段 12.96s 完整保留 155 小个子比例动态实测，尾段给出驼色/白色选色指令。'
+      - '工艺段具备真实双手揉搓翻拉蝴蝶结交互，8/10 句末硬切 + 2/10 L-Cut 规避换衣穿帮。'
+    workflow_recommendations:
+      - area: hard_cut_and_audio
+        rule: '保持 100% 物理硬切 + 零 Boom 音效 + 自然气口衔接'
+        target_module: 'contracts/constraints.yaml (R7/R8)'
+      - area: three_stage_pacing
+        rule: '开场多切点抓停留 + 中段保留核心长论证 + 尾段选色收单'
+        target_module: 'contracts/constraints.yaml (R10) & src/tools/build_plan.py'
+
+  - id: '7713430032533693297'
+    author: 唐小木【爆款穿搭】
+    title: '木木宠粉福利，人手一件，绝美重工蕾丝打底衫毛衣，氛围感天花板，冬天搭配大衣，皮草，羽绒服都绝美，版型显瘦，有弹性，日常通勤、约会都合适，秋冬必备#蕾丝打底衫 #秋冬内搭 #木耳边上衣 #温柔风穿搭 #大衣内搭'
+    share_url: https://v.douyin.com/roSaRzujxkc/
+    analyzed_at: '2026-11-30 16:05:03'
+    metrics:
+      duration_sec: 59.1
+      resolution: 720x1280
+      shot_count: 28
+      cut_count: 27
+      hard_cut_ratio: 0.926
+      avg_shot_sec: 2.11
+      hook_cuts_0_3s: 0
+      hook_cuts_0_10s: 5
+      duration_sigma: 1.17
+      packaging_mode: subtitle_only
+      bgm_likely: true
+      boom_present: false
+      integrated_lufs: -7.7
+      cover_aspect: '9:16'
+      cover_text_lines: 0
+      cover_text_area_ratio: 0.0
+    reusable_strengths:
+      - '全片 28 镜 / 27 切点以物理硬切为主（25 硬切 + 片尾 2 处 ~0.1s 短叠化，硬切占比 93%）；语音密度 100%（464 字/分），25/27 切点紧贴 ASR 句末（中位偏移 0.08s），2 处自然 L-Cut（7%）。'
+      - '开场 0~10s 高密度 5 切点，且在第 5~10s 即快闪「酒红大衣叠穿」效果，实现「情绪钩子 → 单穿版型 → 叠穿成套」前置高潮。'
+      - '中段（21~34s）教科书级「微距蕾丝提花面料怼镜头特写 → 全身弹力版型 → 手摸领口袖口近景不扎不勒证明」三连击。'
+      - '中后段（42~59s）高频切换浅蓝牛仔裤单穿、正肩直角肩展示、酒红大衣叠穿、粉色皮草外套叠穿，一衣多穿说服力极强。'
+      - '画面包装极度克制（subtitle_only）：零顶栏、零侧边贴纸，仅在安全区下方放单行白字+核心词黄字高亮字幕，绝不压挡蕾丝上衣细节。'
+    visual_review_notes:
+      - '官方封面直接复用第 0 秒 9:16 首帧（人物半身居中突出白色蕾丝立领，仅底端一行黄白字幕），但存在微张嘴与手部动态模糊且非 3:4 比例；本仓库应取其「主体居中、服饰领口吸睛、文案极简」之长，保留我方 3:4 (1080×1440) 清晰闭嘴高定封面标准。'
+      - '原片口播出现“几十块”等价格暗示及夸张口语，属于应过滤项；工作流仅吸收其高频景别交替、前置叠穿快闪与轻字幕策略。'
+    workflow_recommendations:
+      - area: hook_pacing
+        rule: '开场 0~10s 维持 3~5 个景别/穿搭切换（首镜 ≤4s），可前置 1~2s 外套叠穿快闪提前给视觉高潮'
+        target_module: 'contracts/competitor_playbooks.yaml & director_brief.md'
+      - area: fabric_proof_combo
+        rule: '面料工艺段优先组合「微距纹理特写 → 全身版型 → 手部触碰领口/袖口近景」三连击'
+        target_module: 'SKILL.md & director_brief.md'
+      - area: lightweight_packaging
+        rule: '精致面料/暖光虚焦直播间素材优先轻包装：克制/隐藏侧边贴纸，靠底部单行关键词黄字高亮字幕承载信息'
+        target_module: 'SKILL.md & src/graphics/ass_subtitles.py'
+      - area: l_cut_usage
+        rule: '连续卖点口播允许 ≤30% 句内 L-Cut 提前切至细节或换搭配镜头'
+        target_module: 'SKILL.md & src/core/cut_optimizer.py'

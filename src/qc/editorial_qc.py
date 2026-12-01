@@ -140,26 +140,66 @@ class EditorialQcAuditor:
                     "missing_points": [],
                 })
 
-        # 3. Language Integrity Gate (语句完整性门禁)
+        # 3. Language Integrity & Subtitle Proofread Gates (语句完整性与字幕校对门禁 - V3.6)
+        from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles
+
+        sub_repls = ((final_plan.get("subtitles") or {}).get("replacements") or {}) if isinstance(final_plan.get("subtitles"), dict) else {}
+        speech_audit = audit_clips_speech_and_subtitles(
+            clips,
+            subtitle_replacements=sub_repls,
+            strict_completeness=False,
+        )
+
+        # 3a. SubtitleProofreadGate（高置信度未校错字 + 非商品过场废话 -> BLOCK）
+        sub_blocks = speech_audit.get("block_issues") or []
+        if sub_blocks:
+            affected_sub = sorted({b["clip_id"] for b in sub_blocks})
+            checks.append({
+                "gate": "SubtitleProofreadGate",
+                "status": "BLOCK",
+                "detail": "字幕校对与内容纯净度未通过: " + "; ".join(b["detail"] for b in sub_blocks[:4]),
+                "affected_clips": affected_sub,
+                "suggested_subtitle_replacements": speech_audit.get("suggested_subtitle_replacements") or {},
+            })
+            block_count += 1
+        else:
+            checks.append({
+                "gate": "SubtitleProofreadGate",
+                "status": "AUTOMATED_PASS",
+                "detail": "全部成片分镜无未校对高频 ASR 错字与直播过场废话",
+                "affected_clips": [],
+            })
+
+        # 3b. LanguageIntegrityGate (语句完整性门禁：覆盖风险标记 + 句末悬空连词)
         broken_speech = []
+        dangling_speech = []
         for c in clips:
             risks = c.get("risks") or []
             if "INCOMPLETE_SENTENCE" in risks or "TRUNCATED_WORD" in risks:
                 broken_speech.append(c.get("candidate_id") or c.get("id"))
+        for wi in speech_audit.get("warn_issues") or []:
+            if wi.get("type") == "DANGLING_SENTENCE_TAIL":
+                dangling_speech.append(wi["clip_id"])
 
-        if broken_speech:
+        all_broken = list(dict.fromkeys(broken_speech + dangling_speech))
+        if all_broken:
+            detail_parts = []
+            if broken_speech:
+                detail_parts.append(f"片段台词未在自然句末闭合: {broken_speech}")
+            if dangling_speech:
+                detail_parts.append(f"句末停在悬空连词/未完短语: {dangling_speech}")
             checks.append({
                 "gate": "LanguageIntegrityGate",
                 "status": "WARN",
-                "detail": f"片段台词未在自然句末闭合: {broken_speech}",
-                "affected_clips": broken_speech,
+                "detail": "；".join(detail_parts),
+                "affected_clips": all_broken,
             })
             warn_count += 1
         else:
             checks.append({
                 "gate": "LanguageIntegrityGate",
                 "status": "AUTOMATED_PASS",
-                "detail": "全部片段均在字词或句末自然气口对齐，无断句",
+                "detail": "全部片段均在自然句末完整收口，无断句或悬空连词",
                 "affected_clips": [],
             })
 

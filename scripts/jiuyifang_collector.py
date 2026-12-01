@@ -43,7 +43,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -92,9 +92,33 @@ SEGMENT_TIME_RE = re.compile(r"(\d{1,2}:\d{2})\s*[~～\-—]\s*(\d{1,2}:\d{2})")
 MP4_FILENAME_RE = re.compile(r"([A-Za-z0-9_\-]{6,64}\.mp4)", re.IGNORECASE)
 SKU_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,4}\d{3,6}[A-Za-z0-9\-]*)(?![A-Za-z0-9])")
 
-def _default_adb_candidates() -> Tuple[str, ...]:
-    """基于标准环境变量探测本机 Android platform-tools 下的 adb 路径（不含个人硬编码路径）。"""
+DEFAULT_WIRELESS_CONFIG = os.path.join(PROJECT_ROOT, "output", "collector_debug", "adb_wireless.json")
+
+TRANSIENT_ADB_ERROR_HINTS = (
+    "device offline",
+    "not found",
+    "closed",
+    "protocol fault",
+    "broken pipe",
+    "connection reset",
+    "cannot connect",
+    "unable to connect",
+    "host is down",
+    "no route to host",
+    "timed out",
+    "超时",
+    "transport error",
+)
+
+
+def _default_adb_candidates(wireless_config_path: Optional[str] = None) -> Tuple[str, ...]:
+    """基于标准环境变量与本地无线缓存探测本机 Android platform-tools 下的 adb 路径（不含个人硬编码路径）。"""
     cands: List[str] = []
+    cfg_path = wireless_config_path or DEFAULT_WIRELESS_CONFIG
+    cfg = load_wireless_config(cfg_path)
+    saved_adb = str(cfg.get("adb_path") or "").strip()
+    if saved_adb:
+        cands.append(saved_adb)
     for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         root = os.environ.get(env_key, "").strip()
         if root:
@@ -110,6 +134,14 @@ class CollectorError(RuntimeError):
     """采集流程通用异常。"""
 
 
+class WirelessConnectionError(CollectorError):
+    """无线 ADB 连接、配对或设备授权异常。"""
+
+
+class ScreenLockedError(CollectorError):
+    """手机处于熄屏或锁屏状态，无法执行视觉点击采集。"""
+
+
 class RiskBlockedError(CollectorError):
     """检测到风控、验证码、登录墙或服务端错误，触发强制安全熔断。"""
 
@@ -119,6 +151,174 @@ class ClockDriftError(CollectorError):
 
 
 # ---------------------------------------------------------------- 数据结构
+
+@dataclasses.dataclass
+class AdbDevice:
+    serial: str
+    state: str
+    transport_type: str
+    model: str = ""
+    product: str = ""
+    device: str = ""
+    transport_id: str = ""
+
+
+def classify_adb_transport(serial: str) -> str:
+    """识别 ADB 设备传输类型：wireless_tls（Android 11+ 原生无线调试）/ wireless_tcpip（5555）/ usb。"""
+    s = (serial or "").strip()
+    if not s:
+        return "usb"
+    if "_adb-tls-connect._tcp" in s or s.startswith("adb-"):
+        return "wireless_tls"
+    if ":" in s:
+        _, port_str = s.rsplit(":", 1)
+        if port_str.isdigit():
+            return "wireless_tcpip" if int(port_str) == 5555 else "wireless_tls"
+        return "wireless_tls"
+    return "usb"
+
+
+def parse_adb_devices(devices_output: str) -> List[AdbDevice]:
+    """解析 `adb devices` 或 `adb devices -l` 输出为结构化设备列表。"""
+    devices: List[AdbDevice] = []
+    for raw_line in (devices_output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        kv: Dict[str, str] = {}
+        for tok in parts[2:]:
+            if ":" in tok:
+                k, v = tok.split(":", 1)
+                kv[k] = v
+        devices.append(
+            AdbDevice(
+                serial=serial,
+                state=state,
+                transport_type=classify_adb_transport(serial),
+                model=kv.get("model", ""),
+                product=kv.get("product", ""),
+                device=kv.get("device", ""),
+                transport_id=kv.get("transport_id", ""),
+            )
+        )
+    return devices
+
+
+def parse_mdns_services(mdns_output: str) -> List[Dict[str, str]]:
+    """解析 `adb mdns services` 输出，提取无线调试 `_adb-tls-connect._tcp` 端点列表。"""
+    services: List[Dict[str, str]] = []
+    for raw_line in (mdns_output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("list of "):
+            continue
+        parts = re.split(r"\s+", line)
+        if len(parts) < 3:
+            continue
+        name, svc_type, endpoint = parts[0], parts[1], parts[2]
+        if ":" not in endpoint:
+            continue
+        host, port = endpoint.rsplit(":", 1)
+        if not port.isdigit():
+            continue
+        services.append(
+            {
+                "name": name,
+                "service_type": svc_type,
+                "endpoint": endpoint,
+                "host": host,
+                "port": port,
+            }
+        )
+    return services
+
+
+def pick_preferred_wireless_device(devices: Sequence[AdbDevice]) -> Optional[AdbDevice]:
+    """从在线设备中优先选择 Android 11+ 原生 TLS 无线调试设备，其次为 tcpip:5555 设备。"""
+    online_wireless = [
+        d for d in devices if d.state == "device" and d.transport_type in ("wireless_tls", "wireless_tcpip")
+    ]
+    if not online_wireless:
+        return None
+    online_wireless.sort(key=lambda d: (0 if d.transport_type == "wireless_tls" else 1, d.serial))
+    return online_wireless[0]
+
+
+def is_transient_adb_error(message: str) -> bool:
+    """判断异常文本是否属于可自动重连恢复的瞬时无线 ADB 断连故障。"""
+    low = (message or "").lower()
+    return any(hint in low for hint in TRANSIENT_ADB_ERROR_HINTS)
+
+
+def parse_power_and_lock_state(power_output: str, window_output: str) -> Dict[str, Any]:
+    """解析 `dumpsys power` 与 `dumpsys window` 输出，判断屏幕唤醒与锁屏状态。"""
+    wake_m = re.search(r"mWakefulness=([A-Za-z]+)", power_output or "")
+    stay_m = re.search(r"mStayOn=(true|false)", power_output or "", re.IGNORECASE)
+    dream_lock_m = re.search(r"mDreamingLockscreen=(true|false)", window_output or "", re.IGNORECASE)
+    showing_lock_m = re.search(r"mShowingLockscreen=(true|false)", window_output or "", re.IGNORECASE)
+    keyguard_m = re.search(r"isStatusBarKeyguard=(true|false)", window_output or "", re.IGNORECASE)
+    focus_m = re.search(r"mCurrentFocus=Window\{[^\n]*?\s+([^\s\}]+)\}", window_output or "")
+
+    wakefulness = wake_m.group(1) if wake_m else "Unknown"
+    stay_on = (stay_m.group(1).lower() == "true") if stay_m else None
+    locked = any(
+        m and m.group(1).lower() == "true"
+        for m in (dream_lock_m, showing_lock_m, keyguard_m)
+    )
+    current_focus = focus_m.group(1) if focus_m else ""
+    if "Keyguard" in current_focus:
+        locked = True
+    return {
+        "wakefulness": wakefulness,
+        "awake": wakefulness.lower() == "awake",
+        "stay_on": stay_on,
+        "locked": locked,
+        "current_focus": current_focus,
+    }
+
+
+def parse_battery_info(battery_output: str) -> Dict[str, Any]:
+    """解析 `dumpsys battery` 输出中的电量与供电状态。"""
+    level_m = re.search(r"level:\s*(\d+)", battery_output or "")
+    ac_m = re.search(r"AC powered:\s*(true|false)", battery_output or "", re.IGNORECASE)
+    usb_m = re.search(r"USB powered:\s*(true|false)", battery_output or "", re.IGNORECASE)
+    wl_m = re.search(r"Wireless powered:\s*(true|false)", battery_output or "", re.IGNORECASE)
+    return {
+        "level": int(level_m.group(1)) if level_m else None,
+        "ac_powered": (ac_m.group(1).lower() == "true") if ac_m else None,
+        "usb_powered": (usb_m.group(1).lower() == "true") if usb_m else None,
+        "wireless_powered": (wl_m.group(1).lower() == "true") if wl_m else None,
+    }
+
+
+def load_wireless_config(path: Optional[str]) -> Dict[str, Any]:
+    """读取本地无线调试缓存配置（不入库）。"""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_wireless_config(path: Optional[str], data: Dict[str, Any]) -> None:
+    """持久化最近一次成功的无线 ADB 连接参数，便于下次免 USB 自动重连。"""
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        existing = load_wireless_config(path)
+        existing.update({k: v for k, v in data.items() if v is not None})
+        existing["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(existing, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 @dataclasses.dataclass
 class OcrBox:
@@ -294,7 +494,7 @@ def parse_export_filename(boxes: Sequence[OcrBox]) -> Optional[str]:
 
 
 def parse_product_title_and_sku(boxes: Sequence[OcrBox], y_range: Tuple[int, int] = (1800, 2020)) -> Tuple[str, str]:
-    """从「直播剪辑」页商品信息区域提取商品标题片段与 SKU 编号。"""
+    """从「直播剪辑」页商品信息区域提取商品标题片段与 SKU 编号（自动修复 OCR 空格拆断如 'S265 76' -> 'S26576'）。"""
     parts = [
         b.text.strip()
         for b in sorted(boxes, key=lambda item: (item.cy // 30, item.cx))
@@ -304,12 +504,128 @@ def parse_product_title_and_sku(boxes: Sequence[OcrBox], y_range: Tuple[int, int
     ]
     joined = " ".join(parts).strip()
     sku = ""
-    for p in parts:
-        m = SKU_RE.search(p)
+    # 先对拼接全文折叠字母+数字间被 OCR 误拆的空格（如 'S265 76' -> 'S26576'）
+    collapsed = re.sub(r"([A-Za-z]{1,3}\d{2,5})\s+(\d{1,3})\b", r"\1\2", joined)
+    for text_cand in (collapsed, *parts):
+        m = SKU_RE.search(text_cand)
         if m:
             sku = m.group(1).upper()
             break
     return joined, sku
+
+
+def _pill_duration_minutes(pill: SegmentPill) -> int:
+    """计算讲解片段时长（分钟，支持跨午夜）。"""
+    try:
+        sh, sm = (int(x) for x in pill.start_hhmm.split(":"))
+        eh, em = (int(x) for x in pill.end_hhmm.split(":"))
+        diff = (eh * 60 + em) - (sh * 60 + sm)
+        if diff < 0:
+            diff += 24 * 60
+        return max(1, diff)
+    except Exception:
+        return 3
+
+
+def select_segments_for_pills(
+    pills: Sequence[SegmentPill],
+    spec: str,
+    hard_cap: int,
+) -> List[int]:
+    """根据 --segments 规格选取片段索引；'auto' 智能优先 2~6 分钟中短片段（防 14 分钟超大视频下载超时）。"""
+    total = len(pills)
+    if total <= 0:
+        return []
+    raw = (spec or "all").strip().lower()
+    if raw != "auto":
+        return select_segment_indices(total, spec, hard_cap)
+
+    scored: List[Tuple[int, int, int]] = []
+    for idx, p in enumerate(pills):
+        mins = _pill_duration_minutes(p)
+        # 梯队：0=黄金 2~6 分钟；1=次优 1 分钟或 7~8 分钟；2=超长 >=9 分钟（极易触发微信下载超时）
+        if 2 <= mins <= 6:
+            tier = 0
+            dist = abs(mins - 3)
+        elif mins == 1 or 7 <= mins <= 8:
+            tier = 1
+            dist = abs(mins - 3)
+        else:
+            tier = 2
+            dist = mins
+        scored.append((tier, dist, idx))
+    scored.sort()
+
+    max_pick = min(max(1, hard_cap), 2)
+    chosen: List[int] = []
+    total_mins = 0
+    for _, _, idx in scored:
+        mins = _pill_duration_minutes(pills[idx])
+        if chosen and (len(chosen) >= max_pick or total_mins >= 5):
+            break
+        chosen.append(idx)
+        total_mins += mins
+    chosen.sort()
+    return chosen
+
+
+def detect_live_account_tabs(boxes: Sequence[OcrBox], y_range: Tuple[int, int] = (360, 580)) -> List[OcrBox]:
+    """从「直播记录」页顶部标签栏识别可用账号分类标签（主号 / 全部 / 矩阵号 / 其他账号等）。"""
+    tab_keywords = ("主号", "全部", "矩阵", "其他", "分号", "达人", "小号", "切片", "授权")
+    tabs: List[OcrBox] = []
+    seen = set()
+    for b in sorted(boxes, key=lambda item: item.cx):
+        if not (y_range[0] <= b.cy <= y_range[1]):
+            continue
+        t = b.text.strip()
+        if not t or t in seen:
+            continue
+        if any(k in t for k in tab_keywords):
+            seen.add(t)
+            tabs.append(b)
+    return tabs
+
+
+def verify_copied_phone_files(
+    phone_files: Dict[str, int],
+    verify_dirs: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """交叉校验手机端 /sdcard/Pictures/WeiXin/*.mp4 是否已在本地存在有效拷贝（基于 product_meta.json 与本地文件大小）。"""
+    copied_index: Dict[str, Dict[str, Any]] = {}
+    for root_dir in verify_dirs:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for dirpath, _, filenames in os.walk(root_dir):
+            if "product_meta.json" not in filenames:
+                continue
+            meta_p = os.path.join(dirpath, "product_meta.json")
+            try:
+                with open(meta_p, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                continue
+            for clip in meta.get("downloaded_clips") or []:
+                if not isinstance(clip, dict):
+                    continue
+                phone_p = str(clip.get("phone_path") or "").strip()
+                local_p = str(clip.get("local_path") or "").strip()
+                if not phone_p or not local_p:
+                    continue
+                phone_fn = os.path.basename(phone_p)
+                if phone_fn not in phone_files:
+                    continue
+                if os.path.isfile(local_p):
+                    local_sz = os.path.getsize(local_p)
+                    remote_sz = phone_files[phone_fn]
+                    if local_sz >= remote_sz and local_sz > 100_000:
+                        copied_index[phone_fn] = {
+                            "phone_path": f"/sdcard/Pictures/WeiXin/{phone_fn}",
+                            "phone_size_bytes": remote_sz,
+                            "local_path": os.path.abspath(local_p),
+                            "local_size_bytes": local_sz,
+                            "sku_id": meta.get("sku_id", ""),
+                        }
+    return copied_index
 
 
 def select_segment_indices(total: int, spec: str, hard_cap: int) -> List[int]:
@@ -421,13 +737,13 @@ def detect_screen_state(boxes: Sequence[OcrBox]) -> str:
 
 # ---------------------------------------------------------------- ADB & OCR 运行时封装
 
-def resolve_adb_path(explicit: Optional[str] = None) -> str:
+def resolve_adb_path(explicit: Optional[str] = None, wireless_config_path: Optional[str] = None) -> str:
     if explicit and os.path.isfile(explicit):
         return explicit
     env_adb = os.environ.get("ADB_PATH", "").strip()
     if env_adb and os.path.isfile(env_adb):
         return env_adb
-    for cand in _default_adb_candidates():
+    for cand in _default_adb_candidates(wireless_config_path=wireless_config_path):
         if os.path.isfile(cand):
             return cand
     found = shutil.which("adb")
@@ -490,65 +806,281 @@ class AdbClient:
         serial: Optional[str] = None,
         safety: Optional[SafetyConfig] = None,
         auto_wifi: bool = True,
+        *,
+        wireless_only: bool = False,
+        wireless_config_path: Optional[str] = DEFAULT_WIRELESS_CONFIG,
+        max_reconnect_retries: int = 3,
     ) -> None:
         self.adb = adb_path
         self.serial = serial
         self.safety = safety or SafetyConfig()
         self.safety.validate()
         self.auto_wifi = auto_wifi
+        self.wireless_only = wireless_only
+        self.wireless_config_path = wireless_config_path
+        self.max_reconnect_retries = max(1, int(max_reconnect_retries))
+        self.transport_type = "unknown"
         self.screen_w = 1080
         self.screen_h = 2340
 
     def _raw(self, args: List[str], timeout: int = 30) -> str:
         cmd = [self.adb] + args
-        res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise CollectorError(f"adb {' '.join(args)} 超时 (>{timeout}s)") from e
+        out = res.stdout.decode("utf-8", errors="replace").strip()
+        err = res.stderr.decode("utf-8", errors="replace").strip()
         if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            out = res.stdout.decode("utf-8", errors="replace").strip()
             raise CollectorError(f"adb {' '.join(args)} 失败 (rc={res.returncode}): {err or out}")
-        return res.stdout.decode("utf-8", errors="replace").strip()
+        return out
+
+    def list_devices(self) -> List[AdbDevice]:
+        """获取当前 ADB server 下全部设备及其连接状态与传输类型。"""
+        out = self._raw(["devices", "-l"], timeout=15)
+        return parse_adb_devices(out)
+
+    def discover_mdns_wireless_targets(self) -> List[Dict[str, str]]:
+        """通过 Android 11+ mDNS 自动发现局域网内开启无线调试的 `_adb-tls-connect._tcp` 设备。"""
+        try:
+            out = self._raw(["mdns", "services"], timeout=10)
+        except Exception:
+            return []
+        svcs = parse_mdns_services(out)
+        return [s for s in svcs if "_adb-tls-connect" in s.get("service_type", "")]
+
+    def pair(self, pair_addr: str, pair_code: str) -> str:
+        """执行 Android 11+ 无线调试首次配对（`adb pair IP:PAIR_PORT CODE`）。"""
+        addr = (pair_addr or "").strip()
+        code = (pair_code or "").strip()
+        if ":" not in addr:
+            raise WirelessConnectionError(f"配对地址格式错误（需为 IP:配对端口）: {addr}")
+        if not code or not code.isdigit():
+            raise WirelessConnectionError("配对码必须为手机「使用配对码配对设备」页面显示的 6 位数字")
+        out = self._raw(["pair", addr, code], timeout=20)
+        if "successfully paired" not in out.lower():
+            raise WirelessConnectionError(f"无线配对未成功: {out}")
+        return out
+
+    def _try_connect_wireless_endpoint(self, endpoint: str) -> bool:
+        """尝试连接（或在 offline 时先断开再重连）指定无线端点，并用 `echo ok` 验证可用性。"""
+        ep = (endpoint or "").strip()
+        if not ep:
+            return False
+        try:
+            devs = self.list_devices()
+            existing = next((d for d in devs if d.serial == ep), None)
+            if existing and existing.state == "offline":
+                try:
+                    self._raw(["disconnect", ep], timeout=8)
+                except Exception:
+                    pass
+            elif existing and existing.state == "unauthorized":
+                raise WirelessConnectionError(
+                    f"无线设备 {ep} 处于 unauthorized 未授权状态：请在手机弹窗勾选「一律允许使用这台计算机进行调试」后重试"
+                )
+            if not existing or existing.state != "device":
+                out = self._raw(["connect", ep], timeout=12)
+                low = out.lower()
+                if "failed to authenticate" in low or "unauthorized" in low:
+                    raise WirelessConnectionError(
+                        f"无线设备 {ep} 认证/授权失败 ({out})：请先执行 --mode pair 完成配对或在手机端确认调试授权弹窗"
+                    )
+                if "unable to connect" in low or "cannot connect" in low or "failed" in low:
+                    return False
+            # 轻量响应探针，防止幽灵在线连接
+            try:
+                ping = self._raw(["-s", ep, "shell", "echo ok"], timeout=8)
+            except CollectorError as ping_err:
+                if "unauthorized" in str(ping_err).lower():
+                    raise WirelessConnectionError(
+                        f"无线设备 {ep} 处于 unauthorized 未授权状态：请在手机弹窗勾选「一律允许使用这台计算机进行调试」后重试"
+                    ) from ping_err
+                raise
+            return "ok" in ping
+        except WirelessConnectionError:
+            raise
+        except Exception:
+            return False
+
+    def _is_current_wireless(self) -> bool:
+        return classify_adb_transport(self.serial or "") in ("wireless_tls", "wireless_tcpip")
+
+    def _reconnect_wireless(self) -> bool:
+        """无线 ADB 瞬时掉线自动恢复：先重连原端点，失败则尝试 mDNS 发现新端口。"""
+        if not self.serial or not self._is_current_wireless():
+            return False
+        target = self.serial
+        for attempt in range(1, self.max_reconnect_retries + 1):
+            print(f"  [ADB-WIFI] 检测到无线连接瞬时中断，正在尝试第 {attempt}/{self.max_reconnect_retries} 次自动重连 ({target})...")
+            try:
+                self._raw(["disconnect", target], timeout=8)
+            except Exception:
+                pass
+            time.sleep(min(1.5 * attempt, 4.0))
+            if self._try_connect_wireless_endpoint(target):
+                print(f"  [ADB-WIFI] 无线重连成功: {target}")
+                return True
+            # 若手机重启 Wi-Fi 导致 TLS 端口变化，尝试 mDNS 自动重发现
+            host = target.rsplit(":", 1)[0] if ":" in target else ""
+            for svc in self.discover_mdns_wireless_targets():
+                ep = svc["endpoint"]
+                if (not host or svc["host"] == host) and self._try_connect_wireless_endpoint(ep):
+                    self.serial = ep
+                    self.transport_type = classify_adb_transport(ep)
+                    self._persist_wireless_state()
+                    print(f"  [ADB-WIFI] 通过 mDNS 捕获到新无线调试端口并恢复连接: {ep}")
+                    return True
+        return False
+
+    def _run_device_cmd(self, sub_args: List[str], timeout: int = 30) -> str:
+        """带无线断连自动重连保护的设备级 ADB 命令执行器。"""
+        assert self.serial, "请先调用 connect()"
+        try:
+            return self._raw(["-s", self.serial] + sub_args, timeout=timeout)
+        except CollectorError as e:
+            if self._is_current_wireless() and is_transient_adb_error(str(e)):
+                if self._reconnect_wireless():
+                    return self._raw(["-s", self.serial] + sub_args, timeout=timeout)
+            raise
+
+    def _persist_wireless_state(self) -> None:
+        if not self.serial or not self._is_current_wireless():
+            return
+        host, port = ("", "")
+        if ":" in self.serial:
+            host, port = self.serial.rsplit(":", 1)
+        save_wireless_config(
+            self.wireless_config_path,
+            {
+                "target": self.serial,
+                "host": host,
+                "port": int(port) if port.isdigit() else None,
+                "transport_type": self.transport_type,
+                "adb_path": self.adb,
+            },
+        )
 
     def connect(self) -> str:
-        """确保目标设备在线；优先使用 Wi-Fi ADB，必要时从 USB 自动切 tcpip 5555。"""
-        devices_out = self._raw(["devices"])
-        online: List[str] = []
-        for line in devices_out.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "device":
-                online.append(parts[0])
+        """
+        无线优先连接状态机（Android 11+ 原生无线调试优先，全程免 USB）：
+          1. 显式 --serial / ADB_WIRELESS_TARGET / ADB_SERIAL
+          2. 当前在线无线设备（优先原生 TLS 动态端口，其次 tcpip:5555）
+          3. `adb mdns services` 自动发现 `_adb-tls-connect._tcp`
+          4. 本地缓存 `adb_wireless.json` 的最近无线端点（含同主机 :5555 兜底）
+          5. 若未开启 --wireless-only 且存在 USB 设备，可选自动切 tcpip:5555（兼容旧流程）
+        """
+        explicit = (
+            self.serial
+            or os.environ.get("ADB_WIRELESS_TARGET", "").strip()
+            or os.environ.get("ADB_SERIAL", "").strip()
+            or None
+        )
+        devices = self.list_devices()
 
-        if self.serial:
-            if self.serial not in online and ":" in self.serial:
-                self._raw(["connect", self.serial], timeout=12)
-                devices_out = self._raw(["devices"])
-                online = [
-                    line.split()[0]
-                    for line in devices_out.splitlines()[1:]
-                    if len(line.split()) >= 2 and line.split()[1] == "device"
-                ]
-            if self.serial not in online:
-                raise CollectorError(f"指定设备 {self.serial} 未在线，当前在线设备: {online}")
-        else:
-            wifi_devs = [d for d in online if ":" in d]
-            usb_devs = [d for d in online if ":" not in d]
-            if wifi_devs:
-                self.serial = wifi_devs[0]
-            elif usb_devs:
-                usb = usb_devs[0]
-                if self.auto_wifi:
-                    ip = self._detect_wifi_ip(usb)
-                    if ip:
-                        self._raw(["-s", usb, "tcpip", "5555"])
-                        time.sleep(2.5)
-                        target = f"{ip}:5555"
-                        self._raw(["connect", target], timeout=12)
-                        self.serial = target
-                    else:
-                        self.serial = usb
-                else:
-                    self.serial = usb
+        if explicit:
+            t_type = classify_adb_transport(explicit)
+            if self.wireless_only and t_type == "usb":
+                raise WirelessConnectionError(
+                    f"已开启 --wireless-only 无线专用模式，拒绝连接 USB 设备 '{explicit}'；"
+                    "请传入手机「无线调试」页面显示的 IP:端口（如 192.168.1.100:37493）"
+                )
+            if t_type in ("wireless_tls", "wireless_tcpip"):
+                if not self._try_connect_wireless_endpoint(explicit):
+                    raise WirelessConnectionError(
+                        f"无法连接指定无线设备 {explicit}。请确认：\n"
+                        "  1) 手机「设置 → 开发者选项 → 无线调试」开关已打开；\n"
+                        "  2) 手机与电脑在同一局域网且路由器未开启 AP 隔离；\n"
+                        "  3) 手机无线调试端口未发生变化（若已变化请更新 --serial IP:新端口）；\n"
+                        "  4) 本电脑已在手机「已配对的设备」列表中（未配对请先执行 --mode pair）。"
+                    )
+                self.serial = explicit
             else:
-                raise CollectorError("未检测到任何在线的 ADB 设备，请确认手机 USB/Wi-Fi 调试已连接")
+                online_usb = [d.serial for d in devices if d.state == "device"]
+                if explicit not in online_usb:
+                    raise CollectorError(f"指定设备 {explicit} 未在线，当前在线设备: {online_usb}")
+                self.serial = explicit
+        else:
+            chosen: Optional[str] = None
+
+            # 1) 优先复用已在线且响应正常的无线设备（原生 TLS > tcpip:5555）
+            wireless_online = [
+                d for d in devices if d.state == "device" and d.transport_type in ("wireless_tls", "wireless_tcpip")
+            ]
+            wireless_online.sort(key=lambda d: (0 if d.transport_type == "wireless_tls" else 1, d.serial))
+            for dev in wireless_online:
+                if self._try_connect_wireless_endpoint(dev.serial):
+                    chosen = dev.serial
+                    break
+
+            # 2) mDNS 自动发现 Android 11+ 无线调试端点
+            if not chosen:
+                for svc in self.discover_mdns_wireless_targets():
+                    if self._try_connect_wireless_endpoint(svc["endpoint"]):
+                        chosen = svc["endpoint"]
+                        break
+
+            # 2.5) 尝试自动重连列表中处于 offline 状态的无线端点（优先原生 TLS）
+            if not chosen:
+                wireless_offline = [
+                    d for d in devices if d.state == "offline" and d.transport_type in ("wireless_tls", "wireless_tcpip")
+                ]
+                wireless_offline.sort(key=lambda d: (0 if d.transport_type == "wireless_tls" else 1, d.serial))
+                for dev in wireless_offline:
+                    if self._try_connect_wireless_endpoint(dev.serial):
+                        chosen = dev.serial
+                        break
+
+            # 3) 尝试本地缓存的最近一次无线端点
+            saved_cfg = load_wireless_config(self.wireless_config_path)
+            saved_target = str(saved_cfg.get("target") or "").strip()
+            saved_host = str(saved_cfg.get("host") or "").strip()
+            if not chosen and saved_target:
+                if self._try_connect_wireless_endpoint(saved_target):
+                    chosen = saved_target
+                elif saved_host and f"{saved_host}:5555" != saved_target:
+                    if self._try_connect_wireless_endpoint(f"{saved_host}:5555"):
+                        chosen = f"{saved_host}:5555"
+
+            # 4) 仅在非 wireless_only 模式下允许 USB 回退/引导
+            if not chosen:
+                usb_devs = [d.serial for d in devices if d.state == "device" and d.transport_type == "usb"]
+                if usb_devs and not self.wireless_only:
+                    usb = usb_devs[0]
+                    if self.auto_wifi:
+                        ip = self._detect_wifi_ip(usb)
+                        if ip:
+                            self._raw(["-s", usb, "tcpip", "5555"])
+                            time.sleep(2.5)
+                            target = f"{ip}:5555"
+                            if self._try_connect_wireless_endpoint(target):
+                                chosen = target
+                                print(f"  [ADB-WIFI] 已从 USB 自动引导至无线 {target}（后续建议改用 Android 11+ 原生无线调试以彻底免插线）")
+                            else:
+                                chosen = usb
+                        else:
+                            chosen = usb
+                    else:
+                        chosen = usb
+
+            if not chosen:
+                diag_states = [f"{d.serial}({d.state}/{d.transport_type})" for d in devices]
+                raise WirelessConnectionError(
+                    "未检测到可用的无线 ADB 设备。\n"
+                    f"  当前设备状态: {diag_states or '无'}\n"
+                    f"  已尝试缓存端点: {saved_target or '无'}\n"
+                    "  排查步骤:\n"
+                    "    1) 打开手机「设置 → 更多设置 → 开发者选项 → 无线调试」；\n"
+                    "    2) 核对页面中的「IP 地址和端口」，执行：\n"
+                    "       python scripts/jiuyifang_collector.py --mode doctor --wireless-only --serial <IP:端口>\n"
+                    "    3) 若首次连接电脑，请先点击「使用配对码配对设备」并执行：\n"
+                    "       python scripts/jiuyifang_collector.py --mode pair --pair-addr <IP:配对端口> --pair-code <6位配对码>"
+                )
+            self.serial = chosen
+
+        self.transport_type = classify_adb_transport(self.serial)
+        if self._is_current_wireless():
+            self._persist_wireless_state()
 
         # 读取真实分辨率
         wm_out = self.shell("wm size")
@@ -566,16 +1098,199 @@ class AdbClient:
             return None
 
     def shell(self, cmd: str, timeout: int = 30) -> str:
-        assert self.serial, "请先调用 connect()"
-        return self._raw(["-s", self.serial, "shell", cmd], timeout=timeout)
+        return self._run_device_cmd(["shell", cmd], timeout=timeout)
 
-    def check_clock_drift(self) -> float:
-        """检查手机与本机 UTC 时间戳偏差（秒），超过阈值抛 ClockDriftError。"""
+    def get_power_and_lock_state(self) -> Dict[str, Any]:
+        power_out = self.shell("dumpsys power | grep -E 'mWakefulness=|mStayOn=' | head -n 5 || true", timeout=15)
+        win_out = self.shell(
+            "dumpsys window | grep -E 'mCurrentFocus|isStatusBarKeyguard|mShowingLockscreen|mDreamingLockscreen' | head -n 6 || true",
+            timeout=15,
+        )
+        return parse_power_and_lock_state(power_out, win_out)
+
+    def ensure_screen_awake(self, auto_wakeup: bool = True) -> Dict[str, Any]:
+        """无线脱离电脑后防熄屏/锁屏前置校验；熄屏时尝试唤醒，仍未亮屏或处于锁屏时快速报错阻断误点击。"""
+        state = self.get_power_and_lock_state()
+        if not state["awake"] and auto_wakeup:
+            print("  [ADB-WIFI] 检测到手机处于休眠/熄屏状态，发送 KEYCODE_WAKEUP (224) 唤醒屏幕...")
+            self.shell("input keyevent 224", timeout=10)
+            time.sleep(1.2)
+            state = self.get_power_and_lock_state()
+        if state["locked"]:
+            raise ScreenLockedError(
+                "手机当前处于锁屏状态，无法执行视觉点击采集。"
+                "请先解锁手机，并建议在「开发者选项」开启「充电时保持唤醒」或关闭自动锁屏。"
+            )
+        if not state["awake"]:
+            raise ScreenLockedError(
+                f"手机屏幕当前未唤醒（wakefulness={state['wakefulness']}），无法执行视觉点击采集。"
+                "请先亮屏解锁，并确认小米手机已开启「USB 调试（安全设置）」与「充电时保持唤醒」。"
+            )
+        return state
+
+    def wireless_doctor(self, debug_dir: str) -> Dict[str, Any]:
+        """零点击无线调试全链路健康体检（连接类型/系统配置/MIUI安全触控/供电锁屏/时钟/无线截屏拉取带宽）。"""
+        checks: List[Dict[str, str]] = []
+        adb_ver = self._raw(["version"], timeout=10).splitlines()[0]
+        is_wl = self._is_current_wireless()
+        checks.append(
+            {
+                "name": "wireless_transport",
+                "status": "PASS" if is_wl else "WARN",
+                "detail": f"当前设备 {self.serial} 传输模式={self.transport_type}",
+            }
+        )
+
+        android_rel = self.shell("getprop ro.build.version.release", timeout=10).strip()
+        model = self.shell("getprop ro.product.model", timeout=10).strip()
+        adb_wifi = self.shell("settings get global adb_wifi_enabled", timeout=10).strip()
+        stay_plugged = self.shell("settings get global stay_on_while_plugged_in", timeout=10).strip()
+        wlan_out = self.shell("ip -f inet addr show wlan0 2>/dev/null || true", timeout=10)
+        ip_m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", wlan_out)
+        wlan_ip = ip_m.group(1) if ip_m else ""
+        checks.append(
+            {
+                "name": "android_wireless_setting",
+                "status": "PASS" if adb_wifi == "1" else "WARN",
+                "detail": (
+                    f"Android {android_rel} ({model}) | adb_wifi_enabled={adb_wifi} "
+                    f"| stay_on_while_plugged_in={stay_plugged} | wlan0={wlan_ip or 'N/A'}"
+                ),
+            }
+        )
+
+        # 小米 MIUI / HyperOS 专属校验：检查「USB 调试（安全设置）」(INJECT_EVENTS) 开关
+        miui_ver = self.shell("getprop ro.miui.ui.version.name", timeout=10).strip()
+        miui_adb_input: Optional[bool] = None
+        if miui_ver:
+            adb_input_prop = self.shell("getprop persist.security.adbinput", timeout=10).strip()
+            miui_adb_input = adb_input_prop == "1"
+            checks.append(
+                {
+                    "name": "miui_adb_input_security",
+                    "status": "PASS" if miui_adb_input else "FAIL",
+                    "detail": (
+                        f"MIUI/HyperOS ({miui_ver}) persist.security.adbinput={adb_input_prop or '0'}"
+                        + (
+                            "（已开启「USB 调试（安全设置）」，允许无线模拟触控）"
+                            if miui_adb_input
+                            else "（未开启「USB 调试（安全设置）」，无线触控将报 INJECT_EVENTS 失败！）"
+                        )
+                    ),
+                }
+            )
+
+        bat = parse_battery_info(self.shell("dumpsys battery", timeout=10))
+        bat_lvl = bat.get("level")
+        checks.append(
+            {
+                "name": "battery_and_power",
+                "status": "PASS" if (bat_lvl is None or bat_lvl >= 25 or bat.get("ac_powered")) else "WARN",
+                "detail": f"电量={bat_lvl}% | AC充电={bat.get('ac_powered')} | USB供电={bat.get('usb_powered')}",
+            }
+        )
+
+        power_lock = self.get_power_and_lock_state()
+        checks.append(
+            {
+                "name": "screen_awake_unlocked",
+                "status": "FAIL" if power_lock["locked"] else ("PASS" if power_lock["awake"] else "WARN"),
+                "detail": f"wakefulness={power_lock['wakefulness']} | locked={power_lock['locked']} | stay_on={power_lock['stay_on']} | focus={power_lock['current_focus']}",
+            }
+        )
+
+        drift = self.check_clock_drift(raise_on_exceed=False)
+        checks.append(
+            {
+                "name": "clock_sync",
+                "status": "PASS" if drift <= MAX_CLOCK_DRIFT_SEC else "FAIL",
+                "detail": f"手机与电脑时钟偏差 {drift:.1f}s（阈值 ≤{MAX_CLOCK_DRIFT_SEC}s）",
+            }
+        )
+
+        # 无线截屏 + adb pull 实测（不产生任何触控点击）
+        os.makedirs(debug_dir, exist_ok=True)
+        probe_png = os.path.join(debug_dir, "_wireless_doctor_probe.png")
+        t0 = time.time()
+        png_size = 0
+        probe_err = ""
+        try:
+            self.screenshot(probe_png)
+            png_size = os.path.getsize(probe_png) if os.path.isfile(probe_png) else 0
+        except Exception as e:
+            probe_err = str(e)
+        latency_ms = round((time.time() - t0) * 1000, 1)
+        checks.append(
+            {
+                "name": "wireless_screencap_pull",
+                "status": "PASS" if (not probe_err and png_size > 10_000) else "FAIL",
+                "detail": (
+                    f"无线截屏+拉取成功 ({png_size / 1024:.1f} KB, 耗时 {latency_ms} ms)"
+                    if (not probe_err and png_size > 10_000)
+                    else f"无线截屏+拉取失败: {probe_err or f'文件过小 ({png_size} bytes)'}"
+                ),
+            }
+        )
+
+        wx_mp4s: Dict[str, int] = {}
+        wx_err = ""
+        try:
+            wx_mp4s = self.list_weixin_mp4s()
+        except Exception as e:
+            wx_err = str(e)
+        checks.append(
+            {
+                "name": "weixin_storage_readable",
+                "status": "PASS" if not wx_err else "FAIL",
+                "detail": (
+                    f"/sdcard/Pictures/WeiXin 可访问（当前已有 {len(wx_mp4s)} 个 mp4）"
+                    if not wx_err
+                    else f"/sdcard/Pictures/WeiXin 访问失败: {wx_err}"
+                ),
+            }
+        )
+
+        mdns_svcs = self.discover_mdns_wireless_targets()
+        checks.append(
+            {
+                "name": "mdns_autodiscovery",
+                "status": "PASS" if mdns_svcs else "WARN",
+                "detail": f"mDNS 发现 {len(mdns_svcs)} 个无线调试服务" + ("" if mdns_svcs else "（Windows/路由器未广播时将自动回退到本地缓存端点）"),
+            }
+        )
+
+        overall_ok = all(c["status"] != "FAIL" for c in checks) and is_wl
+        return {
+            "overall_ok": overall_ok,
+            "adb_version": adb_ver,
+            "serial": self.serial,
+            "transport_type": self.transport_type,
+            "is_wireless": is_wl,
+            "screen": f"{self.screen_w}x{self.screen_h}",
+            "android_release": android_rel,
+            "model": model,
+            "miui_version": miui_ver or None,
+            "miui_adb_input_enabled": miui_adb_input,
+            "stay_on_while_plugged_in": stay_plugged,
+            "wlan_ip": wlan_ip,
+            "adb_wifi_enabled": adb_wifi == "1",
+            "battery": bat,
+            "power_lock": power_lock,
+            "clock_drift_sec": round(drift, 2),
+            "screencap_probe": {"path": probe_png, "size_bytes": png_size, "latency_ms": latency_ms},
+            "weixin_mp4_count": len(wx_mp4s),
+            "mdns_services": mdns_svcs,
+            "wireless_config_path": self.wireless_config_path,
+            "checks": checks,
+        }
+
+    def check_clock_drift(self, *, raise_on_exceed: bool = True) -> float:
+        """检查手机与本机 UTC 时间戳偏差（秒），超过阈值默认抛 ClockDriftError。"""
         remote_ts_str = self.shell("date +%s").strip()
         if not remote_ts_str.isdigit():
             return 0.0
         drift = abs(float(remote_ts_str) - time.time())
-        if drift > MAX_CLOCK_DRIFT_SEC and not self.safety.ignore_clock_check:
+        if raise_on_exceed and drift > MAX_CLOCK_DRIFT_SEC and not self.safety.ignore_clock_check:
             raise ClockDriftError(
                 f"手机系统时间与本机偏差 {drift:.0f}s（超过 {MAX_CLOCK_DRIFT_SEC}s 安全阈值），"
                 "请先在手机「日期和时间」开启自动校准，避免小程序报「服务器打瞌睡」！"
@@ -639,7 +1354,7 @@ class AdbClient:
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
         remote = "/sdcard/_jyf_cap.png"
         self.shell(f"screencap -p {remote}", timeout=20)
-        self._raw(["-s", self.serial, "pull", remote, local_path], timeout=30)
+        self._run_device_cmd(["pull", remote, local_path], timeout=30)
         self.shell(f"rm -f {remote}", timeout=15)
         return local_path
 
@@ -647,7 +1362,7 @@ class AdbClient:
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
         remote = "/sdcard/_jyf_ui.xml"
         self.shell(f"uiautomator dump {remote}", timeout=20)
-        self._raw(["-s", self.serial, "pull", remote, local_path], timeout=20)
+        self._run_device_cmd(["pull", remote, local_path], timeout=20)
         self.shell(f"rm -f {remote}", timeout=15)
         with open(local_path, "r", encoding="utf-8", errors="replace") as f:
             return f.read()
@@ -656,10 +1371,39 @@ class AdbClient:
         out = self.shell("ls -la /sdcard/Pictures/WeiXin 2>/dev/null || true", timeout=20)
         return parse_ls_mp4_sizes(out)
 
-    def pull_file(self, remote_path: str, local_path: str, timeout: int = 180) -> str:
+    def pull_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        timeout: int = 180,
+        *,
+        expected_size: Optional[int] = None,
+    ) -> str:
+        """原子拉取手机文件（先落 .part 临时文件，校验大小后再原子替换，防止 Wi-Fi 断连残留半截损坏文件）。"""
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-        self._raw(["-s", self.serial, "pull", remote_path, local_path], timeout=timeout)
-        return local_path
+        tmp_path = f"{local_path}.part"
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            self._run_device_cmd(["pull", remote_path, tmp_path], timeout=timeout)
+            if not os.path.isfile(tmp_path):
+                raise CollectorError(f"adb pull 未产出本地文件: {tmp_path}")
+            actual_size = os.path.getsize(tmp_path)
+            if actual_size <= 0:
+                raise CollectorError(f"adb pull 拉取文件为空 (0 bytes): {remote_path}")
+            if expected_size is not None and expected_size > 0 and actual_size < expected_size:
+                raise CollectorError(
+                    f"adb pull 文件不完整 ({actual_size} < 预期 {expected_size} bytes): {remote_path}"
+                )
+            os.replace(tmp_path, local_path)
+            return local_path
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def remove_remote_file(self, remote_path: str) -> None:
         self.shell(f"rm -f '{remote_path}'", timeout=15)
@@ -749,9 +1493,32 @@ class JiuyifangCollector:
         print(f"  [CLIP] 成功提取链接: {url}")
         return url
 
+    def _dismiss_transient_dialogs(self, boxes: List[OcrBox], tag: str = "dialog") -> List[OcrBox]:
+        """自动关闭阻挡工作台的普通提示窗（如「当前商品需单独开通权限 → 知道了」）及残留的底部橱窗弹窗。"""
+        for i in range(3):
+            ok_btn = find_text(boxes, "知道了", y_range=(1200, 1900)) or find_text(boxes, "我知道了", y_range=(1200, 1900))
+            if ok_btn:
+                self.adb.human_tap(ok_btn.cx, ok_btn.cy, wait_min=1.2, wait_max=1.8, label=f"关闭提示窗({ok_btn.text})")
+                _, boxes = self._capture_and_scan(f"{tag}_dismiss_ok_{i + 1}")
+                continue
+            if detect_screen_state(boxes) == "SHOWCASE_DIALOG" or find_text(boxes, "选择要添加", y_range=(1100, 1450)):
+                # 关闭底部「选择要添加橱窗的达人账号」弹层（右上角 × 按钮位置约 93%, 52%）
+                self.adb.human_tap(
+                    int(self.adb.screen_w * 0.93),
+                    int(self.adb.screen_h * 0.52),
+                    wait_min=1.2,
+                    wait_max=1.8,
+                    label="关闭残留橱窗弹窗",
+                )
+                _, boxes = self._capture_and_scan(f"{tag}_dismiss_showcase_{i + 1}")
+                continue
+            break
+        return boxes
+
     def ensure_workbench_with_materials(self) -> List[OcrBox]:
         """支持从手机桌面 / 微信聊天页 / 久一坊任意首页自动进入「久一坊 → 工作台 → 有素材」。"""
         _, boxes = self._capture_and_scan("entry_check")
+        boxes = self._dismiss_transient_dialogs(boxes, tag="entry")
         state = detect_screen_state(boxes)
 
         # 若当前停留在直播剪辑 / 文件下载 / 直播记录页，逐级安全返回至工作台
@@ -819,6 +1586,17 @@ class JiuyifangCollector:
             else:
                 self.adb.human_tap(has_mat.cx, has_mat.cy, wait_min=2.8, wait_max=3.5, label="筛选有素材")
                 _, boxes = self._capture_and_scan("workbench_has_material")
+        # 若工作台列表被前序滑动滚出底部导致当前屏无「去剪辑」，自动下拉回滚至列表顶部
+        if not find_all_text(boxes, "去剪辑", y_range=(1250, 2260)):
+            w, h = self.adb.screen_w, self.adb.screen_h
+            for reset_i in range(3):
+                self.adb.human_swipe(
+                    int(w * 0.5), int(h * 0.42), int(w * 0.5), int(h * 0.88),
+                    dur_ms=520, wait_min=1.5, wait_max=2.0, label=f"回滚工作台顶部({reset_i + 1})"
+                )
+                _, boxes = self._capture_and_scan(f"workbench_reset_top_{reset_i + 1}")
+                if find_all_text(boxes, "去剪辑", y_range=(1250, 2260)):
+                    break
         return boxes
 
     def download_single_segment_from_clip_editor(
@@ -901,22 +1679,44 @@ class JiuyifangCollector:
         remote_path = f"/sdcard/Pictures/WeiXin/{remote_name}"
 
         print(f"  [PULL] 拉取 {remote_path} ({remote_size / (1024 * 1024):.1f} MB) -> {local_target}")
-        self.adb.pull_file(remote_path, local_target, timeout=max(180, self.adb.safety.download_timeout_sec))
+        self.adb.pull_file(
+            remote_path,
+            local_target,
+            timeout=max(180, self.adb.safety.download_timeout_sec),
+            expected_size=remote_size,
+        )
         probe = ffprobe_verify(local_target)
+        import hashlib as _hashlib
+
+        _h = _hashlib.sha256()
+        with open(local_target, "rb") as _lf:
+            for _chunk in iter(lambda: _lf.read(1024 * 1024), b""):
+                _h.update(_chunk)
+        local_sha256 = _h.hexdigest()
         print(
             f"  [OK] 校验通过: {export_filename} | {probe['width']}x{probe['height']} "
             f"| {probe['duration_sec']}s | {probe['size_bytes'] / (1024 * 1024):.1f} MB"
         )
 
-        if self.clean_phone:
+        cleaned_from_phone = False
+        if self.clean_phone and probe.get("duration_sec", 0) > 0 and probe.get("size_bytes", 0) >= remote_size:
             self.adb.remove_remote_file(remote_path)
+            after_files = self.adb.list_weixin_mp4s()
+            cleaned_from_phone = remote_name not in after_files
+            print(
+                f"  [CLEAN] 手机临时文件已{'清理并复核删除' if cleaned_from_phone else '尝试清理'}: "
+                f"{remote_path} (释放 {remote_size / (1024 * 1024):.1f} MB)"
+            )
 
         self._back_to_clip_editor()
         return {
             "segment": pill.label,
             "filename": export_filename,
             "local_path": local_target,
+            "local_sha256": local_sha256,
             "phone_path": remote_path,
+            "cleaned_from_phone": cleaned_from_phone,
+            "freed_phone_bytes": remote_size if cleaned_from_phone else 0,
             "skipped": False,
             **probe,
         }
@@ -965,6 +1765,8 @@ class JiuyifangCollector:
         product_url: Optional[str] = None,
         product_name_override: Optional[str] = None,
         added_to_showcase: Optional[bool] = None,
+        source_account_tab: str = "主号",
+        available_account_tabs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """从当前已打开的「直播剪辑」页下载指定讲解片段并更新 product_meta.json / job_spec.json。"""
         _, boxes = self._capture_and_scan("clip_editor_entry")
@@ -977,13 +1779,16 @@ class JiuyifangCollector:
             raise CollectorError("在「直播剪辑」页底部未识别到商品讲解时间片段")
 
         title_ocr, sku_ocr = parse_product_title_and_sku(boxes)
-        print(f"[INFO] 识别到商品: {product_name_override or title_ocr} | SKU={sku_ocr} | 共 {len(pills)} 个片段:")
+        print(f"[INFO] 识别到商品: {product_name_override or title_ocr} | SKU={sku_ocr} | 账号来源={source_account_tab} | 共 {len(pills)} 个片段:")
         for i, p in enumerate(pills, 1):
             print(f"   #{i}: {p.label} @ ({p.cx},{p.cy})")
 
-        chosen_indices = select_segment_indices(len(pills), segments_spec, self.adb.safety.max_segments)
+        chosen_indices = select_segments_for_pills(pills, segments_spec, self.adb.safety.max_segments)
         if not chosen_indices:
             raise CollectorError(f"未选中任何片段（segments={segments_spec}, total={len(pills)}）")
+        if str(segments_spec).strip().lower() == "auto":
+            picked_labels = [f"#{i + 1}({pills[i].label}, {_pill_duration_minutes(pills[i])}m)" for i in chosen_indices]
+            print(f"[INFO] auto 智能片段优选: {', '.join(picked_labels)}")
 
         os.makedirs(dest_dir, exist_ok=True)
         downloaded_clips: List[Dict[str, Any]] = []
@@ -994,6 +1799,7 @@ class JiuyifangCollector:
                 dest_dir,
                 already_selected=(idx == 0 and len(downloaded_clips) == 0),
             )
+            clip_info["source_account_tab"] = source_account_tab
             downloaded_clips.append(clip_info)
 
         return self._finalize_project_dir(
@@ -1004,7 +1810,72 @@ class JiuyifangCollector:
             added_to_showcase=added_to_showcase,
             available_segments=[p.label for p in pills],
             downloaded_clips=downloaded_clips,
+            source_account_tab=source_account_tab,
+            available_account_tabs=available_account_tabs or [source_account_tab],
         )
+
+    def cleanup_phone_weixin_mp4s(
+        self,
+        *,
+        verify_dirs: Sequence[str] = (),
+        all_weixin_mp4s: bool = False,
+        keep_latest: int = 0,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """安全清理手机 /sdcard/Pictures/WeiXin/ 下的临时讲解 MP4，释放手机存储空间。
+
+        默认仅清理经 `verify_dirs` 中 `product_meta.json` 核验已在本地完整落盘的文件；
+        仅当显式传入 `all_weixin_mp4s=True` 时，才按文件名排序清理除最新 `keep_latest` 个外的全部微信导出 MP4。
+        """
+        phone_files = self.adb.list_weixin_mp4s()
+        total_bytes = sum(phone_files.values())
+        verified_map = verify_copied_phone_files(phone_files, verify_dirs)
+
+        targets: List[Tuple[str, int, str]] = []
+        if all_weixin_mp4s:
+            ordered = sorted(phone_files.items(), key=lambda kv: kv[0], reverse=True)
+            to_drop = ordered[max(0, int(keep_latest)) :]
+            for fn, sz in to_drop:
+                reason = "verified_local_copy" if fn in verified_map else "explicit_all_cleanup"
+                targets.append((fn, sz, reason))
+        else:
+            for fn, info in sorted(verified_map.items()):
+                targets.append((fn, info["phone_size_bytes"], f"verified_local_copy:{info.get('sku_id') or 'local'}"))
+
+        deleted: List[Dict[str, Any]] = []
+        skipped_unverified = [
+            {"filename": fn, "size_mb": round(sz / (1024 * 1024), 2)}
+            for fn, sz in sorted(phone_files.items())
+            if fn not in {t[0] for t in targets}
+        ]
+        freed_bytes = 0
+        for fn, sz, reason in targets:
+            remote_p = f"/sdcard/Pictures/WeiXin/{fn}"
+            if not dry_run:
+                self.adb.remove_remote_file(remote_p)
+            freed_bytes += sz
+            deleted.append(
+                {
+                    "filename": fn,
+                    "phone_path": remote_p,
+                    "size_mb": round(sz / (1024 * 1024), 2),
+                    "reason": reason,
+                    "deleted": not dry_run,
+                }
+            )
+
+        remaining = self.adb.list_weixin_mp4s() if (not dry_run and deleted) else phone_files
+        return {
+            "dry_run": dry_run,
+            "before_count": len(phone_files),
+            "before_total_mb": round(total_bytes / (1024 * 1024), 2),
+            "verified_copied_count": len(verified_map),
+            "target_count": len(targets),
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+            "after_count": len(remaining) if not dry_run else len(phone_files) - len(targets),
+            "deleted_files": deleted,
+            "kept_files": skipped_unverified,
+        }
 
     def collect_from_workbench(
         self,
@@ -1014,8 +1885,13 @@ class JiuyifangCollector:
         segments_spec: str = "all",
         output_root: str = os.path.join(PROJECT_ROOT, "data", "raw_samples"),
         skip_showcase: bool = False,
+        folder_prefix: str = "jiuyifang_",
+        skip_skus: Optional[Sequence[str]] = None,
+        account_policy: str = "main_first",
+        account_tab: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """从「工作台」开始走完单商品完整闭环：加橱窗 → 复制链接 → 去剪辑 → 主号 → 下载片段 → 拉取并生成 job_spec.json。"""
+        """从「工作台」开始走完单商品完整闭环：加橱窗 → 复制链接 → 去剪辑 → 主号优先/多账号评估 → 下载片段 → 拉取并生成 job_spec.json。"""
+        skip_sku_set = {str(s).strip().upper() for s in (skip_skus or []) if str(s).strip()}
         boxes = self.ensure_workbench_with_materials()
 
         # 若目标商品索引不在首屏可见范围，缓慢上滑商品列表将其完整滚入视野
@@ -1037,6 +1913,19 @@ class JiuyifangCollector:
         target_edit = go_edit_btns[min(visible_idx, len(go_edit_btns) - 1)]
         row_y = (target_edit.cy - 60, target_edit.cy + 60)
 
+        # 前置 SKU 去重（工作台卡片区域若已可见 SKU 且在 skip_skus 中，免点击直接跳过）
+        card_title, card_sku = parse_product_title_and_sku(
+            boxes, y_range=(max(900, target_edit.cy - 360), target_edit.cy)
+        )
+        if card_sku and card_sku in skip_sku_set:
+            print(f"  [SKIP] 工作台第 {product_index} 号商品 SKU={card_sku} 已在历史/当日账本中，免点击跳过")
+            return {
+                "skipped_processed": True,
+                "sku_id": card_sku,
+                "product_name": card_title,
+                "product_index": product_index,
+            }
+
         # Step 0: 加橱窗
         added_showcase = False
         if not skip_showcase:
@@ -1049,7 +1938,10 @@ class JiuyifangCollector:
                     if confirm_btn:
                         self.adb.human_tap(confirm_btn.cx, confirm_btn.cy, label="确认添加橱窗")
                         added_showcase = True
+                        _, post_sc_boxes = self._capture_and_scan("after_showcase_confirm")
+                        boxes = self._dismiss_transient_dialogs(post_sc_boxes, tag="showcase")
                 else:
+                    boxes = self._dismiss_transient_dialogs(pop_boxes, tag="showcase")
                     added_showcase = True
             else:
                 print("  [SKIP] 商品已加橱窗或未显示加橱窗按钮，跳过")
@@ -1068,25 +1960,60 @@ class JiuyifangCollector:
             if go_edit_btns:
                 target_edit = go_edit_btns[min(visible_idx, len(go_edit_btns) - 1)]
 
-        # Step 3: 点「去剪辑」→ 切「主号」→ 等待加载完成 → 选指定场次「去剪辑」
+        # Step 3: 点「去剪辑」→ 按策略选择账号标签（主号优先，必要时评估其他账号）→ 等待加载完成 → 选指定场次「去剪辑」
         self.adb.human_tap(target_edit.cx, target_edit.cy, wait_min=3.8, wait_max=4.6, label="进入直播记录")
         _, live_boxes = self._capture_and_scan("live_list")
-        main_tab = find_text(live_boxes, "主号", y_range=(360, 580))
-        if main_tab:
-            self.adb.human_tap(main_tab.cx, main_tab.cy, wait_min=3.5, wait_max=4.4, label="切换主号直播")
-            _, live_boxes = self._capture_and_scan("live_list_main")
+        detected_tabs = detect_live_account_tabs(live_boxes)
+        available_tab_names = [t.text for t in detected_tabs]
 
-        # 若列表还在「数据加载中」，耐心多等几秒再扫描
-        for wait_try in range(3):
-            if not find_text(live_boxes, "加载中", y_range=(600, 1400)):
-                break
-            print(f"  [WAIT] 直播记录仍在加载，等待 2.5s ({wait_try + 1}/3)...")
-            time.sleep(2.5)
-            _, live_boxes = self._capture_and_scan(f"live_list_wait_{wait_try + 1}")
+        def _wait_live_list_loaded(cur_boxes: List[OcrBox], tag_prefix: str) -> List[OcrBox]:
+            for wait_try in range(3):
+                if not find_text(cur_boxes, "加载中", y_range=(600, 1400)):
+                    break
+                print(f"  [WAIT] 直播记录仍在加载，等待 2.5s ({wait_try + 1}/3)...")
+                time.sleep(2.5)
+                _, cur_boxes = self._capture_and_scan(f"{tag_prefix}_wait_{wait_try + 1}")
+            return cur_boxes
 
-        live_edit_btns = find_all_text(live_boxes, "去剪辑", y_range=(680, 2300))
+        chosen_account_tab = "全部"
+        live_edit_btns: List[OcrBox] = []
+
+        if account_tab:
+            explicit_btn = find_text(live_boxes, account_tab, y_range=(360, 580))
+            if explicit_btn:
+                chosen_account_tab = explicit_btn.text
+                self.adb.human_tap(explicit_btn.cx, explicit_btn.cy, wait_min=3.5, wait_max=4.4, label=f"切换账号标签({chosen_account_tab})")
+                _, live_boxes = self._capture_and_scan("live_list_explicit_tab")
+            live_boxes = _wait_live_list_loaded(live_boxes, "live_list_explicit")
+            live_edit_btns = find_all_text(live_boxes, "去剪辑", y_range=(680, 2300))
+        else:
+            # 主号优先（main_first / main_only 均先查主号；main_first 在主号无场次时再评估全部/其他账号）
+            main_tab = find_text(live_boxes, "主号", y_range=(360, 580))
+            if main_tab and account_policy != "all":
+                chosen_account_tab = main_tab.text
+                self.adb.human_tap(main_tab.cx, main_tab.cy, wait_min=3.5, wait_max=4.4, label="切换主号直播")
+                _, live_boxes = self._capture_and_scan("live_list_main")
+            live_boxes = _wait_live_list_loaded(live_boxes, "live_list_main")
+            live_edit_btns = find_all_text(live_boxes, "去剪辑", y_range=(680, 2300))
+
+            if not live_edit_btns and account_policy == "main_first":
+                fallback_tabs = [t for t in detected_tabs if "主号" not in t.text]
+                for fb_i, fb_tab in enumerate(fallback_tabs):
+                    print(f"  [SOURCE] 「主号」暂无可用场次，按 main_first 策略评估其他账号标签: {fb_tab.text}")
+                    self.adb.human_tap(fb_tab.cx, fb_tab.cy, wait_min=3.5, wait_max=4.4, label=f"评估其他账号({fb_tab.text})")
+                    _, fb_boxes = self._capture_and_scan(f"live_list_alt_{fb_i + 1}")
+                    fb_boxes = _wait_live_list_loaded(fb_boxes, f"live_list_alt_{fb_i + 1}")
+                    fb_btns = find_all_text(fb_boxes, "去剪辑", y_range=(680, 2300))
+                    if fb_btns:
+                        chosen_account_tab = fb_tab.text
+                        live_boxes = fb_boxes
+                        live_edit_btns = fb_btns
+                        break
+
         if not live_edit_btns:
-            raise CollectorError("在「主号」直播记录中未找到任何「去剪辑」场次")
+            raise CollectorError(
+                f"在直播记录中未找到任何「去剪辑」场次（策略={account_policy}, 已检查标签={available_tab_names or [chosen_account_tab]}）"
+            )
         if livestream_index >= len(live_edit_btns):
             livestream_index = 0
         self.adb.human_tap(
@@ -1094,22 +2021,105 @@ class JiuyifangCollector:
             live_edit_btns[livestream_index].cy,
             wait_min=4.0,
             wait_max=4.8,
-            label=f"进入第{livestream_index + 1}场主号直播剪辑",
+            label=f"进入[{chosen_account_tab}]第{livestream_index + 1}场直播剪辑",
         )
 
         # 确定落盘目录名（优先按 SKU 命名）
         _, ed_boxes = self._capture_and_scan("clip_editor_peek")
         title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
+        if sku_ocr and sku_ocr.upper() in skip_sku_set:
+            print(f"  [SKIP] 进入剪辑页识别 SKU={sku_ocr} 已在跳过名单中，免下载返回工作台")
+            return {
+                "skipped_processed": True,
+                "sku_id": sku_ocr.upper(),
+                "product_name": title_ocr,
+                "product_index": product_index,
+            }
         folder_tag = sku_ocr or time.strftime("%Y%m%d_%H%M%S")
-        dest_dir = os.path.join(output_root, f"jiuyifang_{folder_tag}")
+        dest_dir = os.path.join(output_root, f"{folder_prefix}{folder_tag}")
 
-        return self.collect_from_clip_editor(
+        res = self.collect_from_clip_editor(
             dest_dir=dest_dir,
             segments_spec=segments_spec,
             product_url=product_url,
             product_name_override=title_ocr or None,
             added_to_showcase=added_showcase,
+            source_account_tab=chosen_account_tab,
+            available_account_tabs=available_tab_names or [chosen_account_tab],
         )
+        res["sku_id"] = sku_ocr or folder_tag
+        res["product_name"] = title_ocr or card_title
+        res["product_index"] = product_index
+        res["source_account_tab"] = chosen_account_tab
+        res["account_evaluation_required"] = ("主号" not in chosen_account_tab)
+        return res
+
+    def collect_batch_from_workbench(
+        self,
+        *,
+        count: int = 2,
+        start_index: int = 0,
+        max_scan: int = 8,
+        segments_spec: str = "all",
+        output_root: str = os.path.join(PROJECT_ROOT, "data", "raw_samples"),
+        skip_showcase: bool = False,
+        folder_prefix: str = "",
+        skip_skus: Optional[Sequence[str]] = None,
+        cooldown_min_sec: float = 25.0,
+        cooldown_max_sec: float = 45.0,
+    ) -> Dict[str, Any]:
+        """批量防风控采集 N 个未处理商品；遇风控立即熔断并保留已采完商品。"""
+        target = max(1, int(count))
+        skip_set: set = {str(s).strip().upper() for s in (skip_skus or []) if str(s).strip()}
+        collected: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        risk_blocked: Optional[str] = None
+
+        for idx in range(start_index, start_index + max(max_scan, target)):
+            if len(collected) >= target:
+                break
+            try:
+                item = self.collect_from_workbench(
+                    product_index=idx,
+                    segments_spec=segments_spec,
+                    output_root=output_root,
+                    skip_showcase=skip_showcase,
+                    folder_prefix=folder_prefix,
+                    skip_skus=sorted(skip_set),
+                )
+            except RiskBlockedError as re_err:
+                risk_blocked = str(re_err)
+                print(f"  [CIRCUIT-BREAKER] 批量采集触发风控熔断（已保留前 {len(collected)} 个商品）: {re_err}")
+                break
+            except Exception as e:
+                print(f"  [WARN] 工作台第 {idx} 个商品采集失败，尝试下一个: {e}")
+                errors.append({"product_index": idx, "error": str(e)})
+                continue
+
+            if item.get("skipped_processed"):
+                skipped.append(item)
+                if item.get("sku_id"):
+                    skip_set.add(str(item["sku_id"]).upper())
+                continue
+
+            collected.append(item)
+            if item.get("sku_id"):
+                skip_set.add(str(item["sku_id"]).upper())
+
+            if len(collected) < target and cooldown_max_sec > 0:
+                cd = random.uniform(max(0.0, cooldown_min_sec), max(cooldown_min_sec, cooldown_max_sec))
+                print(f"  [COOLDOWN] 商品间防风控冷却 {cd:.1f}s（已完成 {len(collected)}/{target}）...")
+                time.sleep(cd)
+
+        return {
+            "requested_count": target,
+            "collected_count": len(collected),
+            "collected": collected,
+            "skipped": skipped,
+            "errors": errors,
+            "risk_blocked": risk_blocked,
+        }
 
     def _finalize_project_dir(
         self,
@@ -1121,6 +2131,8 @@ class JiuyifangCollector:
         added_to_showcase: Optional[bool],
         available_segments: List[str],
         downloaded_clips: List[Dict[str, Any]],
+        source_account_tab: str = "主号",
+        available_account_tabs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """汇总本目录所有有效 MP4，写入 product_meta.json，并可选抓取商品信息生成 job_spec.json。"""
         meta_path = os.path.join(dest_dir, "product_meta.json")
@@ -1145,15 +2157,25 @@ class JiuyifangCollector:
         abs_dir = os.path.abspath(dest_dir)
         abs_mp4s = [os.path.abspath(p) for p in all_mp4s]
 
+        prev_clips = list(existing_meta.get("downloaded_clips") or [])
+        by_local = {str(c.get("local_path") or c.get("filename")): c for c in prev_clips if isinstance(c, dict)}
+        for c in downloaded_clips:
+            by_local[str(c.get("local_path") or c.get("filename"))] = c
+        merged_clips = list(by_local.values())
+
         meta = dict(existing_meta)
         meta.update(
             {
                 "product_name": final_name,
                 "sku_id": final_sku,
                 "product_url": final_url,
+                "source_account_tab": source_account_tab,
+                "available_account_tabs": available_account_tabs or existing_meta.get("available_account_tabs") or [source_account_tab],
+                "account_evaluation_required": ("主号" not in str(source_account_tab)),
                 "available_segments": available_segments or existing_meta.get("available_segments") or [],
-                "downloaded_clips": downloaded_clips,
+                "downloaded_clips": merged_clips,
                 "all_local_videos": abs_mp4s,
+                "phone_cleaned_count": sum(1 for c in merged_clips if c.get("cleaned_from_phone")),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
         )
@@ -1217,20 +2239,53 @@ class JiuyifangCollector:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="小米/安卓真机「久一坊」防风控素材与商品链接自动化采集器"
+        description="小米/安卓真机「久一坊」防风控素材与商品链接自动化采集器（支持 Android 11+ 免 USB 无线调试）"
     )
     p.add_argument(
         "--mode",
-        choices=("inspect", "full", "clip-editor"),
+        choices=("inspect", "doctor", "pair", "full", "clip-editor", "cleanup-phone"),
         default="inspect",
-        help="inspect=仅查看当前屏幕与OCR；full=从工作台走完单商品全流程；clip-editor=从当前直播剪辑页下载片段",
+        help=(
+            "inspect=查看当前屏幕与OCR；doctor=无线调试全链路健康体检（零点击）；"
+            "pair=Android 11+ 无线调试首次配对；full=从工作台采集单商品（主号优先/多账号灵活评估）；"
+            "clip-editor=从当前直播剪辑页下载片段；cleanup-phone=核验本地已拷贝后安全清理手机微信临时MP4"
+        ),
     )
-    p.add_argument("--adb", default=None, help="adb.exe 路径（默认自动探测）")
-    p.add_argument("--serial", default=None, help="设备序列号或 IP:5555（默认优先 Wi-Fi ADB）")
+    p.add_argument("--adb", default=None, help="adb.exe 路径（默认自动探测，并缓存至无线配置）")
+    p.add_argument("--serial", default=None, help="无线调试 IP:端口（如 192.168.1.100:37493）或设备序列号")
+    p.add_argument(
+        "--wireless-only",
+        action="store_true",
+        help="强制纯无线模式：禁止回退或使用 USB 调试设备（适合脱离电脑日常运行）",
+    )
+    p.add_argument(
+        "--wireless-config",
+        default=DEFAULT_WIRELESS_CONFIG,
+        help="本地无线端点缓存文件路径（不入库，记录最近成功的 IP:端口 与 adb 路径）",
+    )
+    p.add_argument("--pair-addr", default=None, help="--mode pair 时的配对地址（IP:配对端口）")
+    p.add_argument("--pair-code", default=None, help="--mode pair 时的 6 位无线配对码")
     p.add_argument("--no-auto-wifi", action="store_true", help="禁止从 USB 自动切换至 Wi-Fi ADB")
+    p.add_argument("--no-wake", action="store_true", help="跳过采集前自动亮屏/锁屏前置检查")
     p.add_argument("--product-index", type=int, default=0, help="工作台当前屏商品索引（0-based）")
-    p.add_argument("--livestream-index", type=int, default=0, help="主号直播列表场次索引（0-based）")
-    p.add_argument("--segments", default="all", help="要下载的片段：all 或 1-based 逗号列表如 2,3,4")
+    p.add_argument("--livestream-index", type=int, default=0, help="直播列表场次索引（0-based）")
+    p.add_argument(
+        "--account-policy",
+        choices=("main_first", "main_only", "all"),
+        default="main_first",
+        help="素材来源账号策略：main_first=主号优先、主号无场次时评估其他账号；main_only=仅主号；all=直接使用默认全部列表",
+    )
+    p.add_argument("--account-tab", default=None, help="显式指定要切换的直播账号标签名（如 主号 / 全部 / 矩阵号）")
+    p.add_argument("--segments", default="auto", help="要下载的片段：auto(智能优选2-6分中短段) / all / 1-based逗号列表如 1,3,4")
+    p.add_argument("--dry-run", action="store_true", help="cleanup-phone 模式下仅盘点拟清理文件，不实际删除")
+    p.add_argument(
+        "--verify-dir",
+        action="append",
+        default=None,
+        help="cleanup-phone 模式下用于核验本地已拷贝素材的目录（可多次传入，默认自动扫描 workspace/ 与 data/raw_samples/）",
+    )
+    p.add_argument("--all-weixin-mp4s", action="store_true", help="cleanup-phone 模式下显式清理全部微信导出 MP4（配合 --keep-latest）")
+    p.add_argument("--keep-latest", type=int, default=0, help="cleanup-phone 搭配 --all-weixin-mp4s 时保留最新 N 个文件")
     p.add_argument("--output-dir", default=None, help="clip-editor 模式下的本地输出目录")
     p.add_argument(
         "--output-root",
@@ -1265,11 +2320,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     safety.validate()
 
-    adb_path = resolve_adb_path(args.adb)
-    adb = AdbClient(adb_path=adb_path, serial=args.serial, safety=safety, auto_wifi=not args.no_auto_wifi)
+    adb_path = resolve_adb_path(args.adb, wireless_config_path=args.wireless_config)
+    adb = AdbClient(
+        adb_path=adb_path,
+        serial=args.serial,
+        safety=safety,
+        auto_wifi=not args.no_auto_wifi,
+        wireless_only=args.wireless_only,
+        wireless_config_path=args.wireless_config,
+    )
+
+    if args.mode == "pair":
+        if not args.pair_addr or not args.pair_code:
+            raise WirelessConnectionError("--mode pair 必须同时提供 --pair-addr <IP:配对端口> 与 --pair-code <6位数字>")
+        pair_out = adb.pair(args.pair_addr, args.pair_code)
+        save_wireless_config(args.wireless_config, {"adb_path": adb_path})
+        payload: Dict[str, Any] = {"status": "PAIRED", "detail": pair_out}
+        if args.serial:
+            serial = adb.connect()
+            payload["connected_serial"] = serial
+            payload["transport_type"] = adb.transport_type
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     serial = adb.connect()
+    if args.mode == "doctor":
+        report = adb.wireless_doctor(debug_dir=args.debug_dir)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("overall_ok") else 1
+
     drift = adb.check_clock_drift()
-    print(f"[ADB] 已连接设备 {serial} ({adb.screen_w}x{adb.screen_h}) | 时钟偏差 {drift:.1f}s")
+    print(f"[ADB] 已连接设备 {serial} ({adb.transport_type}, {adb.screen_w}x{adb.screen_h}) | 时钟偏差 {drift:.1f}s")
 
     collector = JiuyifangCollector(
         adb=adb,
@@ -1284,6 +2365,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
+    if args.mode == "cleanup-phone":
+        verify_dirs = args.verify_dir or [
+            os.path.join(PROJECT_ROOT, "workspace"),
+            os.path.join(PROJECT_ROOT, "data", "raw_samples"),
+        ]
+        res = collector.cleanup_phone_weixin_mp4s(
+            verify_dirs=verify_dirs,
+            all_weixin_mp4s=args.all_weixin_mp4s,
+            keep_latest=args.keep_latest,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.no_wake:
+        adb.ensure_screen_awake(auto_wakeup=True)
+
     if args.mode == "clip-editor":
         dest_dir = args.output_dir or os.path.join(
             args.output_root, f"jiuyifang_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -1292,6 +2390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dest_dir=dest_dir,
             segments_spec=args.segments,
             product_url=args.product_url,
+            source_account_tab=args.account_tab or "主号",
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
@@ -1302,6 +2401,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         segments_spec=args.segments,
         output_root=args.output_root,
         skip_showcase=args.skip_showcase,
+        account_policy=args.account_policy,
+        account_tab=args.account_tab,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
