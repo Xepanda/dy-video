@@ -1576,16 +1576,17 @@ class JiuyifangCollector:
                 f"当前不在「工作台」页面（检测到状态={state}），请检查手机屏幕或使用 --mode clip-editor"
             )
 
-        has_mat = find_text(boxes, "有素材", y_range=(1050, 1280))
-        if has_mat:
-            last_shot = os.path.join(self.debug_dir, f"{self._shot_seq:03d}_" + (
-                [f for f in sorted(os.listdir(self.debug_dir)) if f.startswith(f"{self._shot_seq:03d}_")][-1].split("_", 1)[1]
-            ))
-            if is_pill_highlighted_yellow(last_shot, has_mat):
-                print("  [SKIP] 「有素材」筛选已处于选中态，无需重复点击")
-            else:
-                self.adb.human_tap(has_mat.cx, has_mat.cy, wait_min=2.8, wait_max=3.5, label="筛选有素材")
-                _, boxes = self._capture_and_scan("workbench_has_material")
+        for pill_label in ("有素材", "有库存"):
+            pill_box = find_text(boxes, pill_label, y_range=(1050, 1280))
+            if pill_box:
+                last_shot = os.path.join(self.debug_dir, f"{self._shot_seq:03d}_" + (
+                    [f for f in sorted(os.listdir(self.debug_dir)) if f.startswith(f"{self._shot_seq:03d}_")][-1].split("_", 1)[1]
+                ))
+                if is_pill_highlighted_yellow(last_shot, pill_box):
+                    print(f"  [SKIP] 「{pill_label}」筛选已处于选中态，无需重复点击")
+                else:
+                    self.adb.human_tap(pill_box.cx, pill_box.cy, wait_min=2.4, wait_max=3.2, label=f"筛选{pill_label}")
+                    _, boxes = self._capture_and_scan(f"workbench_filter_{pill_label}")
         # 若工作台列表被前序滑动滚出底部导致当前屏无「去剪辑」，自动下拉回滚至列表顶部
         if not find_all_text(boxes, "去剪辑", y_range=(1250, 2260)):
             w, h = self.adb.screen_w, self.adb.screen_h
@@ -2024,9 +2025,40 @@ class JiuyifangCollector:
             label=f"进入[{chosen_account_tab}]第{livestream_index + 1}场直播剪辑",
         )
 
-        # 确定落盘目录名（优先按 SKU 命名）
+        # 确定落盘目录名（优先按 SKU 命名）；久一坊直播剪辑页默认打开该场第 1 个商品，
+        # 若与工作台选中的 card_sku 不一致，自动点击「搜索商品」切换至精确目标 SKU 防止串品
         _, ed_boxes = self._capture_and_scan("clip_editor_peek")
         title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
+        norm_card_sku = re.sub(r"\s+", "", (card_sku or "").upper())
+        norm_ed_sku = re.sub(r"\s+", "", (sku_ocr or "").upper())
+        if norm_card_sku and norm_ed_sku and norm_card_sku != norm_ed_sku:
+            print(
+                f"  [SKU-SYNC] 直播剪辑页默认商品 SKU={sku_ocr} != 工作台目标 SKU={card_sku}，"
+                "自动点击「搜索商品」切换至目标款..."
+            )
+            search_btn = find_text(ed_boxes, "搜索商品", y_range=(1550, 1950))
+            if search_btn:
+                self.adb.human_tap(search_btn.cx, search_btn.cy, wait_min=1.8, wait_max=2.4, label="剪辑页搜索商品")
+                _, drawer_boxes = self._capture_and_scan("clip_editor_product_drawer")
+                switched = False
+                for swipe_try in range(4):
+                    for bx in drawer_boxes:
+                        if norm_card_sku in re.sub(r"\s+", "", bx.text.upper()) and bx.cy > 650:
+                            self.adb.human_tap(bx.cx, bx.cy, wait_min=2.5, wait_max=3.2, label=f"切换目标SKU_{card_sku}")
+                            _, ed_boxes = self._capture_and_scan("clip_editor_after_sku_switch")
+                            title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
+                            switched = True
+                            break
+                    if switched:
+                        break
+                    w, h = self.adb.screen_w, self.adb.screen_h
+                    self.adb.human_swipe(
+                        int(w * 0.5), int(h * 0.80), int(w * 0.5), int(h * 0.35),
+                        dur_ms=480, wait_min=1.2, wait_max=1.6, label=f"商品抽屉下翻({swipe_try + 1})"
+                    )
+                    _, drawer_boxes = self._capture_and_scan(f"clip_editor_drawer_scroll_{swipe_try + 1}")
+                if not switched:
+                    print(f"  [WARN] 未能在直播商品抽屉定位到 {card_sku}，将按实际识别 SKU={sku_ocr} 继续（请 Agent 看图核验）")
         if sku_ocr and sku_ocr.upper() in skip_sku_set:
             print(f"  [SKIP] 进入剪辑页识别 SKU={sku_ocr} 已在跳过名单中，免下载返回工作台")
             return {
