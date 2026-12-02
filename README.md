@@ -1,6 +1,6 @@
-# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.4)
+# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.7)
 
-一套高确定性、工业级、零口型漂移、零外部视觉 API 费用的**抖音带货短视频 AI Agent 视觉导演剪辑系统与高定封面工具链**。
+一套以 **AI Agent 主导决策与执行、脚本严格作为原子工具** 为核心理念的**抖音带货短视频 AI 视觉导演剪辑系统与高定封面工具链**。
 聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒（默认 `1.15x` 干脆节奏 + 同源连续口播无缝合并）** 黄金高转化成片，同步输出 **抖音 `3:4` 标准竖版高定封面（`1080×1440`，零黑屏门禁）**，并配套完整防篡改哈希链、视觉联系表审片、成片接缝与图层回看 Critic Loop、安卓真机防风控素材采集器及双层质量硬门禁。
 
 ---
@@ -18,7 +18,7 @@
 
 ---
 
-## V3.4 视觉导演全流程（Universal CLI Pipeline）
+## V3.7 视觉导演全流程（Universal CLI Pipeline）
 
 ### 0. 素材采集、商品链接一键抓取与任务配置（Windows EXE / CLI / 安卓真机采集器）
 1. 运行根目录 `启动任务配置器.exe`（或 `SpecCreator.exe`）：
@@ -30,14 +30,46 @@
 ```bash
 python -m src.cli fetch-product --url "<抖音商品链接>" --project "<项目目录>" --spec-out "<job_spec.json输出路径>"
 ```
-3. **可选：安卓真机「久一坊」防风控素材采集器**（纯外部 Wi-Fi/USB ADB + RapidOCR 视觉定位 + 拟人触控 + 强制停顿 + 时钟校验 + 风控即时熔断）：
+3. **安卓真机「久一坊」无线调试防风控素材采集器**（支持 Android 11+ 原生 TLS 无线调试、免插 USB 线、自动重连与锁屏防护、RapidOCR 视觉定位 + 拟人触控 + 强制停顿 + 时钟校验 + 风控即时熔断；完整指南见 [ADB 无线调试配置与验收规范](docs/adb_wireless_debugging_guide.md)）：
 ```bash
-# 检查连接与当前屏幕 OCR（零点击）
-python scripts/jiuyifang_collector.py --mode inspect
-# 从工作台完整采集指定商品的主号讲解切片、商品链接并自动生成 job_spec.json
-python scripts/jiuyifang_collector.py --mode full --product-index 0 --segments all
+# 首次配对（仅需一次，之后手机全程脱离 USB 线）
+python scripts/jiuyifang_collector.py --mode pair --pair-addr 192.168.1.100:<配对端口> --pair-code <6位配对码> --serial 192.168.1.100:<调试端口>
+# 零点击无线全链路健康体检（强制纯无线，自动缓存 adb 路径与端点）
+python scripts/jiuyifang_collector.py --mode doctor --wireless-only
+# 检查当前屏幕与 OCR（零点击）
+python scripts/jiuyifang_collector.py --mode inspect --wireless-only
+# 从工作台完整采集指定商品（主号优先、主号不足时评估其他账号，auto优选2-6分中短段，校验后清理手机临时MP4）
+python scripts/jiuyifang_collector.py --mode full --wireless-only --product-index 0 --account-policy main_first --segments auto --clean-phone
+# 盘点并安全清理手机上已完整拷贝至本地的微信临时 MP4
+python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --dry-run
 ```
-> 仅读取公开商品基础信息与主图 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
+4. **竞品视频一键学习与规则沉淀**（支持抖音分享口令/短链无水印下载 + 官方封面抓取 + R1–R10 节奏/切点/包装/封面拆解 + 联系表生成 + 自动沉淀至 `contracts/competitor_playbooks.yaml` 并注入后续 `director_brief.md`；完整调研与差距分析报告见 [竞品视频学习指南](docs/competitor_video_learning_guide.md)）：
+```bash
+# 直接粘贴抖音分享口令/链接下载拆解并沉淀规则
+python scripts/learn_competitor_video.py --url "<抖音分享口令或链接>" --persist-playbook
+# 或分析本地已有竞品切片视频
+python scripts/learn_competitor_video.py --video "<本地视频.mp4>" --persist-playbook
+```
+5. **每日产出 Excel 台账自动追加与查重**（`workspace/daily_production_ledger.xlsx`，支持同款素材充足时产出多条视频分条记录）：
+```bash
+# 每日选品前查询历史已做 SKU
+python -m src.cli log-excel --list
+# 双层 QC 通过并 deliver 后追加记录到 Excel
+python -m src.cli log-excel --run "<work_dir>" --publish-video "<发布视频.mp4>" --publish-cover "<封面_3x4.jpg>"
+```
+6. **分身抖音（User 999）次日错峰定时发布原子工具**（支持 Android 13 MediaStore 即时刷新、精确 SKU 小黄车防错挂、抖音原生 `AI 润色` + 多热 `#话题` 合规复核、RapidOCR 三行冗余时间滚轮闭环拨轮、默认次日 `11:45 / 17:35 / 20:20` 非整点错峰排期及发布后清理）：
+```bash
+# 预览次日三档错峰排期
+python scripts/douyin_scheduled_publisher.py --plan-slots 3
+# 推送成片与 3:4 封面至手机中转相册并即时刷新
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
+# 闭环拨动定时发布时间滚轮至精确目标时间
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action dial-picker --schedule-date tomorrow --schedule-time 17:35 --out-png ready.png
+# 全部提交上传后清理手机临时推送目录
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media
+```
+> 仅读取公开商品/作品基础信息 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
+> AI Agent 主导的每日生产流程与按日目录规范见 [每日 Agent 生产流程与资产目录规范](docs/daily_automation_and_asset_management_plan.md)。
 
 ### 1. 初始化环境与资产白名单（`prepare`）
 ```bash
@@ -63,7 +95,11 @@ python -m src.cli analyze --run "<work_dir>"
   ```bash
   python -m src.cli inspect-candidate --run "<work_dir>" --ids "c_src_01_001,c_src_01_009"
   ```
-- 编写并保存 `<work_dir>/decisions/sequence_proposal.json`（支持 `clip_overrides` 微调 `cut_adjust_start_ms/end_ms`、`zoom`、`effect`、`sticker_text`（传空串 `""` 可显式隐藏该镜贴纸），支持 `hook_card_override`/`cta_override`、受审计的 `subtitle_replacements` 同音错字精校与 `highlight_keywords_override`，以及针对灰区 `UNCERTAIN` 带真实帧引用的 `visual_overrides`；`OTHER_SKU` 永不放权）。
+- 编写并保存 `<work_dir>/decisions/sequence_proposal.json`，并调用强制 ASR 字幕校对与口播完整性审计工具（拦截高置信度错别字、过场废话与句末悬空连词）：
+  ```bash
+  python -m src.cli audit-subtitles --run "<work_dir>" --proposal "<work_dir>/decisions/sequence_proposal.json" --strict
+  ```
+- 提案支持 `clip_overrides` 微调 `cut_adjust_start_ms/end_ms`、`zoom`、`effect`、`sticker_text`（传空串 `""` 可显式隐藏该镜贴纸），支持 `hook_card_override`/`cta_override`、受审计的 `subtitle_replacements` 同音错字精校与 `highlight_keywords_override`，以及针对灰区 `UNCERTAIN` 带真实帧引用的 `visual_overrides`；`OTHER_SKU` 永不放权。
 
 ### 4. 提案审计与计划冻结（`validate-plan`）
 ```bash
@@ -106,29 +142,31 @@ python -m src.cli deliver --run "<work_dir>"
 
 ```text
 dy-live-ecommerce-editor/
-├── .agents/skills/live-ecommerce-video-editor/SKILL.md  # 外部 Agent V3.4 视觉导演技能规范
+├── .agents/skills/live-ecommerce-video-editor/SKILL.md  # 外部 Agent V3.6 视觉导演技能规范
 ├── contracts/
 │   ├── constraints.yaml               # 量化约束唯一事实源（v1.8：含 3:4 封面/1.15x 倍速/vision_v33 阈值）
+│   ├── competitor_playbooks.yaml      # 竞品视频学习规则与风格预设（自动注入 director_brief.md）
+│   ├── asr_typo_rules.yaml            # 直播女装 ASR 同音错字、过场废话与句末悬空连词规则库
 │   ├── features.yaml                  # 统一功能开关（v2：speech_rate 默认 1.15x）
 │   ├── profiles/womenswear.yaml       # 女装品类档案（数据驱动词表/ROI策略/配额）
 │   └── schemas/                       # job_spec / sequence_proposals_v33 等 JSON Schema
-├── docs/                              # ADR-001/002、V3.3/V3.4 架构总方案与任务卡
-├── scripts/                           # 回归测试入口、EXE 打包、久一坊安卓 ADB 采集器等运维脚本
+├── docs/                              # ADR-001/002、无线调试规范、竞品学习指南、Agent 日更资产规范等
+├── scripts/                           # 回归测试入口、EXE 打包、久一坊无线 ADB 采集器、竞品学习脚本
 ├── src/
-│   ├── cli.py                         # V3.4 统一阶段 CLI 入口
+│   ├── cli.py                         # V3.6 统一阶段 CLI 入口（含 audit-subtitles / log-excel）
 │   ├── runtime/
 │   │   ├── stages/                    # prepare / analyze / inspect / validate_plan / render / qc_deliver / status / security
 │   │   └── stage_services.py          # 向后兼容门面
 │   ├── core/
 │   │   ├── vision/                    # Pose 躯干 ROI + ONNX 视觉编码器 + ROI HSV 降级
-│   │   ├── director_digest.py         # Director Brief + 4×4 Contact Sheets + Cover Sheet
+│   │   ├── director_digest.py         # Director Brief（含竞品规则注入）+ 4×4 Contact Sheets + Cover Sheet
 │   │   ├── category_profile.py        # 品类档案插件加载器
 │   │   ├── frame_provider.py          # 顺序 3 点批抽 + 500ms 桶去重
 │   │   ├── sku_tracker.py / candidate_ranker.py / plan_compiler.py / video_assembler.py
 │   ├── graphics/                      # 3:4 品牌封面渲染 / ASS 字幕 / 动态贴片
-│   ├── qc/                            # qc_auditor / editorial_qc / continuity_qc
-│   └── tools/                         # 底层确定性原子工具集（价格/违规/人脸/OCR/气口/切片规则/OpenChatCut桥接）
-└── tests/                             # 45 套自动化回归测试（python -u scripts/run_regression.py --quick）
+│   ├── qc/                            # qc_auditor / editorial_qc（含 SubtitleProofreadGate）/ continuity_qc
+│   └── tools/                         # 底层确定性原子工具集（含竞品下载/拆解、ASR字幕审计、Excel台账、价格/违规/人脸/OCR）
+└── tests/                             # 47 套自动化回归测试（python -u scripts/run_regression.py --quick）
 ```
 
 ---

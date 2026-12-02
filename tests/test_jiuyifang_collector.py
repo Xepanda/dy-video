@@ -6,25 +6,38 @@ tests/test_jiuyifang_collector.py
 
 import os
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from scripts.jiuyifang_collector import (
+    AdbClient,
+    CollectorError,
     OcrBox,
     SafetyConfig,
+    ScreenLockedError,
+    WirelessConnectionError,
+    classify_adb_transport,
     detect_risk_prompt,
     detect_screen_state,
-    find_all_text,
-    find_text,
+    is_transient_adb_error,
+    load_wireless_config,
+    parse_adb_devices,
+    parse_battery_info,
     parse_export_filename,
     parse_ls_mp4_sizes,
+    parse_mdns_services,
+    parse_power_and_lock_state,
     parse_product_title_and_sku,
     parse_rapidocr_result,
     parse_time_segments,
     parse_ui_xml_for_url,
+    pick_preferred_wireless_device,
+    save_wireless_config,
     select_segment_indices,
 )
 
@@ -122,6 +135,274 @@ class TestJiuyifangCollectorUnits(unittest.TestCase):
         title, sku = parse_product_title_and_sku(boxes)
         self.assertIn("百搭半高领", title)
         self.assertEqual(sku, "S26776")
+
+
+class TestWirelessAdbSupport(unittest.TestCase):
+    def test_classify_and_parse_adb_devices_and_preference(self) -> None:
+        self.assertEqual(classify_adb_transport("192.168.1.100:37493"), "wireless_tls")
+        self.assertEqual(classify_adb_transport("adb-59de30db-abc._adb-tls-connect._tcp"), "wireless_tls")
+        self.assertEqual(classify_adb_transport("192.168.1.100:5555"), "wireless_tcpip")
+        self.assertEqual(classify_adb_transport("59de30db"), "usb")
+
+        raw = (
+            "List of devices attached\n"
+            "59de30db               device product:thyme model:M2102J2SC device:thyme transport_id:3\n"
+            "192.168.1.100:5555    device product:thyme model:M2102J2SC device:thyme transport_id:2\n"
+            "192.168.1.100:37493   device product:thyme model:M2102J2SC device:thyme transport_id:4\n"
+            "192.168.1.100:41234   offline transport_id:5\n"
+        )
+        devs = parse_adb_devices(raw)
+        self.assertEqual(len(devs), 4)
+        best = pick_preferred_wireless_device(devs)
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.serial, "192.168.1.100:37493")
+        self.assertEqual(best.transport_type, "wireless_tls")
+        self.assertEqual(best.model, "M2102J2SC")
+
+    def test_parse_mdns_services(self) -> None:
+        raw = (
+            "List of discovered mdns services\n"
+            "adb-59de30db-AbCdEf\t_adb-tls-connect._tcp\t192.168.1.100:37493\n"
+            "adb-59de30db-Pair\t_adb-tls-pairing._tcp\t192.168.1.100:41001\n"
+        )
+        svcs = parse_mdns_services(raw)
+        self.assertEqual(len(svcs), 2)
+        self.assertEqual(svcs[0]["endpoint"], "192.168.1.100:37493")
+        self.assertEqual(svcs[0]["host"], "192.168.1.100")
+        self.assertEqual(svcs[0]["port"], "37493")
+
+    def test_parse_power_lock_battery_and_transient_errors(self) -> None:
+        p_awake = parse_power_and_lock_state(
+            "  mWakefulness=Awake\n  mStayOn=true\n",
+            "  mCurrentFocus=Window{2e8b22a u0 com.tencent.mm/.ui.LauncherUI}\n  mDreamingLockscreen=false\n",
+        )
+        self.assertTrue(p_awake["awake"])
+        self.assertFalse(p_awake["locked"])
+        self.assertTrue(p_awake["stay_on"])
+        self.assertIn("com.tencent.mm", p_awake["current_focus"])
+
+        p_locked = parse_power_and_lock_state(
+            "  mWakefulness=Asleep\n  mStayOn=false\n",
+            "  isStatusBarKeyguard=true\n  mShowingLockscreen=true\n",
+        )
+        self.assertFalse(p_locked["awake"])
+        self.assertTrue(p_locked["locked"])
+
+        bat = parse_battery_info("  AC powered: true\n  USB powered: false\n  level: 88\n")
+        self.assertEqual(bat["level"], 88)
+        self.assertTrue(bat["ac_powered"])
+        self.assertFalse(bat["usb_powered"])
+
+        self.assertTrue(is_transient_adb_error("adb shell 失败: error: device offline"))
+        self.assertTrue(is_transient_adb_error("protocol fault (couldn't read status)"))
+        self.assertTrue(is_transient_adb_error("adb -s 192.168.1.100:37493 pull 超时 (>30s)"))
+        self.assertFalse(is_transient_adb_error("Permission denied"))
+
+    def test_wireless_only_rejects_usb_and_prefers_tls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "adb_wireless.json")
+            client = AdbClient("adb", serial="59de30db", wireless_only=True, wireless_config_path=cfg_path)
+            with patch.object(client, "_raw", return_value="List of devices attached\n59de30db device\n"):
+                with self.assertRaises(WirelessConnectionError):
+                    client.connect()
+
+            # 无无线设备仅有 USB 时，--wireless-only 必须报错而非回退 USB
+            client2 = AdbClient("adb", serial=None, wireless_only=True, wireless_config_path=cfg_path)
+
+            def fake_raw_usb_only(args, timeout=30):
+                if args[:2] == ["devices", "-l"]:
+                    return "List of devices attached\n59de30db device model:M2102J2SC\n"
+                if args[:2] == ["mdns", "services"]:
+                    return "List of discovered mdns services\n"
+                return ""
+
+            with patch.object(client2, "_raw", side_effect=fake_raw_usb_only):
+                with self.assertRaises(WirelessConnectionError):
+                    client2.connect()
+
+    def test_connect_falls_back_to_mdns_and_saved_config_and_auto_reconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "adb_wireless.json")
+            save_wireless_config(cfg_path, {"target": "192.168.1.100:37493", "host": "192.168.1.100", "port": 37493})
+            self.assertEqual(load_wireless_config(cfg_path).get("target"), "192.168.1.100:37493")
+
+            client = AdbClient("adb", serial=None, wireless_only=True, wireless_config_path=cfg_path)
+            calls = []
+
+            def fake_raw(args, timeout=30):
+                calls.append(tuple(args))
+                if args[:2] == ["devices", "-l"]:
+                    return "List of devices attached\n"
+                if args[:2] == ["mdns", "services"]:
+                    return "List of discovered mdns services\n"
+                if args == ["connect", "192.168.1.100:37493"]:
+                    return "connected to 192.168.1.100:37493"
+                if args == ["-s", "192.168.1.100:37493", "shell", "echo ok"]:
+                    return "ok"
+                if args == ["-s", "192.168.1.100:37493", "shell", "wm size"]:
+                    return "Physical size: 1080x2340"
+                return ""
+
+            with patch.object(client, "_raw", side_effect=fake_raw):
+                serial = client.connect()
+                self.assertEqual(serial, "192.168.1.100:37493")
+                self.assertEqual(client.transport_type, "wireless_tls")
+                self.assertEqual((client.screen_w, client.screen_h), (1080, 2340))
+
+            # 模拟瞬时 device offline 后自动重连恢复
+            shell_attempts = {"n": 0}
+
+            def flaky_raw(args, timeout=30):
+                if args == ["-s", "192.168.1.100:37493", "shell", "date +%s"]:
+                    shell_attempts["n"] += 1
+                    if shell_attempts["n"] == 1:
+                        raise CollectorError("adb shell 失败 (rc=1): error: device offline")
+                    return "1796033000"
+                if args[:2] == ["disconnect", "192.168.1.100:37493"]:
+                    return "disconnected"
+                if args[:2] == ["devices", "-l"]:
+                    return "List of devices attached\n"
+                if args == ["connect", "192.168.1.100:37493"]:
+                    return "connected to 192.168.1.100:37493"
+                if args == ["-s", "192.168.1.100:37493", "shell", "echo ok"]:
+                    return "ok"
+                return ""
+
+            with patch.object(client, "_raw", side_effect=flaky_raw), patch("scripts.jiuyifang_collector.time.sleep"):
+                out = client.shell("date +%s")
+                self.assertEqual(out, "1796033000")
+                self.assertEqual(shell_attempts["n"], 2)
+
+    def test_pair_validation_and_screen_locked_guard(self) -> None:
+        client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+        with self.assertRaises(WirelessConnectionError):
+            client.pair("192.168.1.100", "123456")
+        with self.assertRaises(WirelessConnectionError):
+            client.pair("192.168.1.100:41001", "abcdef")
+        with patch.object(client, "_raw", return_value="Successfully paired to 192.168.1.100:41001 [guid=adb-xxx]"):
+            out = client.pair("192.168.1.100:41001", "123456")
+            self.assertIn("Successfully paired", out)
+
+        with patch.object(
+            client,
+            "get_power_and_lock_state",
+            return_value={"wakefulness": "Awake", "awake": True, "stay_on": True, "locked": True, "current_focus": "Keyguard"},
+        ):
+            with self.assertRaises(ScreenLockedError):
+                client.ensure_screen_awake(auto_wakeup=False)
+
+        # 未锁屏但屏幕仍处于熄屏休眠态，也必须拦截防止盲点黑屏
+        with patch.object(
+            client,
+            "get_power_and_lock_state",
+            return_value={"wakefulness": "Asleep", "awake": False, "stay_on": False, "locked": False, "current_focus": ""},
+        ):
+            with self.assertRaises(ScreenLockedError):
+                client.ensure_screen_awake(auto_wakeup=False)
+
+    def test_wireless_doctor_reports_clock_drift_and_miui_security_without_crashing(self) -> None:
+        client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+        client.transport_type = "wireless_tls"
+
+        def fake_shell(cmd, timeout=30):
+            if "ro.build.version.release" in cmd:
+                return "13"
+            if "ro.product.model" in cmd:
+                return "M2102J2SC"
+            if "adb_wifi_enabled" in cmd:
+                return "1"
+            if "stay_on_while_plugged_in" in cmd:
+                return "7"
+            if "wlan0" in cmd:
+                return "inet 192.168.1.100/24"
+            if "ro.miui.ui.version.name" in cmd:
+                return "V816"
+            if "persist.security.adbinput" in cmd:
+                return "0"
+            if "dumpsys battery" in cmd:
+                return "level: 85\nAC powered: true\nUSB powered: false"
+            if "dumpsys power" in cmd:
+                return "mWakefulness=Awake\nmStayOn=true"
+            if "dumpsys window" in cmd:
+                return "mCurrentFocus=Window{u0 com.tencent.mm}\nmShowingLockscreen=false"
+            if "date +%s" in cmd:
+                return "1000000000"
+            if "Pictures/WeiXin" in cmd:
+                return ""
+            return ""
+
+        with tempfile.TemporaryDirectory() as td:
+            def fake_screenshot(path):
+                with open(path, "wb") as f:
+                    f.write(b"\x89PNG" + b"0" * 12000)
+                return path
+
+            with patch.object(client, "_raw", return_value="Android Debug Bridge version 1.0.41"), \
+                 patch.object(client, "shell", side_effect=fake_shell), \
+                 patch.object(client, "screenshot", side_effect=fake_screenshot), \
+                 patch.object(client, "discover_mdns_wireless_targets", return_value=[]):
+                rep = client.wireless_doctor(td)
+
+        self.assertFalse(rep["overall_ok"])
+        by_name = {c["name"]: c for c in rep["checks"]}
+        self.assertEqual(by_name["clock_sync"]["status"], "FAIL")
+        self.assertEqual(by_name["miui_adb_input_security"]["status"], "FAIL")
+        self.assertFalse(rep["miui_adb_input_enabled"])
+
+    def test_pull_file_atomic_and_offline_wireless_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True, wireless_config_path=os.path.join(td, "cfg.json"))
+            client.transport_type = "wireless_tls"
+            dest = os.path.join(td, "clip.mp4")
+
+            # 模拟 pull 产出半截文件（小于 expected_size），必须报错且不残留 .part 或损坏目标文件
+            def fake_truncated_pull(sub_args, timeout=30):
+                with open(sub_args[2], "wb") as f:
+                    f.write(b"1234")
+                return ""
+
+            with patch.object(client, "_run_device_cmd", side_effect=fake_truncated_pull):
+                with self.assertRaises(CollectorError):
+                    client.pull_file("/sdcard/Pictures/WeiXin/a.mp4", dest, expected_size=1024)
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+            # 模拟 pull 完整成功
+            def fake_ok_pull(sub_args, timeout=30):
+                with open(sub_args[2], "wb") as f:
+                    f.write(b"x" * 1024)
+                return ""
+
+            with patch.object(client, "_run_device_cmd", side_effect=fake_ok_pull):
+                client.pull_file("/sdcard/Pictures/WeiXin/a.mp4", dest, expected_size=1024)
+            self.assertEqual(os.path.getsize(dest), 1024)
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+            # 模拟设备列表仅有 offline 无线设备且无缓存时，connect() 自动 disconnect+connect 恢复
+            c2 = AdbClient("adb", serial=None, wireless_only=True, wireless_config_path=os.path.join(td, "empty.json"))
+            state = {"reconnected": False}
+
+            def fake_raw_offline(args, timeout=30):
+                if args[:2] == ["devices", "-l"]:
+                    st = "device" if state["reconnected"] else "offline"
+                    return f"List of devices attached\n192.168.1.100:37493 {st} model:M2102J2SC\n"
+                if args[:2] == ["mdns", "services"]:
+                    return "List of discovered mdns services\n"
+                if args == ["disconnect", "192.168.1.100:37493"]:
+                    return "disconnected"
+                if args == ["connect", "192.168.1.100:37493"]:
+                    state["reconnected"] = True
+                    return "connected to 192.168.1.100:37493"
+                if args == ["-s", "192.168.1.100:37493", "shell", "echo ok"]:
+                    return "ok"
+                if args == ["-s", "192.168.1.100:37493", "shell", "wm size"]:
+                    return "Physical size: 1080x2340"
+                return ""
+
+            with patch.object(c2, "_raw", side_effect=fake_raw_offline):
+                self.assertEqual(c2.connect(), "192.168.1.100:37493")
+                self.assertEqual(c2.transport_type, "wireless_tls")
 
 
 if __name__ == "__main__":

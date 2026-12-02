@@ -117,7 +117,12 @@ class DecisionGateway:
             if not framing.get("knees_visible", False):
                 violations.append("膝盖不可见（违反 C5 完整人体）")
             sharp_min = float(cover_c.get("sharpness_min", 200))
-            if framing.get("post_scale_sharpness", 0) < sharp_min:
+            post_sh = float(framing.get("post_scale_sharpness", 0) or 0)
+            face_sh = float(face.get("face_sharpness", 0) or 0)
+            fs_min_b = float(cover_c.get("face_sharpness_min", 150))
+            scale_val = float(framing.get("scale", 1.0) or 1.0)
+            bokeh_sharp_ok = (scale_val <= 1.05 and face_sh >= fs_min_b and post_sh >= sharp_min * 0.5)
+            if post_sh < sharp_min and not bokeh_sharp_ok:
                 violations.append(
                     f"放大后清晰度 {framing.get('post_scale_sharpness')} < {sharp_min}（上采样糊脸）")
             ratio = framing.get("achieved_width_ratio", 0.0)

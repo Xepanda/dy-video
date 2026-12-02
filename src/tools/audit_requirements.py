@@ -213,8 +213,10 @@ class SourceIndex:
         阶段 3 —— 再次收敛间接绑定（X = Y，Y 的绑定在阶段 2 才确定）。
         """
         self._index_bindings_pass()
+        self._global_cache.clear()
         self._resolve_params()
         for _ in range(3):
+            self._global_cache.clear()
             before = len(self.bindings)
             self._index_bindings_pass()
             if len(self.bindings) == before:

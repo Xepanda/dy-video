@@ -1308,12 +1308,17 @@ class QcAuditor:
         # 与 _audit_cover_width 同理：审计对象取**实际交付**的候选，
         # 而非假定 candidates[0]（网关可能已拒绝 [0] 并改选后续项）。
         self._audit_garment_match(chosen, self.constraints.get("garment_match", {}) or {})
-        # 放大后清晰度复测（C1 防糊脸硬门禁，v1.2）
-        post_sharp = framing.get("post_scale_sharpness", 0)
-        sharp_min = cover_c.get("sharpness_min", 200)
-        self._assert(post_sharp >= sharp_min, "封面放大清晰度复测",
-                     f"post_scale_sharpness={post_sharp}（必须 >= {sharp_min}，"
-                     f"防上采样糊脸）",
+        # 放大后清晰度复测（C1 防糊脸硬门禁，v1.2；兼容浅景深直播间虚化背景：零上采样且人脸清晰达标）
+        post_sharp = float(framing.get("post_scale_sharpness", 0) or 0)
+        sharp_min = float(cover_c.get("sharpness_min", 200))
+        face_sharp = float((chosen.get("face") or {}).get("face_sharpness") or 0)
+        fs_min = float(cover_c.get("face_sharpness_min", 150))
+        scale_val = float(framing.get("scale", 1.0) or 1.0)
+        bokeh_sharp_ok = (scale_val <= 1.05 and face_sharp >= fs_min and post_sharp >= sharp_min * 0.5)
+        self._assert(post_sharp >= sharp_min or bokeh_sharp_ok, "封面放大清晰度复测",
+                     f"post_scale_sharpness={post_sharp}（必须 >= {sharp_min}"
+                     + (f"，浅景深人像 face_sharpness={face_sharp} 达标" if bokeh_sharp_ok and post_sharp < sharp_min else "，防上采样糊脸")
+                     + "）",
                      metric_key="cover.sharpness_min",
                      measured=post_sharp, threshold=sharp_min)
 

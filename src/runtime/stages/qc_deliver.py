@@ -298,6 +298,16 @@ def stage_deliver(run_arg: str) -> Dict[str, Any]:
             try:
                 with open(live_spec_path, "r", encoding="utf-8") as f:
                     live_spec = json.load(f)
+                # prepare 阶段若从 product_url 自动抓取并回填了 reference_images/item_images 到
+                # spec_snapshot.json（原 live job_spec 未显式填写），校验活配置时允许对齐这两项自动补全字段，
+                # 其余任意配置篡改（SKU/标题/视频路径/显式参考图等）仍严格拦截。
+                if isinstance(live_spec, dict) and isinstance(spec, dict):
+                    lp = live_spec.get("product")
+                    sp_prod = spec.get("product")
+                    if isinstance(lp, dict) and isinstance(sp_prod, dict):
+                        for auto_key in ("reference_images", "item_images"):
+                            if auto_key not in lp and auto_key in sp_prod:
+                                lp[auto_key] = sp_prod[auto_key]
                 live_fp = fp_fn(live_spec, manifest)
                 if live_fp != expected_fp:
                     rejections.append("活任务配置已被外部修改导致指纹不匹配，严禁跨配置交付")

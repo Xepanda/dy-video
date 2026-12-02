@@ -862,6 +862,10 @@ def _derive_hook_text(spec_data: Dict[str, Any]) -> str:
     l1 = str(product.get("title_line1") or "").strip()
     l2 = str(product.get("title_line2") or "").strip()
     if l1 and l2:
+        full_joined = f"{l1}{l2}"
+        # 优先防半词截断：若原始商品名本身 <= 16 字，直接完整展示而非被 title_line1 劈断
+        if len(full_joined) <= 16:
+            return full_joined
         combined = f"{l1} · {l2}"
         if len(combined) <= 16:
             return combined

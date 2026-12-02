@@ -80,6 +80,9 @@ UNIT_TESTS = [
     "tests/test_cover_3x4_and_no_blank.py",
     "tests/test_playback_speed_and_continuity.py",
     "tests/test_jiuyifang_collector.py",
+    "tests/test_competitor_learning.py",
+    "tests/test_v36_agent_workflow_upgrades.py",
+    "tests/test_douyin_scheduled_publisher.py",
 ]
 
 PYTHON = sys.executable

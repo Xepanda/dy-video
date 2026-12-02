@@ -560,6 +560,20 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
                 if any(m.get("severity") == "BLOCK" for m in find_violation_matches(ks)):
                     violations.append(f"highlight_keywords_override 含违规极限词: '{ks}'")
 
+    # 2.5 V3.6: ASR 字幕校对与直播过场废话/断句前置审计（确保清晰介绍商品，零未校错字）
+    from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles
+
+    _sub_repls_eff = sub_repls if isinstance(sub_repls, dict) else {}
+    _asr_audit = audit_clips_speech_and_subtitles(
+        selected_cands,
+        subtitle_replacements=_sub_repls_eff,
+        strict_completeness=False,
+    )
+    for _bi in _asr_audit.get("block_issues") or []:
+        violations.append(_bi["detail"])
+    for _wi in _asr_audit.get("warn_issues") or []:
+        warnings.append(_wi["detail"])
+
     # 3. 播放倍速与成片时长约束检查（倍速后最终成片总时长仍须落在目标区间 [min_s, max_s]）
     from src.core.plan_compiler import resolve_playback_speed
 
