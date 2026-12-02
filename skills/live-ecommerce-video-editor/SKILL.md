@@ -31,7 +31,7 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
    ```bash
    python scripts/jiuyifang_collector.py --mode doctor --wireless-only
    ```
-3. **Collect In-Stock Showcase-Verified Product Footage & Link** (main-account first, flexible segments, in-editor SKU sync, verified post-copy phone cleanup):
+3. **Collect In-Stock Showcase-Verified Product Footage & Link** (main-account first, flexible segments, in-editor SKU sync, dual-SHA-256 verified post-copy phone cleanup):
    ```bash
    python scripts/jiuyifang_collector.py --mode full --wireless-only \
      --product-index 0 --account-policy main_first --segments auto \
@@ -39,11 +39,10 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
    ```
    - **Pre-Edit In-Stock & Showcase Gate (Mandatory)**: Workbench collection automatically activates BOTH **`有素材`** AND **`有库存`** filters, and synchronizes the exact target SKU inside `直播剪辑` via `搜索商品` (`[SKU-SYNC]`) so off-shelf or 1st-slot livestream SKUs never cause SKU drift. Before investing render time, confirm the SKU is in stock and linkable in cloned Douyin (`我的橱窗` / `选品车` or added via Jiuyifang mini-program).
    - Supports `--account-tab "<标签名>"` and `--livestream-index <N>` when the Agent chooses another account or extra livestream session.
-   - `--clean-phone` deletes `/sdcard/Pictures/WeiXin/<file>.mp4` **only after** atomic `.part` pull + `ffprobe` validation + SHA-256 verification pass.
-   - To audit or batch-clean copied temporary MP4s on the phone anytime:
+   - **Strict SHA-256 Verified Cleanup Gate**: `--clean-phone` (and batch `--mode cleanup-phone --apply-cleanup`) removes `/sdcard/Pictures/WeiXin/<file>.mp4` **only after** verifying a readable `ffprobe`-valid local MP4, exact byte count equality, non-symlink path, and matching current phone/local SHA-256 (with zero auto-retry on destructive delete). Any mismatch or device check failure preserves the phone file. Standalone `--mode cleanup-phone` defaults to read-only preview (`--dry-run`):
      ```bash
      python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --dry-run
-     python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only
+     python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --apply-cleanup
      ```
 4. **Optional Link-Only Intake** (when user already has local raw MP4s + Douyin product link):
    ```bash
@@ -171,10 +170,10 @@ When daily production targets **next-day scheduled publishing** (default 3 video
        --out-png <sku>_scheduled_ready.png
      ```
    - **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before tapping submit.
-5. **Post-Upload Verification & Phone Cleanup**:
-   - After all videos finish uploading, clean the temporary transfer folder (`/storage/emulated/0/DCIM/DouyinDraft/`):
+5. **Post-Upload Verification & Isolated Batch Phone Cleanup**:
+   - Record the unique `batch_id` returned by each `push-media` call. After confirming that video has finished uploading to cloned Douyin, clean **only** its staged video and cover (never `rm -rf` the folder):
      ```bash
-     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media
+     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media --batch-id <BATCH_ID>
      ```
    - Capture the `我 → 作品` profile screenshot confirming all scheduled videos show `定时发布中`.
 

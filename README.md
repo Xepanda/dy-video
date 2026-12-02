@@ -38,10 +38,11 @@ python scripts/jiuyifang_collector.py --mode pair --pair-addr 192.168.1.100:<配
 python scripts/jiuyifang_collector.py --mode doctor --wireless-only
 # 检查当前屏幕与 OCR（零点击）
 python scripts/jiuyifang_collector.py --mode inspect --wireless-only
-# 从工作台完整采集指定商品（主号优先、主号不足时评估其他账号，auto优选2-6分中短段，校验后清理手机临时MP4）
+# 从工作台完整采集指定商品（主号优先、主号不足时评估其他账号，auto优选2-6分中短段，加 --clean-phone 可在本地 ffprobe + 字节数 + 双端 SHA-256 核验一致后自动清理手机临时 MP4）
 python scripts/jiuyifang_collector.py --mode full --wireless-only --product-index 0 --account-policy main_first --segments auto --clean-phone
-# 盘点并安全清理手机上已完整拷贝至本地的微信临时 MP4
+# 独立清理模式默认只读预览（需显式 --apply-cleanup 才删除双端 SHA-256 核验通过的微信临时 MP4）
 python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --dry-run
+python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --apply-cleanup
 ```
 4. **竞品视频一键学习与规则沉淀**（支持抖音分享口令/短链无水印下载 + 官方封面抓取 + R1–R10 节奏/切点/包装/封面拆解 + 联系表生成 + 自动沉淀至 `contracts/competitor_playbooks.yaml` 并注入后续 `director_brief.md`；完整调研与差距分析报告见 [竞品视频学习指南](docs/competitor_video_learning_guide.md)）：
 ```bash
@@ -65,8 +66,8 @@ python scripts/douyin_scheduled_publisher.py --plan-slots 3
 python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
 # 闭环拨动定时发布时间滚轮至精确目标时间
 python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action dial-picker --schedule-date tomorrow --schedule-time 17:35 --out-png ready.png
-# 全部提交上传后清理手机临时推送目录
-python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media
+# 上传完成并确认后，仅清理本次 push-media 返回的 batch_id 对应文件
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media --batch-id <BATCH_ID>
 ```
 > 仅读取公开商品/作品基础信息 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
 > AI Agent 主导的每日生产流程与按日目录规范见 [每日 Agent 生产流程与资产目录规范](docs/daily_automation_and_asset_management_plan.md)。

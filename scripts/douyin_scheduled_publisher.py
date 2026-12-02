@@ -10,7 +10,7 @@
 4. 支持调用抖音原生「AI 润色」与多高热 `#话题` 挂载，并对润色结果做零价格/零极限词合规复检；
 5. 通过 RapidOCR 三行冗余闭环拨轮精确设置次日错峰「定时发布」时间（默认次日
    `11:45` / `17:35` / `20:20` 北京时间），避开整点竞争高峰；
-6. 提交成功后自动清理手机中转相册目录 `/storage/emulated/0/DCIM/DouyinDraft/`。
+6. 确认上传完成后，可通过本次 push-media 返回的 batch_id 显式清理本次中转文件。
 
 用法示例：
   # 查看次日三档错峰发布时间计划（dry-run，无需连接手机）
@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -54,6 +55,16 @@ DEFAULT_DOUYIN_PKG = "com.ss.android.ugc.aweme"
 DEFAULT_DOUYIN_ACTIVITY = "com.ss.android.ugc.aweme/.splash.SplashActivity"
 DEFAULT_DUAL_USER_ID = 999
 DEFAULT_REMOTE_DRAFT_DIR = "/storage/emulated/0/DCIM/DouyinDraft"
+BATCH_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,48}-[0-9a-f]{32}")
+
+
+def _batch_media_paths(batch_id: str) -> Tuple[str, str]:
+    if not BATCH_ID_PATTERN.fullmatch(batch_id):
+        raise ValueError("必须提供 push-media 返回的 batch_id")
+    return (
+        f"{DEFAULT_REMOTE_DRAFT_DIR}/{batch_id}.mp4",
+        f"{DEFAULT_REMOTE_DRAFT_DIR}/{batch_id}_cover.jpg",
+    )
 
 # 女装带货短视频次日三档错峰黄金发布时间（Asia/Shanghai 北京时间）
 # 避开 12:00 / 18:00 / 20:00 整点扎堆发片潮，提前 15-25 分钟完成审核与冷启动：
@@ -332,16 +343,16 @@ class DouyinScheduledPublisher:
             return ""
         return local.read_text(encoding="utf-8", errors="replace")
 
-    def push_and_scan_media(self, video_path: Path, cover_path: Path, tag: str) -> Tuple[str, str]:
+    def push_and_scan_media(self, video_path: Path, cover_path: Path, tag: str) -> Tuple[str, str, str]:
         """推送成片与 3:4 封面至手机中转相册并调用 Android 13 MediaStore scan_file 即时刷新。"""
         if not video_path.exists():
             raise FileNotFoundError(f"视频文件不存在: {video_path}")
         if not cover_path.exists():
             raise FileNotFoundError(f"封面文件不存在: {cover_path}")
 
-        safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", tag)
-        remote_video = f"{DEFAULT_REMOTE_DRAFT_DIR}/{safe_tag}.mp4"
-        remote_cover = f"{DEFAULT_REMOTE_DRAFT_DIR}/{safe_tag}_cover.jpg"
+        prefix = re.sub(r"[^A-Za-z0-9_-]", "_", tag)[:48] or "video"
+        batch_id = f"{prefix}-{uuid.uuid4().hex}"
+        remote_video, remote_cover = _batch_media_paths(batch_id)
 
         self.adb("shell", "mkdir", "-p", DEFAULT_REMOTE_DRAFT_DIR)
         self.adb("push", str(video_path), remote_video)
@@ -362,22 +373,29 @@ class DouyinScheduledPublisher:
                 f"file://{rp}",
                 check=False,
             )
-        return remote_video, remote_cover
+        return batch_id, remote_video, remote_cover
 
-    def cleanup_remote_draft_dir(self) -> None:
-        self.adb("shell", "rm", "-rf", DEFAULT_REMOTE_DRAFT_DIR, check=False)
-        self.adb(
-            "shell",
-            "am",
-            "broadcast",
-            "--user",
-            "0",
-            "-a",
-            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-            "-d",
-            f"file://{DEFAULT_REMOTE_DRAFT_DIR}",
-            check=False,
-        )
+    def cleanup_remote_batch(self, batch_id: str) -> Tuple[str, str]:
+        paths = _batch_media_paths(batch_id)
+        # Paths are built from a validated transfer ID, never a user-supplied path or glob.
+        directory = DEFAULT_REMOTE_DRAFT_DIR
+        cmd = f'[ -d "{directory}" ] && [ ! -L "{directory}" ] && '
+        cmd += ' && '.join(f'[ ! -L "{path}" ]' for path in paths)
+        cmd += ' && rm -f -- ' + ' '.join(f'"{path}"' for path in paths)
+        cmd += ' && ' + ' && '.join(f'[ ! -e "{path}" ] && [ ! -L "{path}" ]' for path in paths)
+        self.adb("shell", cmd)
+        for path in paths:
+            self.adb(
+                "shell", "content", "call",
+                "--uri", "content://media", "--method", "scan_file", "--arg", path,
+                check=False,
+            )
+            self.adb(
+                "shell", "am", "broadcast", "--user", "0",
+                "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                "-d", f"file://{path}", check=False,
+            )
+        return paths
 
     def launch_cloned_douyin(self) -> None:
         self.adb("shell", "am", "start", "--user", str(self.user_id), "-n", DEFAULT_DOUYIN_ACTIVITY)
@@ -467,6 +485,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--video", type=str, default="", help="本地成片 .mp4 路径")
     p.add_argument("--cover", type=str, default="", help="本地 3:4 封面 .jpg 路径")
     p.add_argument("--tag", type=str, default="video", help="手机中转文件 ASCII 前缀")
+    p.add_argument("--batch-id", default="", help="cleanup-media 必填：本次 push-media 返回的 batch_id")
     p.add_argument("--schedule-date", type=str, default="tomorrow", help="定时日期（tomorrow / YYYY-MM-DD / M月D日）")
     p.add_argument("--schedule-time", type=str, default="11:45", help="定时时间（HH:MM 北京时间）")
     p.add_argument("--out-png", type=str, default="scheduled_ready.png", help="确认截屏文件名")
@@ -488,6 +507,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"status": "ERROR", "message": "实机操作必须提供 --serial（避免多 ADB 端点冲突）"}, ensure_ascii=False))
         return 2
 
+    if args.action == "cleanup-media" and not BATCH_ID_PATTERN.fullmatch(args.batch_id):
+        print(json.dumps({"status": "ERROR", "message": "cleanup-media 必须提供 push-media 返回的 --batch-id"}, ensure_ascii=False))
+        return 2
+
     pub = DouyinScheduledPublisher(
         adb_path=resolve_adb_binary(args.adb),
         serial=args.serial,
@@ -501,8 +524,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.action == "push-media":
-        rv, rc = pub.push_and_scan_media(Path(args.video), Path(args.cover), tag=args.tag)
-        print(json.dumps({"status": "OK", "remote_video": rv, "remote_cover": rc}, ensure_ascii=False))
+        batch_id, rv, rc = pub.push_and_scan_media(Path(args.video), Path(args.cover), tag=args.tag)
+        print(json.dumps({"status": "OK", "batch_id": batch_id, "remote_video": rv, "remote_cover": rc}, ensure_ascii=False))
         return 0
 
     if args.action == "dial-picker":
@@ -512,8 +535,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.action == "cleanup-media":
-        pub.cleanup_remote_draft_dir()
-        print(json.dumps({"status": "OK", "cleaned": DEFAULT_REMOTE_DRAFT_DIR}, ensure_ascii=False))
+        paths = pub.cleanup_remote_batch(args.batch_id)
+        print(json.dumps({"status": "OK", "batch_id": args.batch_id, "cleaned_files": paths}, ensure_ascii=False))
         return 0
 
     return 0

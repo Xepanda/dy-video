@@ -75,7 +75,7 @@
 | **切片衔接与口播完整** | 25/27 切点紧贴 ASR 句末（中位偏移 `0.08s`），语音密度 100%，零半截断句 | `M26367` 退化为 17 段碎片硬拼；多处停在半句话或悬空连词上 | `LanguageIntegrityGate` 仅做弱警告且未检测句末悬空连词 | 增强 `asr_subtitle_auditor.py` 检测 `INCOMPLETE_SENTENCE`/悬空连词（`但是/因为/所以说`等）与极短碎片；坚持连续语段块优先合并 |
 | **ASR 字幕校对** | 单行字幕准确可读，核心词高亮清晰 | 出现大量未校对同音错字：`泪里`（内里）、`拉茫茫明天`、`多天的外套`（冬天）、`毛帽外套`（毛毛）、`奥毛`（澳毛） | 缺少渲染前强制 ASR 字幕校对工具与门禁 | 新增 `python -m src.cli audit-subtitles` 工具 + `contracts/asr_typo_rules.yaml` 错字库，并在 `validate-plan` 与 `EditorialQcAuditor.SubtitleProofreadGate` 设为 **BLOCK** |
 | **Hook 卡与画面避让** | 中上部服饰区干净不遮脸 | `W26710` Hook 卡文字被半词截断（`舒芙蕾秋冬款休闲保`）且默认 `y=280` 压脸 | `_derive_hook_text` 按行劈断词 + 未前置检查人脸安全 | 修复 `_derive_hook_text` 优先完整拼接 ≤16 字不劈词；结合 `overlay_review.jpg` 视觉复核与 `overlay_face_safety` 门禁 |
-| **素材来源灵活性** | 同一款单品整合多套搭配与多段讲解 | 采集器写死只切「主号」，主号无场次直接报错；拷贝后未清理手机临时 MP4 | 缺少多账号评估策略与手机清理机制 | 升级 `jiuyifang_collector.py` 支持 `--account-policy main_first`（主号优先、其他账号可评估）与校验后 `--clean-phone` / `--mode cleanup-phone` |
+| **素材来源灵活性** | 同一款单品整合多套搭配与多段讲解 | 采集器写死只切「主号」，主号无场次直接报错；拷贝后未清理手机临时 MP4 | 缺少多账号评估策略与手机清理机制 | 升级 `jiuyifang_collector.py` 支持 `--account-policy main_first`（主号优先、其他账号可评估）与默认只复制、独立清理预览 `--mode cleanup-phone --dry-run`；实际清理需显式 `--apply-cleanup` 并核对双端 SHA-256 |
 
 ---
 
