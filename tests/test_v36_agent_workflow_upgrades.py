@@ -128,7 +128,7 @@ class TestV36AgentWorkflowUpgrades(unittest.TestCase):
         ]
         self.assertEqual(select_segments_for_pills(pills, "auto", hard_cap=4), [1, 2])
 
-        # 4. 拷贝后手机清理仅命中已核验本地完整文件
+        # 4. 更大的零填充文件不是有效备份，不能用于手机清理。
         with tempfile.TemporaryDirectory() as td:
             sku_dir = os.path.join(td, "W26710")
             os.makedirs(sku_dir, exist_ok=True)
@@ -151,8 +151,8 @@ class TestV36AgentWorkflowUpgrades(unittest.TestCase):
                 "mmexport_missing.mp4": 250_000,
                 "mmexport_other.mp4": 500_000,
             }
-            verified = verify_copied_phone_files(phone_files, [td])
-            self.assertIn("mmexport_ok.mp4", verified)
+            verified = verify_copied_phone_files(phone_files, [td], lambda _path, _size: None)
+            self.assertNotIn("mmexport_ok.mp4", verified)
             self.assertNotIn("mmexport_missing.mp4", verified)
             self.assertNotIn("mmexport_other.mp4", verified)
 

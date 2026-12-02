@@ -34,16 +34,19 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
+import math
 import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -296,7 +299,7 @@ def parse_battery_info(battery_output: str) -> Dict[str, Any]:
 
 def load_wireless_config(path: Optional[str]) -> Dict[str, Any]:
     """读取本地无线调试缓存配置（不入库）。"""
-    if not path or not os.path.isfile(path):
+    if not path or not os.path.isfile(path) or os.path.islink(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -586,11 +589,49 @@ def detect_live_account_tabs(boxes: Sequence[OcrBox], y_range: Tuple[int, int] =
     return tabs
 
 
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _snapshot(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _verified_local_digest(path: str, size: int) -> Optional[str]:
+    """Only trust a stable, readable MP4 with the exact expected byte count."""
+    try:
+        before = _snapshot(os.stat(path, follow_symlinks=False))
+        if size <= 0 or before[2] != size or not os.path.isfile(path):
+            return None
+        probe = ffprobe_verify(path)
+        duration = probe["duration_sec"]
+        if (
+            probe["size_bytes"] != size or not math.isfinite(duration)
+            or duration <= 0 or probe["width"] <= 0 or probe["height"] <= 0
+        ):
+            return None
+        digest = _file_sha256(path)
+        if _snapshot(os.stat(path, follow_symlinks=False)) == before:
+            return digest
+    except (OSError, ValueError, KeyError, CollectorError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _valid_phone_export(path: str) -> bool:
+    return bool(re.fullmatch(r"/sdcard/Pictures/WeiXin/[^/\x00\r\n]+\.[mM][pP]4", path))
+
+
 def verify_copied_phone_files(
     phone_files: Dict[str, int],
     verify_dirs: Sequence[str],
+    remote_sha256: Callable[[str, int], Optional[str]],
 ) -> Dict[str, Dict[str, Any]]:
-    """交叉校验手机端 /sdcard/Pictures/WeiXin/*.mp4 是否已在本地存在有效拷贝（基于 product_meta.json 与本地文件大小）。"""
+    """Metadata locates candidates; current bytes and a media probe verify them."""
     copied_index: Dict[str, Dict[str, Any]] = {}
     for root_dir in verify_dirs:
         if not root_dir or not os.path.isdir(root_dir):
@@ -598,33 +639,35 @@ def verify_copied_phone_files(
         for dirpath, _, filenames in os.walk(root_dir):
             if "product_meta.json" not in filenames:
                 continue
-            meta_p = os.path.join(dirpath, "product_meta.json")
             try:
-                with open(meta_p, "r", encoding="utf-8") as f:
+                with open(os.path.join(dirpath, "product_meta.json"), encoding="utf-8") as f:
                     meta = json.load(f)
-            except Exception:
+            except (ValueError, OSError):
                 continue
-            for clip in meta.get("downloaded_clips") or []:
+            if not isinstance(meta, dict) or not isinstance(meta.get("downloaded_clips"), list):
+                continue
+            for clip in meta["downloaded_clips"]:
                 if not isinstance(clip, dict):
                     continue
-                phone_p = str(clip.get("phone_path") or "").strip()
-                local_p = str(clip.get("local_path") or "").strip()
-                if not phone_p or not local_p:
+                phone_p = str(clip.get("phone_path") or "")
+                local_p = str(clip.get("local_path") or "")
+                phone_fn = phone_p.rsplit("/", 1)[-1]
+                if (
+                    not _valid_phone_export(phone_p) or not local_p
+                    or phone_fn not in phone_files or phone_fn in copied_index
+                ):
                     continue
-                phone_fn = os.path.basename(phone_p)
-                if phone_fn not in phone_files:
-                    continue
-                if os.path.isfile(local_p):
-                    local_sz = os.path.getsize(local_p)
-                    remote_sz = phone_files[phone_fn]
-                    if local_sz >= remote_sz and local_sz > 100_000:
-                        copied_index[phone_fn] = {
-                            "phone_path": f"/sdcard/Pictures/WeiXin/{phone_fn}",
-                            "phone_size_bytes": remote_sz,
-                            "local_path": os.path.abspath(local_p),
-                            "local_size_bytes": local_sz,
-                            "sku_id": meta.get("sku_id", ""),
-                        }
+                size = phone_files[phone_fn]
+                digest = _verified_local_digest(local_p, size)
+                if digest and remote_sha256(phone_p, size) == digest:
+                    copied_index[phone_fn] = {
+                        "phone_path": phone_p,
+                        "phone_size_bytes": size,
+                        "local_path": os.path.abspath(local_p),
+                        "local_size_bytes": size,
+                        "local_sha256": digest,
+                        "sku_id": meta.get("sku_id", ""),
+                    }
     return copied_index
 
 
@@ -1391,9 +1434,9 @@ class AdbClient:
             actual_size = os.path.getsize(tmp_path)
             if actual_size <= 0:
                 raise CollectorError(f"adb pull 拉取文件为空 (0 bytes): {remote_path}")
-            if expected_size is not None and expected_size > 0 and actual_size < expected_size:
+            if expected_size is not None and expected_size > 0 and actual_size != expected_size:
                 raise CollectorError(
-                    f"adb pull 文件不完整 ({actual_size} < 预期 {expected_size} bytes): {remote_path}"
+                    f"adb pull 文件不完整 ({actual_size} != 预期 {expected_size} bytes): {remote_path}"
                 )
             os.replace(tmp_path, local_path)
             return local_path
@@ -1405,9 +1448,45 @@ class AdbClient:
                 pass
             raise
 
-    def remove_remote_file(self, remote_path: str) -> None:
-        self.shell(f"rm -f '{remote_path}'", timeout=15)
+    def _verified_export_command(
+        self, path: str, size: int, digest: Optional[str] = None,
+    ) -> Optional[str]:
+        """Re-read the exact remote object; refuse if its stat changes during hashing."""
+        if not self.serial or not _valid_phone_export(path) or size <= 0:
+            return None
+        if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        cmd = (
+            f"p={shlex.quote(path)}; "
+            '[ -f "$p" ] && [ ! -L "$p" ] || exit 1; '
+            'before=$(stat -c "%d:%i:%s:%y:%z" "$p") || exit 1; '
+            f'[ "$(stat -c %s "$p")" = "{size}" ] || exit 1; '
+            'line=$(sha256sum < "$p") || exit 1; sha=${line%% *}; '
+            '[ "$(stat -c "%d:%i:%s:%y:%z" "$p")" = "$before" ] '
+            '&& [ ! -L "$p" ] || exit 1; '
+        )
+        if digest is None:
+            cmd += 'printf "%s\n" "$sha"'
+        else:
+            cmd += (
+                f'[ "$sha" = "{digest}" ] && rm -- "$p" && '
+                '[ ! -e "$p" ] && [ ! -L "$p" ] && printf "REMOVED\\n"'
+            )
+        try:
+            timeout = max(180, self.safety.download_timeout_sec)
+            if digest is None:
+                return self.shell(cmd, timeout=timeout).strip()
+            # Never retry a destructive command after an ambiguous transport failure.
+            return self._raw(["-s", self.serial, "shell", cmd], timeout=timeout).strip()
+        except (CollectorError, OSError, subprocess.SubprocessError):
+            return None
 
+    def phone_export_sha256(self, path: str, size: int) -> Optional[str]:
+        result = self._verified_export_command(path, size)
+        return result if result and re.fullmatch(r"[0-9a-f]{64}", result) else None
+
+    def remove_verified_phone_export(self, path: str, size: int, digest: str) -> bool:
+        return self._verified_export_command(path, size, digest) == "REMOVED"
 
 # ---------------------------------------------------------------- 核心采集编排器
 
@@ -1687,27 +1766,16 @@ class JiuyifangCollector:
             expected_size=remote_size,
         )
         probe = ffprobe_verify(local_target)
-        import hashlib as _hashlib
-
-        _h = _hashlib.sha256()
-        with open(local_target, "rb") as _lf:
-            for _chunk in iter(lambda: _lf.read(1024 * 1024), b""):
-                _h.update(_chunk)
-        local_sha256 = _h.hexdigest()
+        local_sha256 = _file_sha256(local_target)
         print(
             f"  [OK] 校验通过: {export_filename} | {probe['width']}x{probe['height']} "
             f"| {probe['duration_sec']}s | {probe['size_bytes'] / (1024 * 1024):.1f} MB"
         )
 
         cleaned_from_phone = False
-        if self.clean_phone and probe.get("duration_sec", 0) > 0 and probe.get("size_bytes", 0) >= remote_size:
-            self.adb.remove_remote_file(remote_path)
-            after_files = self.adb.list_weixin_mp4s()
-            cleaned_from_phone = remote_name not in after_files
-            print(
-                f"  [CLEAN] 手机临时文件已{'清理并复核删除' if cleaned_from_phone else '尝试清理'}: "
-                f"{remote_path} (释放 {remote_size / (1024 * 1024):.1f} MB)"
-            )
+        if self.clean_phone:
+            cleaned_from_phone = self._remove_if_verified(remote_path, remote_size, local_target, local_sha256)
+            print(f"  [CLEAN] {'已确认移除' if cleaned_from_phone else '未确认移除（核验或设备操作未通过）'}: {remote_path}")
 
         self._back_to_clip_editor()
         return {
@@ -1815,68 +1883,61 @@ class JiuyifangCollector:
             available_account_tabs=available_account_tabs or [source_account_tab],
         )
 
+    def _remove_if_verified(self, remote_path: str, size: int, local_path: str, digest: str) -> bool:
+        current = _verified_local_digest(local_path, size)
+        return bool(current and current == digest and self.adb.remove_verified_phone_export(remote_path, size, current))
+
     def cleanup_phone_weixin_mp4s(
         self,
         *,
         verify_dirs: Sequence[str] = (),
-        all_weixin_mp4s: bool = False,
         keep_latest: int = 0,
-        dry_run: bool = False,
+        dry_run: bool = True,
     ) -> Dict[str, Any]:
-        """安全清理手机 /sdcard/Pictures/WeiXin/ 下的临时讲解 MP4，释放手机存储空间。
-
-        默认仅清理经 `verify_dirs` 中 `product_meta.json` 核验已在本地完整落盘的文件；
-        仅当显式传入 `all_weixin_mp4s=True` 时，才按文件名排序清理除最新 `keep_latest` 个外的全部微信导出 MP4。
-        """
+        """Preview by default; never remove a file without verifying the local and phone copy."""
         phone_files = self.adb.list_weixin_mp4s()
         total_bytes = sum(phone_files.values())
-        verified_map = verify_copied_phone_files(phone_files, verify_dirs)
-
-        targets: List[Tuple[str, int, str]] = []
-        if all_weixin_mp4s:
-            ordered = sorted(phone_files.items(), key=lambda kv: kv[0], reverse=True)
-            to_drop = ordered[max(0, int(keep_latest)) :]
-            for fn, sz in to_drop:
-                reason = "verified_local_copy" if fn in verified_map else "explicit_all_cleanup"
-                targets.append((fn, sz, reason))
-        else:
-            for fn, info in sorted(verified_map.items()):
-                targets.append((fn, info["phone_size_bytes"], f"verified_local_copy:{info.get('sku_id') or 'local'}"))
-
+        verified_map = verify_copied_phone_files(phone_files, verify_dirs, self.adb.phone_export_sha256)
+        protected = set(sorted(phone_files, reverse=True)[:max(0, keep_latest)])
+        targets = sorted(set(verified_map) - protected)
         deleted: List[Dict[str, Any]] = []
-        skipped_unverified = [
-            {"filename": fn, "size_mb": round(sz / (1024 * 1024), 2)}
-            for fn, sz in sorted(phone_files.items())
-            if fn not in {t[0] for t in targets}
+        candidates: List[Dict[str, Any]] = []
+        kept = [
+            {"filename": fn, "size_mb": round(sz / (1024 * 1024), 2),
+             "reason": "keep_latest" if fn in protected else "no_verified_local_copy"}
+            for fn, sz in sorted(phone_files.items()) if fn not in targets
         ]
         freed_bytes = 0
-        for fn, sz, reason in targets:
-            remote_p = f"/sdcard/Pictures/WeiXin/{fn}"
+        for fn in targets:
+            info = verified_map[fn]
+            size = info["phone_size_bytes"]
+            row = {
+                "filename": fn,
+                "phone_path": info["phone_path"],
+                "size_mb": round(size / (1024 * 1024), 2),
+                "reason": f"verified_local_copy:{info.get('sku_id') or 'local'}",
+            }
+            candidates.append(row)
             if not dry_run:
-                self.adb.remove_remote_file(remote_p)
-            freed_bytes += sz
-            deleted.append(
-                {
-                    "filename": fn,
-                    "phone_path": remote_p,
-                    "size_mb": round(sz / (1024 * 1024), 2),
-                    "reason": reason,
-                    "deleted": not dry_run,
-                }
-            )
-
-        remaining = self.adb.list_weixin_mp4s() if (not dry_run and deleted) else phone_files
+                if self._remove_if_verified(info["phone_path"], size, info["local_path"], info["local_sha256"]):
+                    freed_bytes += size
+                    deleted.append({**row, "deleted": True})
+                else:
+                    kept.append({**row, "reason": "recheck_failed_or_removal_unconfirmed"})
         return {
             "dry_run": dry_run,
             "before_count": len(phone_files),
             "before_total_mb": round(total_bytes / (1024 * 1024), 2),
             "verified_copied_count": len(verified_map),
             "target_count": len(targets),
+            "candidate_mb": round(sum(phone_files[fn] for fn in targets) / (1024 * 1024), 2),
             "freed_mb": round(freed_bytes / (1024 * 1024), 2),
-            "after_count": len(remaining) if not dry_run else len(phone_files) - len(targets),
+            "after_count": len(phone_files) - len(deleted),  # based only on confirmed removals
+            "candidate_files": candidates,
             "deleted_files": deleted,
-            "kept_files": skipped_unverified,
+            "kept_files": kept,
         }
+
 
     def collect_from_workbench(
         self,
@@ -2309,15 +2370,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--account-tab", default=None, help="显式指定要切换的直播账号标签名（如 主号 / 全部 / 矩阵号）")
     p.add_argument("--segments", default="auto", help="要下载的片段：auto(智能优选2-6分中短段) / all / 1-based逗号列表如 1,3,4")
-    p.add_argument("--dry-run", action="store_true", help="cleanup-phone 模式下仅盘点拟清理文件，不实际删除")
+    cleanup_mode = p.add_mutually_exclusive_group()
+    cleanup_mode.add_argument("--dry-run", action="store_true", help="仅预览（默认，不删除）")
+    cleanup_mode.add_argument("--apply-cleanup", action="store_true", help="显式删除重新核验通过的手机文件")
     p.add_argument(
         "--verify-dir",
         action="append",
         default=None,
         help="cleanup-phone 模式下用于核验本地已拷贝素材的目录（可多次传入，默认自动扫描 workspace/ 与 data/raw_samples/）",
     )
-    p.add_argument("--all-weixin-mp4s", action="store_true", help="cleanup-phone 模式下显式清理全部微信导出 MP4（配合 --keep-latest）")
-    p.add_argument("--keep-latest", type=int, default=0, help="cleanup-phone 搭配 --all-weixin-mp4s 时保留最新 N 个文件")
+    p.add_argument("--keep-latest", type=int, default=0, help="cleanup-phone 按文件名倒序保留前 N 个文件")
     p.add_argument("--output-dir", default=None, help="clip-editor 模式下的本地输出目录")
     p.add_argument(
         "--output-root",
@@ -2331,7 +2393,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--download-timeout", type=int, default=300, help="单视频下载超时秒数")
     p.add_argument("--skip-showcase", action="store_true", help="跳过加橱窗步骤")
     p.add_argument("--no-fetch-product", action="store_true", help="跳过调用 fetch_product_link.py")
-    p.add_argument("--clean-phone", action="store_true", help="拉取并校验通过后删除手机相册临时 mp4")
+    p.add_argument("--clean-phone", action="store_true", help="显式启用采集后清理：仅删除本地视频有效且大小及双端 SHA-256 一致的原文件")
     p.add_argument("--ignore-clock-check", action="store_true", help="忽略手机时钟偏差检查")
     p.add_argument(
         "--debug-dir",
@@ -2404,9 +2466,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ]
         res = collector.cleanup_phone_weixin_mp4s(
             verify_dirs=verify_dirs,
-            all_weixin_mp4s=args.all_weixin_mp4s,
             keep_latest=args.keep_latest,
-            dry_run=args.dry_run,
+            dry_run=not args.apply_cleanup,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
