@@ -1,4 +1,4 @@
-# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.6)
+# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.7)
 
 一套以 **AI Agent 主导决策与执行、脚本严格作为原子工具** 为核心理念的**抖音带货短视频 AI 视觉导演剪辑系统与高定封面工具链**。
 聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒（默认 `1.15x` 干脆节奏 + 同源连续口播无缝合并）** 黄金高转化成片，同步输出 **抖音 `3:4` 标准竖版高定封面（`1080×1440`，零黑屏门禁）**，并配套完整防篡改哈希链、视觉联系表审片、成片接缝与图层回看 Critic Loop、安卓真机防风控素材采集器及双层质量硬门禁。
@@ -18,7 +18,7 @@
 
 ---
 
-## V3.6 视觉导演全流程（Universal CLI Pipeline）
+## V3.7 视觉导演全流程（Universal CLI Pipeline）
 
 ### 0. 素材采集、商品链接一键抓取与任务配置（Windows EXE / CLI / 安卓真机采集器）
 1. 运行根目录 `启动任务配置器.exe`（或 `SpecCreator.exe`）：
@@ -56,6 +56,17 @@ python scripts/learn_competitor_video.py --video "<本地视频.mp4>" --persist-
 python -m src.cli log-excel --list
 # 双层 QC 通过并 deliver 后追加记录到 Excel
 python -m src.cli log-excel --run "<work_dir>" --publish-video "<发布视频.mp4>" --publish-cover "<封面_3x4.jpg>"
+```
+6. **分身抖音（User 999）次日错峰定时发布原子工具**（支持 Android 13 MediaStore 即时刷新、精确 SKU 小黄车防错挂、抖音原生 `AI 润色` + 多热 `#话题` 合规复核、RapidOCR 三行冗余时间滚轮闭环拨轮、默认次日 `11:45 / 17:35 / 20:20` 非整点错峰排期及发布后清理）：
+```bash
+# 预览次日三档错峰排期
+python scripts/douyin_scheduled_publisher.py --plan-slots 3
+# 推送成片与 3:4 封面至手机中转相册并即时刷新
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
+# 闭环拨动定时发布时间滚轮至精确目标时间
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action dial-picker --schedule-date tomorrow --schedule-time 17:35 --out-png ready.png
+# 全部提交上传后清理手机临时推送目录
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media
 ```
 > 仅读取公开商品/作品基础信息 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
 > AI Agent 主导的每日生产流程与按日目录规范见 [每日 Agent 生产流程与资产目录规范](docs/daily_automation_and_asset_management_plan.md)。

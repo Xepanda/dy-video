@@ -3,7 +3,7 @@ name: live-ecommerce-video-editor
 description: Autonomously direct and produce short e-commerce product videos from livestream footage and verified product specs using evidence-based SKU matching, visual Contact Sheets, coherent narrative selection, precise timestamp cuts, FFmpeg rendering, seam review Critic Loop, and strict technical/editorial QC; use when directed by task handoff.
 ---
 
-# Live E-Commerce Video Editor — V3.6 Agent-First Visual Director Skill
+# Live E-Commerce Video Editor — V3.7 Agent-First Visual Director Skill
 
 ## Core Architecture Principle: AI Agent Leads, Scripts Are Atomic Tools
 
@@ -20,7 +20,7 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
 
 ---
 
-## Universal V3.6 Agent-First Execution Pipeline
+## Universal V3.7 Agent-First Execution Pipeline
 
 ### 0. Phase A: Pre-Flight Ledger Check & Wireless Phone Material Intake (When Pulling from Phone)
 1. **Check Historical Excel Ledger** (deduplicate daily product choices):

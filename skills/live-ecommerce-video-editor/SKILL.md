@@ -3,7 +3,7 @@ name: live-ecommerce-video-editor
 description: Autonomously direct and produce short e-commerce product videos from livestream footage and verified product specs using evidence-based SKU matching, visual Contact Sheets, coherent narrative selection, precise timestamp cuts, FFmpeg rendering, seam review Critic Loop, and strict technical/editorial QC; use when directed by task handoff.
 ---
 
-# Live E-Commerce Video Editor — V3.6 Agent-First Visual Director Skill
+# Live E-Commerce Video Editor — V3.7 Agent-First Visual Director Skill
 
 ## Core Architecture Principle: AI Agent Leads, Scripts Are Atomic Tools
 
@@ -20,7 +20,7 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
 
 ---
 
-## Universal V3.6 Agent-First Execution Pipeline
+## Universal V3.7 Agent-First Execution Pipeline
 
 ### 0. Phase A: Pre-Flight Ledger Check & Wireless Phone Material Intake (When Pulling from Phone)
 1. **Check Historical Excel Ledger** (deduplicate daily product choices):
@@ -31,12 +31,13 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
    ```bash
    python scripts/jiuyifang_collector.py --mode doctor --wireless-only
    ```
-3. **Collect Product Footage & Link** (main-account first, flexible segments, verified post-copy phone cleanup):
+3. **Collect In-Stock Showcase-Verified Product Footage & Link** (main-account first, flexible segments, in-editor SKU sync, verified post-copy phone cleanup):
    ```bash
    python scripts/jiuyifang_collector.py --mode full --wireless-only \
      --product-index 0 --account-policy main_first --segments auto \
      --output-root "workspace/YYYY-MM-DD/01_raw" --clean-phone
    ```
+   - **Pre-Edit In-Stock & Showcase Gate (Mandatory)**: Workbench collection automatically activates BOTH **`有素材`** AND **`有库存`** filters, and synchronizes the exact target SKU inside `直播剪辑` via `搜索商品` (`[SKU-SYNC]`) so off-shelf or 1st-slot livestream SKUs never cause SKU drift. Before investing render time, confirm the SKU is in stock and linkable in cloned Douyin (`我的橱窗` / `选品车` or added via Jiuyifang mini-program).
    - Supports `--account-tab "<标签名>"` and `--livestream-index <N>` when the Agent chooses another account or extra livestream session.
    - `--clean-phone` deletes `/sdcard/Pictures/WeiXin/<file>.mp4` **only after** atomic `.part` pull + `ffprobe` validation + SHA-256 verification pass.
    - To audit or batch-clean copied temporary MP4s on the phone anytime:
@@ -146,6 +147,36 @@ python -m src.cli log-excel --run "<work_dir>" \
 - `deliver` requires Technical QC PASS AND Editorial QC PASS AND intact SHA-256 hash chain.
 - Copy verified `final.mp4`, `cover.jpg`, and `copywriting.md` into `workspace/YYYY-MM-DD/03_publish/` so the user only picks publish-ready files from one flat folder.
 - Append the delivered record into `workspace/daily_production_ledger.xlsx` via `log-excel`.
+
+### 9. Phase `schedule-publish`: Cloned Douyin (`User 999`) Next-Day Staggered Scheduled Publishing (V3.7)
+When daily production targets **next-day scheduled publishing** (default 3 videos/day in MIUI Dual App cloned Douyin `--user 999` at non-top-of-hour Beijing slots **`11:45`**, **`17:35`**, **`20:20`**):
+1. **Plan next-day slots** (verifies Douyin's `>= +2h` and `<= 14d` window):
+   ```bash
+   python scripts/douyin_scheduled_publisher.py --plan-slots 3
+   ```
+2. **Push delivered video & 3:4 cover to phone** (Android 13 MediaStore `scan_file` immediate refresh):
+   ```bash
+   python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 \
+     --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
+   ```
+3. **Configure Post in Cloned Douyin (`--user 999`)**:
+   - Launch cloned Douyin (`--action launch`), select the pushed `.mp4`, and apply the custom `3:4` cover (`编辑封面 → + 相册 → 保存`, visually verify zero crop).
+   - **Exact SKU Small-Yellow-Cart Anchor (Fail-Closed)**: Open `添加标签 → 商品 → 我的橱窗 / 选品车`, match the exact SKU via `find_exact_sku_node_in_xml` (strict boundary matching — **NEVER attach a different/approximate SKU**; if unavailable, abort or save to drafts and report).
+   - **Douyin Native `AI 润色` + 4–5 Hot `#话题`**: Enter a factual seed title + `>= 10`-character seed description (so `AI 润色` activates), tap `AI 润色`, append 4–5 high-heat relevant `#话题` (e.g., `#秋冬穿搭`, category tags), and audit via `audit_publish_copy_compliance` + visual screenshot check (zero price digits, zero prohibited superlatives, zero IME typos).
+4. **Lock Staggered Schedule Time & Submit**:
+   - Open `高级设置 → 定时发布` and dial the wheel via RapidOCR triple-row feedback loop:
+     ```bash
+     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> \
+       --action dial-picker --schedule-date tomorrow --schedule-time <11:45|17:35|20:20> \
+       --out-png <sku>_scheduled_ready.png
+     ```
+   - **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before tapping submit.
+5. **Post-Upload Verification & Phone Cleanup**:
+   - After all videos finish uploading, clean the temporary transfer folder (`/storage/emulated/0/DCIM/DouyinDraft/`):
+     ```bash
+     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media
+     ```
+   - Capture the `我 → 作品` profile screenshot confirming all scheduled videos show `定时发布中`.
 
 ---
 
