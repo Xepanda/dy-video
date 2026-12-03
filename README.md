@@ -1,4 +1,4 @@
-# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.7)
+# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.8)
 
 一套以 **AI Agent 主导决策与执行、脚本严格作为原子工具** 为核心理念的**抖音带货短视频 AI 视觉导演剪辑系统与高定封面工具链**。
 聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒（默认 `1.15x` 干脆节奏 + 同源连续口播无缝合并）** 黄金高转化成片，同步输出 **抖音 `3:4` 标准竖版高定封面（`1080×1440`，零黑屏门禁）**，并配套完整防篡改哈希链、视觉联系表审片、成片接缝与图层回看 Critic Loop、安卓真机防风控素材采集器及双层质量硬门禁。
@@ -18,7 +18,7 @@
 
 ---
 
-## V3.7 视觉导演全流程（Universal CLI Pipeline）
+## V3.8 视觉导演全流程（Universal CLI Pipeline）
 
 ### 0. 素材采集、商品链接一键抓取与任务配置（Windows EXE / CLI / 安卓真机采集器）
 1. 运行根目录 `启动任务配置器.exe`（或 `SpecCreator.exe`）：
@@ -90,8 +90,8 @@ python -m src.cli analyze --run "<work_dir>"
   - `analysis/storyboards/sheet_01.jpg ...`（4×4 高清分镜联系表）；
   - `analysis/storyboards/cover_sheet.jpg`（全部封面候选同屏对比板）。
 
-### 3. 外部多模态 Agent 视觉审片与编排提案（v3.3）
-- 阅读 `director_brief.md`，用多模态看图查看 `cover_sheet.jpg` 与 `sheet_*.jpg`；
+### 3. 外部多模态 Agent 视觉审片与编排提案（v3.8）
+- 阅读 `director_brief.md`（第零章自动注入 `contracts/competitor_playbooks.yaml` 的双标杆共同底层法则与匹配预设），用多模态看图查看 `cover_sheet.jpg` 与 `sheet_*.jpg`；
 - 按需钻取单条候选前后句上下文与 3 点原帧：
   ```bash
   python -m src.cli inspect-candidate --run "<work_dir>" --ids "c_src_01_001,c_src_01_009"
@@ -100,7 +100,8 @@ python -m src.cli analyze --run "<work_dir>"
   ```bash
   python -m src.cli audit-subtitles --run "<work_dir>" --proposal "<work_dir>/decisions/sequence_proposal.json" --strict
   ```
-- 提案支持 `clip_overrides` 微调 `cut_adjust_start_ms/end_ms`、`zoom`、`effect`、`sticker_text`（传空串 `""` 可显式隐藏该镜贴纸），支持 `hook_card_override`/`cta_override`、受审计的 `subtitle_replacements` 同音错字精校与 `highlight_keywords_override`，以及针对灰区 `UNCERTAIN` 带真实帧引用的 `visual_overrides`；`OTHER_SKU` 永不放权。
+- 提案支持 V3.8 **减法视觉包装** `packaging_mode`（`clean_highlight` / `live_minimal` / `standard`）：默认推荐 `clean_highlight` 关闭深色大顶栏与满屏自动方贴纸、字幕抬至胸腰下方安全区 `subtitle_margin_v: 420` 且每句限 1 个核心词亮黄高亮（`max_highlights_per_line: 1`），支持经核实真实身材数据时的极简左侧 `model_size_badge` 尺码锚点；同时支持 `clip_overrides` 微调 `cut_adjust_start_ms/end_ms`、`zoom`、`effect`、`sticker_text`，`hook_card_override`/`cta_override`（均支持 `enabled` 开关），受审计的 `subtitle_replacements` 同音错字精校与 `highlight_keywords_override`，以及针对灰区 `UNCERTAIN` 带真实帧引用的 `visual_overrides`；`OTHER_SKU` 永不放权。
+- 内容层 QC 新增 `PacingBreathingGate`（审计「前快—中慢核心长镜—尾段决策推手收口」哑铃式呼吸节奏）。
 
 ### 4. 提案审计与计划冻结（`validate-plan`）
 ```bash

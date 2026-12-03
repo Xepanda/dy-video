@@ -24,6 +24,88 @@ from src.core.category_profile import load_category_profile
 DEFAULT_PLAYBACK_SPEED = 1.15
 MIN_PLAYBACK_SPEED = 0.8
 MAX_PLAYBACK_SPEED = 1.5
+VALID_PACKAGING_MODES = ("standard", "clean_highlight", "live_minimal")
+
+
+def resolve_packaging_config(
+    proposal: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """解析 V3.8 画面减法包装模式：
+    - standard（默认兼容旧提案）：完整顶栏 + 自动贴纸 + Hook卡 + CTA + MarginV=240；
+    - clean_highlight（V3.8 推荐，对标唐小木绵羊毛大衣）：去深色大顶栏与冗余方贴纸，
+      字幕抬至 MarginV=420（y≈78%）且每句限 1 个核心黄字高亮，可选 Hook卡/尺码锚点；
+    - live_minimal（对标唐小木招财鹅返场）：极致原生无顶栏/无方贴纸/无Hook卡/无CTA，
+      仅保留中下安全区克制字幕与可选左侧尺码锚点。
+    """
+    prop = proposal if isinstance(proposal, dict) else {}
+    mode = str(prop.get("packaging_mode") or "standard").strip().lower()
+    if mode not in VALID_PACKAGING_MODES:
+        mode = "standard"
+
+    hook_ov = prop.get("hook_card_override") if isinstance(prop.get("hook_card_override"), dict) else {}
+    cta_ov = prop.get("cta_override") if isinstance(prop.get("cta_override"), dict) else {}
+
+    if mode == "clean_highlight":
+        platform_bar_enabled = bool(prop.get("platform_bar_enabled", False))
+        suppress_auto_stickers = True
+        hook_card_enabled = bool(hook_ov.get("enabled", True))
+        cta_enabled = bool(cta_ov.get("enabled", False))
+        default_mv = 420
+        default_max_hl = 1
+        default_font_size = 46
+    elif mode == "live_minimal":
+        platform_bar_enabled = bool(prop.get("platform_bar_enabled", False))
+        suppress_auto_stickers = True
+        hook_card_enabled = bool(hook_ov.get("enabled", False))
+        cta_enabled = bool(cta_ov.get("enabled", False))
+        default_mv = 420
+        default_max_hl = 1
+        default_font_size = 46
+    else:
+        platform_bar_enabled = bool(prop.get("platform_bar_enabled", True))
+        suppress_auto_stickers = False
+        hook_card_enabled = bool(hook_ov.get("enabled", True))
+        cta_enabled = bool(cta_ov.get("enabled", True))
+        default_mv = 240
+        default_max_hl = 0
+        default_font_size = 50
+
+    sub_mv = max(220, int(prop.get("subtitle_margin_v") or default_mv))
+    max_hl = max(0, int(prop["max_highlights_per_line"])) if prop.get("max_highlights_per_line") is not None else default_max_hl
+    sub_fs = max(34, min(64, int(prop.get("subtitle_font_size") or default_font_size)))
+
+    raw_badge = prop.get("model_size_badge")
+    badge_cfg: Dict[str, Any] = {"enabled": False, "lines": [], "x": 36, "y": 560}
+    if isinstance(raw_badge, list):
+        clean_lines = [str(x).strip() for x in raw_badge if str(x or "").strip()][:3]
+        if clean_lines:
+            badge_cfg = {"enabled": True, "lines": clean_lines, "x": 36, "y": 560}
+    elif isinstance(raw_badge, dict):
+        raw_lines = raw_badge.get("lines")
+        clean_lines = (
+            [str(x).strip() for x in raw_lines if str(x or "").strip()][:3]
+            if isinstance(raw_lines, list)
+            else []
+        )
+        if clean_lines and raw_badge.get("enabled", True):
+            badge_cfg = {
+                "enabled": True,
+                "lines": clean_lines,
+                "x": max(16, min(300, int(raw_badge.get("x", 36) or 36))),
+                "y": max(180, min(1100, int(raw_badge.get("y", 560) or 560))),
+            }
+
+    return {
+        "mode": mode,
+        "platform_bar_enabled": platform_bar_enabled,
+        "suppress_auto_stickers": suppress_auto_stickers,
+        "hook_card_enabled": hook_card_enabled,
+        "cta_enabled": cta_enabled,
+        "subtitle_margin_v": sub_mv,
+        "subtitle_font_size": sub_fs,
+        "max_highlights_per_line": max_hl,
+        "model_size_badge": badge_cfg,
+    }
 
 
 def resolve_playback_speed(
@@ -222,6 +304,7 @@ def compile_v3_plan(
     y_anchor_default = float(zoom_c.get("y_anchor", 0.35) or 0.35)
 
     clip_overrides = proposal.get("clip_overrides") or {}
+    packaging_cfg = resolve_packaging_config(proposal)
     has_explicit_effect_override = any(
         isinstance(v, dict) and "effect" in v for v in clip_overrides.values()
     )
@@ -256,6 +339,9 @@ def compile_v3_plan(
         if "sticker_text" in c_ov and c_ov["sticker_text"] is not None:
             # 显式传入 "" 允许导演关闭该镜次贴纸（双人/拥挤画面防压脸）
             sticker = str(c_ov["sticker_text"]).strip()
+        elif packaging_cfg["suppress_auto_stickers"]:
+            # V3.8 clean_highlight / live_minimal 默认减法包装：不自动贴大面积方块贴纸遮挡服饰
+            sticker = ""
         else:
             sticker = _derive_verified_sticker(cat, role, idx, total_clips, cand, product_dict, cat_profile)
 
@@ -345,11 +431,13 @@ def compile_v3_plan(
     cta_ov = proposal.get("cta_override") if isinstance(proposal.get("cta_override"), dict) else {}
 
     hook_block = {
+        "enabled": packaging_cfg["hook_card_enabled"],
         "text": str(hook_ov.get("text") or options.get("hook_card_text") or _derive_hook_text(spec_data)),
         "dur": float(hook_ov.get("dur", 2.5) or 2.5),
         "y": int(hook_ov.get("y", 280) or 280),
     }
     cta_block = {
+        "enabled": packaging_cfg["cta_enabled"],
         "text": str(cta_ov.get("text") or options.get("cta_text") or _derive_cta_text(spec_data)),
         "dur": float(cta_ov.get("dur", 2.5) or 2.5),
     }
@@ -358,6 +446,7 @@ def compile_v3_plan(
         "generator": "v33_visual_director",
         "proposal_id": proposal.get("proposal_id"),
         "style": proposal.get("style"),
+        "packaging_mode": packaging_cfg["mode"],
         "playback_speed": playback_speed,
         "raw_total_duration": raw_total_dur,
         "total_duration": total_dur,
@@ -365,7 +454,7 @@ def compile_v3_plan(
         "domain_profile": cat_profile.get("profile_id", "womenswear"),
     }
 
-    # V3.4: 支持经过审计的同音错别字字幕精校与口播高亮词扩展
+    # V3.4/V3.8: 支持经过审计的同音错别字字幕精校与口播高亮词扩展
     sub_replacements = proposal.get("subtitle_replacements")
     if not isinstance(sub_replacements, dict):
         sub_replacements = {}
@@ -393,6 +482,7 @@ def compile_v3_plan(
         "total_expected_duration": total_dur,
         "clips": clips,
         "brand": spec_data.get("brand", {}) or {},
+        "packaging": packaging_cfg,
         "hook_card": dict(hook_block),
         "hook": dict(hook_block),
         "cta": dict(cta_block),
@@ -401,6 +491,9 @@ def compile_v3_plan(
         "subtitles": {
             "keywords": base_kws,
             "replacements": dict(sub_replacements),
+            "margin_v": packaging_cfg["subtitle_margin_v"],
+            "font_size": packaging_cfg["subtitle_font_size"],
+            "max_highlights_per_line": packaging_cfg["max_highlights_per_line"],
         },
         "selection_meta": meta,
         "meta": meta,

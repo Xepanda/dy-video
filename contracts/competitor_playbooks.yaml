@@ -1,39 +1,60 @@
-# 竞品视频学习规则知识库（V3.5）
+# 竞品视频学习规则知识库（V3.8）
 # ====================================================================
 # 由 `scripts/learn_competitor_video.py --persist-playbook` 增量沉淀，
 # 并由 `src/core/director_digest.py` 自动注入每次任务的 `analysis/director_brief.md`，
-# 指导外部多模态 Agent 视觉导演进行选片、景别交替、包装克制与封面决策。
+# 指导外部多模态 Agent 视觉导演进行选片、景别交替、减法包装与决策收口。
 
-schema_version: '1.0'
-updated: '2026-11-30'
+schema_version: '1.1'
+updated: '2026-12-02'
 
-# 经多样本交叉验证沉淀的两大女装带货剪辑风格预设（按商品属性/素材密度选用）
+# 经多样本交叉验证沉淀的四大女装带货剪辑风格预设（按商品属性/素材密度自动匹配）
 editing_presets:
+  lcut_atmosphere_highlight:
+    label: 轻奢声画错位 + 字幕高亮氛围型（参考 唐小木 7699436565046793081 绵羊毛大衣）
+    suitable_for: ["大衣", "绵羊毛", "羊毛", "羊绒", "皮毛一体", "毛毛外套", "毛呢", "皮草"]
+    target_duration_sec: [48, 62]
+    transition_mode: hard_cut
+    packaging_mode: clean_highlight
+    avg_shot_sec: [2.8, 4.2]
+    hook_0_10s_cuts: [3, 5]
+    key_structure: "0-10s反常识对比钩子+3~5切建立体感反差 → 中段放慢保留1~2条6~10s 360°转身/肩线版型深讲长镜 → 痛点实证（不掉毛/保暖场景） → 后段提速插切配饰/叠穿造型 → 尾5s稀缺周期或人群盖章收口"
+  live_hardcut_multicolor_proof:
+    label: 纯直播高密度硬切 + 多色轮播强种草型（参考 唐小木 7697145630490305189 95鹅绒服）
+    suitable_for: ["羽绒服", "鹅绒服", "鸭绒服", "多色爆款", "休闲裤", "羊毛裤", "棉服", "外套"]
+    target_duration_sec: [50, 65]
+    transition_mode: hard_cut
+    packaging_mode: clean_highlight
+    avg_shot_sec: [2.8, 4.5]
+    hook_0_10s_cuts: [4, 5]
+    key_structure: "0-10s强痛点断言+4~5切闪电亮出多色与背面显瘦 → 中段敢留6~14s交心/版型长镜消除年龄或身材顾虑 → 拆毛领/一衣两穿与户外耐洗实证 → 多色同框对比大满贯 → 尾5s身高体重尺码直给收口"
   trust_proof_three_stage:
     label: 三段式深度信任型（参考 SSY410163 半身裙）
-    suitable_for: ["半身裙", "连衣裙", "高客单大衣", "羽绒服", "版型显瘦实测款"]
+    suitable_for: ["半身裙", "连衣裙", "高腰裙", "A字裙", "版型显瘦实测款"]
     target_duration_sec: [45, 65]
     transition_mode: hard_cut
+    packaging_mode: clean_highlight
     avg_shot_sec: [4.5, 6.5]
     hook_0_10s_cuts: [2, 4]
     key_structure: "0-10s痛点快切(2~4切) → 10-40s核心长论证(8.5~13s走位/手部工艺特写) → 40-65s多色穿搭与选色收单"
   high_energy_styling_fastcut:
     label: 高频硬切多穿搭展示型（参考 唐小木 7713430032533693297 蕾丝打底衫）
-    suitable_for: ["打底衫", "毛衣内搭", "蕾丝上衣", "氛围感福利款", "多外套叠穿款"]
+    suitable_for: ["打底衫", "毛衣", "针织", "蕾丝上衣", "开衫", "氛围感福利款", "多外套叠穿款"]
     target_duration_sec: [45, 62]
     transition_mode: hard_cut
+    packaging_mode: clean_highlight
     avg_shot_sec: [2.0, 3.8]
     hook_0_10s_cuts: [3, 5]
     key_structure: "0-10s强情绪钩子+首轮大衣叠穿快闪(3~5切) → 中段「微距面料特写→全身弹性版型→手触领口袖口近景」三连击 → 尾段多外套(大衣/皮草/休闲裤)一衣多穿连续展示"
 
-# 生效中的视觉导演可复用规则（自动注入 director_brief.md，受合规红线约束）
+# 生效中的视觉导演可复用规则（V3.8 共同底层成功逻辑，自动注入 director_brief.md）
 active_director_guidelines:
-  - "【硬切与句末对齐】100% 物理硬切（零叠化残影），优先切在 ASR 句末 ±0.15s 内，允许 ≤30% 句内 L-Cut 声画分离切至细节/换角度。"
-  - "【开场 10 秒提前透出视觉高潮】前 10 秒安排 2~5 次景别/穿搭切换（首镜 ≤4s）；若素材含高颜值外套叠穿，可在第 5~10s 快切 1~2s 提前透出穿搭效果，再展开细讲。"
-  - "【工艺实证三连击】讲解面料/做工时，优先串联「微距面料/领口特写 → 全身版型展示 → 主播手部拉扯/触碰细节近景」，避免连续 2 段以上静止远景站桩。"
-  - "【轻量化包装与贴纸克制】当直播间暖光虚焦、服饰细节密集（如蕾丝/提花/双主播画面）时，优先用底部安全区单行精简字幕 + 核心词黄字高亮，可按镜将 sticker_text 设为空串隐藏冗余侧边贴纸。"
-  - "【多场景一衣多穿闭环】内搭/打底类单品中后段尽量覆盖 2~3 种真实搭配场景（如单穿 + 搭大衣 + 搭皮草/牛仔裤），尾段给出明确穿搭/选色结论。"
-  - "【合规与封面红线（去芜存菁）】只吸收竞品的节奏、景别交替与精简视觉，绝不复制竞品口播中的价格数字、夸张承诺或模糊 9:16 首帧封面；坚持零价格/零极限词与 3:4 (1080×1440) 清晰闭嘴正面高定封面。"
+  - "【零废话高语密 + 100% 物理硬切】剃净直播换气冷场与过场废话（语音密度 ≥93%），坚持 100% 物理硬切（零叠化残影、零低频 Boom 轰鸣），切点紧贴 ASR 句末 ±0.15s，允许 ≤30% 自然 L-Cut 切至细节/换穿搭。"
+  - "【开场 0–10s 黄金定生死】前 3 秒抛出反常识对比或核心显瘦痛点钩子（首镜 ≤4s），前 10 秒安排 3~5 次景别/色系/叠穿切换，提前把多色或成套视觉高潮亮给观众。"
+  - "【哑铃式呼吸节奏（绝不均质平铺）】严格做到「前快—中慢—后快」：开场用 1.5~3s 短镜抓停留；中段讲透核心版型、360°转身显瘦或消除顾客顾虑时，主动保留 6~14s 完整连续长镜，绝不把好演示切碎。"
+  - "【减法包装 + 实用信息锚点】默认优先选用 `packaging_mode: \"clean_highlight\"`：隐藏深色大顶栏与满屏方贴纸不遮服饰，字幕抬至胸腰下方安全区（MarginV=420 / y≈78%）单行白字+每句仅 1 个亮黄核心卖点词；有经核实身高/体重/试穿码数据时，可叠加极简左侧 `model_size_badge` 尺码锚点。"
+  - "【工艺三连击 & 控制变量多色对比】面料段串联「微距纹理特写 → 全身版型 → 手部触碰细节」；多色/多穿搭优先选同一套内搭对比色系，若有「多色同框」或「拆毛领/围巾一衣两穿」镜头务必放在中后段做二次拉高。"
+  - "【结尾 5s 决策推手收束】拒绝生硬叫卖，结尾优先选取主播原声中的「身高体重尺码对照」「肤色/身材人群盖章（如黄黑皮/小个子）」「面料稀缺周期或明确选色建议」作为临门一脚。"
+  - "【3:4 高定纯净封面与合规红线】严禁拿闭眼张嘴口播首帧当封面，坚持 3:4 (1080×1440) 清晰睁眼闭嘴正面/微侧定格；严守零价格数字、零极限词、零杜撰身材/材质数据与全量 `audit-subtitles` 校对。"
 
 studied_videos:
   - id: 'SSY410163_ref'
@@ -114,3 +135,67 @@ studied_videos:
       - area: l_cut_usage
         rule: '连续卖点口播允许 ≤30% 句内 L-Cut 提前切至细节或换搭配镜头'
         target_module: 'SKILL.md & src/core/cut_optimizer.py'
+
+  - id: '7699436565046793081'
+    author: 唐小木（日常穿搭）
+    title: '唐小木100%绵羊毛显瘦大衣 #对毛毛外套毫无抵抗力 #显瘦羊毛大衣 #贵里贵气的毛毛外套 #时髦精 #唐小木'
+    share_url: https://v.douyin.com/hkUQyB8GjQs/
+    analyzed_at: '2026-12-02 21:05:35'
+    metrics:
+      duration_sec: 58.5
+      resolution: 720x1280
+      shot_count: 17
+      cut_count: 16
+      hard_cut_ratio: 0.941
+      avg_shot_sec: 3.44
+      hook_cuts_0_3s: 1
+      hook_cuts_0_10s: 4
+      duration_sigma: 2.13
+      packaging_mode: clean_highlight
+      bgm_likely: true
+      boom_present: false
+      integrated_lufs: -8.4
+      cover_aspect: '9:16'
+      cover_text_lines: 0
+      cover_text_area_ratio: 0.0
+    reusable_strengths:
+      - '反常识开场钩子（“比普通鸭绒服更轻”）+ 71% L-Cut 声画错位，连续口播不断而画面高频切换角度与蓝色围巾叠穿。'
+      - '哑铃式呼吸节奏：前 14s 快切抓人 → 中段保留双 8s 360°转身与手抚肩线「皮贴骨」版型长镜 → 尾段提速插切蓝围巾与 25 天定制稀缺+黄黑皮闭眼入收口。'
+      - '极简轻奢包装：无深色大顶栏、无方贴纸，字幕置于胸腰下方安全区（y≈72%-76%）单行白字+核心卖点词亮黄高亮，配柔和暖白微星光氛围。'
+      - '官方封面避开第 0 秒闭眼张嘴首帧，单独选用侧身回眸无字干净帧。'
+    workflow_recommendations:
+      - area: clean_highlight_packaging
+        rule: '大衣/毛绒/高质感女装优先采用 packaging_mode=clean_highlight：去大顶栏与冗余方贴纸，字幕抬至 MarginV=420 且每句限 1 个核心黄字高亮'
+        target_module: 'src/core/plan_compiler.py & src/graphics/ass_subtitles.py'
+
+  - id: '7697145630490305189'
+    author: 唐小木（直播返场）
+    title: 'CONCISETXM【唐小木】招财鹅 95鹅绒服 充绒120g 126g 132g YR26331 #秋冬氛围感羽绒服搭配 #高个子和小个子穿搭 #冬天羽绒服休闲轻松穿搭'
+    share_url: https://v.douyin.com/5ap-UumYg5s/
+    analyzed_at: '2026-12-02 21:05:51'
+    metrics:
+      duration_sec: 69.43
+      resolution: 720x1280
+      shot_count: 18
+      cut_count: 17
+      hard_cut_ratio: 1.0
+      avg_shot_sec: 3.86
+      hook_cuts_0_3s: 1
+      hook_cuts_0_10s: 5
+      duration_sigma: 2.94
+      packaging_mode: live_minimal
+      bgm_likely: false
+      boom_present: false
+      integrated_lufs: -8.0
+      cover_aspect: '9:16'
+      cover_text_lines: 3
+      cover_text_area_ratio: 0.008
+    reusable_strengths:
+      - '100% 物理硬切（17/17）+ 94% 句末精准咬合（中位偏移 0.093s）+ 99.5% 语音密度，高收藏转发（藏赞比 0.48 / 转赞比 0.78）。'
+      - '极强长短镜张力（极差比 20.27，σ=2.94s）：前 10s 5 切闪电亮出白/粉/黑 3 色与背面显瘦，中段保留 13.5s 坐姿交心打破年龄焦虑并起身实证显瘦。'
+      - '控制变量四色对比（全片统一白毛线帽+浅蓝牛仔裤+小黑包）+ 第 55s 四色同框大满贯 + 拆毛领一衣两穿实证。'
+      - '左侧极简常驻尺码锚点（161CM/100斤 试穿S码）+ 结尾 2.5s 直接报 S/M/L 体重尺码收口，零阻力助推下单。'
+    workflow_recommendations:
+      - area: model_size_badge_and_closing
+        rule: '支持经核实的极简左侧 model_size_badge 尺码锚点，并优先以原声尺码/人群/选色建议作为结尾 5s 决策推手'
+        target_module: 'src/graphics/video_overlays.py & src/qc/editorial_qc.py'

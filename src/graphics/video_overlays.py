@@ -301,3 +301,77 @@ def generate_magnifier_ring(out_path: str, r: int, ring_width: int = 8,
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     img.save(out_path, "PNG")
     return out_path, size
+
+
+# ---------------------------------------------------------------- 5. 极简常驻身材尺码锚点（V3.8）
+
+def generate_model_size_badge(
+    lines: List[str],
+    out_path: str,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, int, int]:
+    """生成极简半透明左侧身材/尺码参考角标（参考头部直播返场标杆，绝不遮挡面部与主体服饰）。
+
+    返回 (out_path, width, height)，供 VideoAssembler 记录精确 bbox 参与人脸安全审计。
+    """
+    clean_lines = [str(x).strip() for x in (lines or []) if str(x or "").strip()][:3]
+    if not clean_lines:
+        raise ValueError("model_size_badge 至少需要 1 行非空文案")
+
+    c = cfg or {}
+    font_size = max(20, min(32, int(c.get("font_size", 24) or 24)))
+    pad_x = int(c.get("padding_x", 18) or 18)
+    pad_y = int(c.get("padding_y", 14) or 14)
+    line_gap = int(c.get("line_gap", 8) or 8)
+    bg_rgb = _hex_to_rgb(c.get("bg_color", "#141418"), (20, 20, 24))
+    bg_alpha = max(60, min(200, int(c.get("bg_alpha", 128) or 128)))
+    text_rgb = _hex_to_rgb(c.get("text_color", "#FFFDF7"), (255, 253, 247))
+    accent_rgb = _hex_to_rgb(c.get("accent_color", "#FFE394"), (255, 227, 148))
+
+    max_canvas_w = int(c.get("max_width", 320) or 320)
+    avail_text_w = max_canvas_w - pad_x * 2 - 12
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+    # 若行宽超出上限则自动等比缩小字号（下限 14px），杜绝右侧文字裁切
+    cur_fs = font_size
+    while True:
+        f_title = _load_font(_FONT_CANDIDATES_BOLD, cur_fs)
+        f_body = _load_font(_FONT_CANDIDATES_REGULAR, max(14, cur_fs - 2))
+        measured: List[Tuple[str, Any, int, int]] = []
+        max_w = 0
+        total_h = 0
+        for idx, ln in enumerate(clean_lines):
+            fnt = f_title if idx == 0 else f_body
+            tw, th = _text_size(probe, ln, fnt)
+            measured.append((ln, fnt, tw, th))
+            max_w = max(max_w, tw)
+            total_h += th + (line_gap if idx > 0 else 0)
+        if max_w <= avail_text_w or cur_fs <= 14:
+            break
+        cur_fs -= 2
+
+    w = max(140, min(max_canvas_w, max_w + pad_x * 2 + 12))
+    h = max(64, total_h + pad_y * 2)
+
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle(
+        [1, 1, w - 2, h - 2],
+        radius=16,
+        fill=bg_rgb + (bg_alpha,),
+        outline=(255, 255, 255, 55),
+        width=1,
+    )
+    # 左侧极细暖金强调条
+    d.rounded_rectangle([8, pad_y, 12, h - pad_y], radius=2, fill=accent_rgb + (220,))
+
+    y_cur = pad_y
+    for idx, (ln, fnt, tw, th) in enumerate(measured):
+        fill_c = accent_rgb + (245,) if idx == 0 else text_rgb + (240,)
+        tx = max(pad_x + 4, (w - tw) // 2 + 2)
+        d.text((tx, y_cur), ln, font=fnt, fill=fill_c)
+        y_cur += th + line_gap
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path, w, h

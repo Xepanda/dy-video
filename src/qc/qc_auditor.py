@@ -805,6 +805,12 @@ class QcAuditor:
         if not self.subtitles_active:
             self._skip("视频顶部平台标识", "plain 成片不叠加品牌条（按开关预期）",
                        metric_key="video.platform_bar")
+        elif bar.get("suppressed_by_packaging"):
+            self._skip(
+                "视频顶部平台标识",
+                f"已按减法包装模式 ({meta.get('packaging_mode', 'clean_highlight')}) 克制关闭顶部深色条，保留画面纯净",
+                metric_key="video.platform_bar",
+            )
         elif bar_c.get("enabled", True):
             if bar.get("applied"):
                 # 像素复测：抽取成片中部一帧，检查顶部条带内是否存在
