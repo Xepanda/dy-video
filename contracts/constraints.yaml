@@ -2,8 +2,8 @@
 # 依据《会议纪要》+ 2026-10-20 客户决策编制；每个 metric key 在 constraints_map.md 登记纪要原文。
 # 规则：阈值只改本文件，不改代码；本文件版本进入缓存键与 QC 报告。
 
-version: 1.8
-updated: "2026-11-30"
+version: 1.9
+updated: "2026-12-02"
 
 # ============ 变更记录 ============
 # v1.4 (2026-10-27) 工作流重构（反馈驱动）：
@@ -336,7 +336,7 @@ slicing_rules:
     enabled: true
     min_sec: 1.5                # 参考片最短段 1.51s；低于此判"碎切"
     target_sec: 6.3             # 参考片中位
-    max_sec: 13.0               # 参考片最长段 12.97s；超过判"拖沓"
+    max_sec: 14.5               # 兼容 V3.8 竞品 13.5s 核心交心/版型长镜；超过判"拖沓"
     enforce_level: WARN         # WARN 不拦截（类目稀薄素材不应被一票否决）
   # ---- R3 镜头景别（参考片 9/10 全身，span 中位 0.640、区间 0.473~0.996）----
   # 判据用 **span**（头顶→踝 = 人物在画面中的完整可见高度），不用 body_h（肩→踝）——
@@ -448,8 +448,8 @@ slicing_rules:
     enabled: true
     # 开场钩子区（0~10s）的切点密度下限（个/10s）
     hook_cuts_per_10s_min: 2
-    # 开场区切点密度上限——过密会显得慌乱
-    hook_cuts_per_10s_max: 4
+    # 开场区切点密度上限（V3.8：实测三条头部标杆均为 4~5 切/10s）
+    hook_cuts_per_10s_max: 5
     # 句长中位数区间（秒）：过短=碎，过长=闷
     sentence_len_min: 1.2
     sentence_len_max: 3.0
@@ -458,8 +458,8 @@ slicing_rules:
     speech_rate_max: 480
     # 首尾段的句长收紧比（后 1/3 中位 / 前 1/3 中位），<1 表示后段更碎更快
     tightening_ratio_max: 0.85
-    # 中段（25%~70%）允许的最长单段（秒）——核心论证需要留白
-    mid_section_max_clip: 13.0
+    # 中段（25%~70%）允许的最长单段（秒）——核心论证/交心长镜需要留白（V3.8 放宽至 14.5s）
+    mid_section_max_clip: 14.5
     # 钩子区的选段参数（供 build_plan 制造多个短切点，而非一个长段）
     # 参考片钩子区段长 1.78/4.72/6.73s（0~10s 内 3 个切点）
     hook_segment_sec: 4.0        # 钩子区单段目标时长

@@ -81,36 +81,51 @@ def _collect_overlay_boxes(meta: Dict[str, Any],
             "box": (0, 0, OUT_W, int(meta["platform_bar"].get("height", 88) or 88)),
             "t_in": 0.0, "t_out": total_dur,
         })
-    # Hook 卡（前 2.5s）——位置以 overlay meta 为准（避让后为动态值，
-    # 不得硬编码：2026-10-27 实测困难就是检查工具用了写死的 y=280）
+    # V3.8 极简左侧常驻身材尺码角标（如已叠加则纳入人脸安全审计）
+    msb = meta.get("model_size_badge", {}) or {}
+    if msb.get("applied") and int(msb.get("w", 0) or 0) > 0 and int(msb.get("h", 0) or 0) > 0:
+        bx = int(msb.get("x", 36) or 36)
+        by = int(msb.get("y", 560) or 560)
+        bw = int(msb.get("w", 0) or 0)
+        bh = int(msb.get("h", 0) or 0)
+        boxes.append({
+            "kind": "model_size_badge", "clip_id": "",
+            "box": (bx, by, bx + bw, by + bh),
+            "t_in": 0.0, "t_out": total_dur,
+        })
+    # Hook 卡（前 2.5s）——位置以 overlay meta 为准（仅在 applied=True 时校验）
     hc = meta.get("hook_card", {}) or {}
-    hc_x = int(hc.get("x", (OUT_W - HOOK_W) // 2))
-    hc_y = int(hc.get("y", 280))
-    hc_w = int(hc.get("w", HOOK_W))
-    hc_h = int(hc.get("h", HOOK_H))
-    boxes.append({
-        "kind": "hook_card", "clip_id": "",
-        "box": (hc_x, hc_y, hc_x + hc_w, hc_y + hc_h),
-        "t_in": float(hc.get("t_in", 0.0)), "t_out": float(hc.get("t_out", 2.5)),
-    })
-    # CTA（末 2.5s）——同样以 meta 为准
+    if hc.get("applied", True):
+        hc_x = int(hc.get("x", (OUT_W - HOOK_W) // 2))
+        hc_y = int(hc.get("y", 280))
+        hc_w = int(hc.get("w", HOOK_W))
+        hc_h = int(hc.get("h", HOOK_H))
+        boxes.append({
+            "kind": "hook_card", "clip_id": "",
+            "box": (hc_x, hc_y, hc_x + hc_w, hc_y + hc_h),
+            "t_in": float(hc.get("t_in", 0.0)), "t_out": float(hc.get("t_out", 2.5)),
+        })
+    # CTA（末 2.5s）——同样仅在 applied=True 时校验
     ct = meta.get("cta_badge", {}) or {}
-    ct_x = int(ct.get("x", CTA_X))
-    ct_y = int(ct.get("y", CTA_Y))
-    ct_w = int(ct.get("w", CTA_W))
-    ct_h = int(ct.get("h", CTA_H))
-    boxes.append({
-        "kind": "cta", "clip_id": "",
-        "box": (ct_x, ct_y, ct_x + ct_w, ct_y + ct_h),
-        "t_in": float(ct.get("t_in", max(0.0, total_dur - 2.5))),
-        "t_out": float(ct.get("t_out", total_dur)),
-    })
-    # 字幕带（底部 MarginV=240 之上的文字区）
-    boxes.append({
-        "kind": "subtitle_band", "clip_id": "",
-        "box": (0, OUT_H - 240 - 130, OUT_W, OUT_H - 240 + 20),
-        "t_in": 0.0, "t_out": total_dur,
-    })
+    if ct.get("applied", True):
+        ct_x = int(ct.get("x", CTA_X))
+        ct_y = int(ct.get("y", CTA_Y))
+        ct_w = int(ct.get("w", CTA_W))
+        ct_h = int(ct.get("h", CTA_H))
+        boxes.append({
+            "kind": "cta", "clip_id": "",
+            "box": (ct_x, ct_y, ct_x + ct_w, ct_y + ct_h),
+            "t_in": float(ct.get("t_in", max(0.0, total_dur - 2.5))),
+            "t_out": float(ct.get("t_out", total_dur)),
+        })
+    # 字幕带（动态读取 overlay_meta.subtitles.margin_v；plain 模式关闭文字层时不校验）
+    if meta.get("text_layers_enabled", True):
+        sub_mv = int((meta.get("subtitles") or {}).get("margin_v", 240) or 240)
+        boxes.append({
+            "kind": "subtitle_band", "clip_id": "",
+            "box": (0, max(0, OUT_H - sub_mv - 110), OUT_W, min(OUT_H, OUT_H - sub_mv + 16)),
+            "t_in": 0.0, "t_out": total_dur,
+        })
     return boxes
 
 
@@ -152,8 +167,12 @@ def check_overlay_face_safety(
     for b in boxes:
         t_in, t_out = b["t_in"], max(b["t_in"] + 0.1, b["t_out"])
         span = max(0.1, t_out - t_in)
-        times = [t_in + span * (i + 0.5) / max(1, samples)
-                 for i in range(samples)]
+        # 全片常驻悬浮角标（如 model_size_badge）按约每 5s 加密采样，避免仅抽 2 帧漏检压脸
+        n_samp = max(1, samples)
+        if b["kind"] == "model_size_badge" and span > 10.0:
+            n_samp = max(n_samp, min(12, int(span / 5.0) + 1))
+        times = [t_in + span * (i + 0.5) / n_samp
+                 for i in range(n_samp)]
         min_gap = None
         face_seen = 0
         for t in times:

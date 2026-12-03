@@ -517,9 +517,11 @@ def build_director_digest(
             "",
         ]
         if recommended_preset:
+            pkg_hint = recommended_preset.get("packaging_mode", "clean_highlight")
             lines.append(
                 f"> **自动匹配推荐剪辑预设**：`{recommended_preset['preset_id']}` — "
-                f"{recommended_preset.get('label', '')} ｜ 建议均镜 `{recommended_preset.get('avg_shot_sec')}`s "
+                f"{recommended_preset.get('label', '')} ｜ 建议包装 `{pkg_hint}` "
+                f"｜ 建议均镜 `{recommended_preset.get('avg_shot_sec')}`s "
                 f"｜ 前10s切点 `{recommended_preset.get('hook_0_10s_cuts')}`"
             )
             if recommended_preset.get("key_structure"):

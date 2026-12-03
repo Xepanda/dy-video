@@ -65,6 +65,12 @@ def assign_sticker_sides(plan: Dict[str, Any], constraints: Optional[Dict[str, A
     mx = int(st_c.get("margin_x", 40) or 40)
     my = int(st_c.get("margin_y", 300) or 300)
     default_side = str(st_c.get("side", "right") or "right")
+    clips_with_stickers = [
+        c for c in (plan.get("clips") or []) if str(c.get("sticker_text") or "").strip()
+    ]
+    if not clips_with_stickers:
+        return plan
+
     fa = FaceAnalyzer()
     haar_cascade = None
     try:
@@ -1184,10 +1190,11 @@ class AgentDirector:
         except Exception as e:
             print(f"  [Hook 卡避让] 计算失败（用默认 y=280）: {e}")
 
-        # B12：Hook 卡避让结果校验（压脸则回退默认值并记录）
+        # B12：Hook 卡避让结果校验（压脸则回退默认值并记录；不覆写 enabled 等其他字段）
         hc_ok, hc_violations = self.gateway.validate_hook_card(plan)
         if not hc_ok:
-            plan["hook_card"] = {"y": 280}
+            plan.setdefault("hook_card", {})["y"] = 280
+            plan["hook_card"].pop("face_top_y", None)
             self.gateway.record_generic(
                 "hook_card_avoidance", False,
                 [f"避让结果不合格({hc_violations})，回退默认 y=280"],

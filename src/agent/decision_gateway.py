@@ -283,7 +283,7 @@ class DecisionGateway:
         （2026-10-25 全局统一 720×168），改 yaml 即改校验口径。
         """
         hook_card = (plan.get("hook_card") or {})
-        if not hook_card or "y" not in hook_card:
+        if not hook_card or hook_card.get("enabled") is False or "y" not in hook_card:
             return True, []  # 未启用 Hook 卡避让，不阻塞
         hc_c = self.constraints.get("hook_card", {}) or {}
         card_h = int(hc_c.get("height", 168) or 168)

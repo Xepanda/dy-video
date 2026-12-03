@@ -3,7 +3,7 @@ name: live-ecommerce-video-editor
 description: Autonomously direct and produce short e-commerce product videos from livestream footage and verified product specs using evidence-based SKU matching, visual Contact Sheets, coherent narrative selection, precise timestamp cuts, FFmpeg rendering, seam review Critic Loop, and strict technical/editorial QC; use when directed by task handoff.
 ---
 
-# Live E-Commerce Video Editor — V3.7 Agent-First Visual Director Skill
+# Live E-Commerce Video Editor — V3.8 Agent-First Visual Director Skill
 
 ## Core Architecture Principle: AI Agent Leads, Scripts Are Atomic Tools
 
@@ -20,7 +20,7 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
 
 ---
 
-## Universal V3.7 Agent-First Execution Pipeline
+## Universal V3.8 Agent-First Execution Pipeline
 
 ### 0. Phase A: Pre-Flight Ledger Check & Wireless Phone Material Intake (When Pulling from Phone)
 1. **Check Historical Excel Ledger** (deduplicate daily product choices):
@@ -66,15 +66,17 @@ python -m src.cli analyze --run "<work_dir>"
   - `analysis/storyboards/sheet_01.jpg ...` (4×4 annotated Contact Sheets)
   - `analysis/storyboards/cover_sheet.jpg` (all cover candidates side-by-side)
 
-### 3. Visual Directorial Decision & Mandatory ASR Subtitle Audit (V3.6)
-- **Read** `<work_dir>/analysis/director_brief.md` (including Section 0 competitor benchmarks & matched style preset: `trust_proof_three_stage` vs `high_energy_styling_fastcut`).
+### 3. Visual Directorial Decision & Mandatory ASR Subtitle Audit (V3.8)
+- **Read** `<work_dir>/analysis/director_brief.md` (including Section 0 competitor benchmarks & auto-matched style preset: `lcut_atmosphere_highlight`, `live_hardcut_multicolor_proof`, `trust_proof_three_stage`, or `high_energy_styling_fastcut`).
 - **Visually inspect** `analysis/storyboards/cover_sheet.jpg` and `sheet_*.jpg` via `read_file`:
   - Confirm **every selected clip genuinely shows the hero SKU** (for coats/outerwear, NEVER open or pad with innerwear-only or another coat color/style that belongs to `OTHER_SKU`!).
-  - Benchmark against `contracts/competitor_playbooks.yaml` (e.g., `唐小木 7713430032533693297`):
-    - **Opening 0–10s**: Immediate clear wearing/styling visual hook + 2–5 clean angle/outfit switches (lead shot ≤4s).
-    - **Fabric/craft 3-shot proof**: Macro texture close-up → full-body fit/silhouette → hand-touch/collar/cuff detail.
+  - Apply the **V3.8 Cross-Sample Benchmark Common Laws** (`contracts/competitor_playbooks.yaml`, validated across `7699436565046793081`, `7697145630490305189`, and `7713430032533693297`):
+    - **Zero-filler high speech density & 100% hard cuts**: Target ≥93% speech density, 100% physical hard cuts (zero dissolves, zero Boom SFX), sentence-boundary alignment (±0.15s) or intentional ≤30% L-Cut B-roll switches.
+    - **Opening 0–10s gold window**: Open with a counter-intuitive contrast or direct slimming/pain-point hook (lead shot ≤4s) and 3–5 angle/color/styling cuts within the first 10s.
+    - **Dumbbell breathing rhythm (NEVER uniform flat slices)**: Fast cuts (1.5–3s) at opening → **deliberately preserve 1–2 long deep-proof shots (6–14s)** in the middle for 360° fit/shoulder proof or customer-concern reassurance → pick up energy at the closing.
+    - **Subtractive packaging (`packaging_mode: "clean_highlight"`)**: Suppress heavy dark top bars and noisy square auto-stickers so the hero garment stays visually pristine; place single-line subtitles at `MarginV=420` (`y≈78%`, lower-chest/waist sweet spot) with **at most 1 golden-yellow highlight word per line** (`max_highlights_per_line: 1`); when verified host height/weight/size info exists in the raw footage or spec, optionally attach a subtle left-margin `model_size_badge` (NEVER fabricate measurements).
+    - **Decision-pushing 5s closing**: Close on real host sizing guidance (`S/M/L` weight ranges), skin-tone/body-type reassurance (`黄黑皮/小个子闭眼入`), color recommendation, or fabric scarcity instead of generic hard-sell shouting.
     - **Speech continuity & sentence completeness**: Pick coherent contiguous spoken paragraphs (contiguous same-source clips merge seamlessly via `merge_contiguous: true`); NEVER end a compiled clip on a dangling connector (`但是`/`因为`/`所以`/`并且`/`而且`) or mid-sentence cut-off; NEVER include live-stream filler (`我们就过了`/`把那个外套拿下`/`换下一个`).
-    - **Restrained packaging**: Hide redundant side stickers (`"sticker_text": ""`) on visually rich or crowded shots; set a clean, non-truncated `hook_card_override` with face-safe `y` (`[150, 430]`).
 - **Optional Competitor Learning** (whenever the user shares a new Douyin link or local reference clip):
   ```bash
   python scripts/learn_competitor_video.py --url "<douyin_share_text_or_url>" --persist-playbook
@@ -84,28 +86,32 @@ python -m src.cli analyze --run "<work_dir>"
   ```bash
   python -m src.cli audit-subtitles --run "<work_dir>" --proposal "<work_dir>/decisions/sequence_proposal.json" --strict
   ```
-  - Inspect EVERY selected clip's exact ASR text. Fix ALL homophone typos (e.g. `泪里→内里`, `多天的→冬天的`, `毛帽外套→毛毛外套`, `奥毛→澳毛`, `中工→重工`, `体花→提花`) via `subtitle_replacements` (`{"错词": "正词"}`) — **never alter facts or invent claims**. Drop any garbled/unintelligible or filler clips instead of rendering gibberish.
-- Save `<work_dir>/decisions/sequence_proposal.json` (v3.4):
+  - Inspect EVERY selected clip's exact ASR text. Fix ALL homophone typos (e.g. `泪里→内里`, `多天的→冬天的`, `毛帽外套→毛毛外套`, `奥毛→澳毛`, `中工→重工`, `体花→提花`, `羽绒发→羽绒服`, `险泡→显胖`, `必演入→闭眼入`, `真某→真毛`) via `subtitle_replacements` (`{"错词": "正词"}`) — **never alter facts or invent claims**. Drop any garbled/unintelligible or filler clips instead of rendering gibberish.
+- Save `<work_dir>/decisions/sequence_proposal.json` (v3.8):
 ```json
 {
-  "schema_version": "3.4",
+  "schema_version": "3.8",
   "run_id": "<run_id>",
   "candidate_pool_hash": "<candidate_pool_hash>",
   "proposal_id": "director_cut_v1",
   "agent_name": "external-agent",
+  "packaging_mode": "clean_highlight",
+  "subtitle_margin_v": 420,
+  "max_highlights_per_line": 1,
   "playback_speed": 1.15,
   "merge_contiguous": true,
   "merge_contiguous_max_gap_sec": 1.2,
   "ordered_candidate_ids": ["c_src_01_001", "c_src_01_002", "c_src_01_005"],
   "chosen_cover_id": "cand_01_live01",
   "style": "balanced",
-  "hook_card_override": {"text": "舒芙蕾秋冬保暖立领外套", "y": 155},
-  "cta_override": {"text": "戳左下角小黄车看上身搭配"},
+  "hook_card_override": {"enabled": true, "text": "冬至一字口袋大衣显瘦实穿", "y": 155},
+  "cta_override": {"enabled": false},
+  "highlight_keywords_override": ["绵羊毛", "显瘦", "保暖", "不掉毛", "闭眼入"],
   "subtitle_replacements": {"泪里": "内里", "多天的": "冬天的"},
   "clip_overrides": {
-    "c_src_01_005": {"cut_adjust_end_ms": 200, "zoom": 1.28, "sticker_text": "绵羊毛面料"}
+    "c_src_01_005": {"cut_adjust_end_ms": 200, "zoom": 1.28}
   },
-  "decision_reasons": ["开场直接实穿主推外套且句末完整", "已完成全量ASR字幕错字校对"]
+  "decision_reasons": ["开场反差钩子+哑铃式长短镜呼吸节奏", "采用V3.8 clean_highlight减法包装与全量ASR校对"]
 }
 ```
 > **Gray-Zone Override Rule**: `visual_overrides` is ONLY permitted for `UNCERTAIN` candidates after visually inspecting real frames in `work_dir`. Overriding `OTHER_SKU` is permanently hard-blocked.

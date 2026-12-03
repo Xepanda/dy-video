@@ -560,6 +560,70 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
                 if any(m.get("severity") == "BLOCK" for m in find_violation_matches(ks)):
                     violations.append(f"highlight_keywords_override 含违规极限词: '{ks}'")
 
+    # 2.45 V3.8: 校验 packaging_mode、字幕参数范围与极简身材尺码角标 model_size_badge
+    from src.core.plan_compiler import VALID_PACKAGING_MODES
+
+    if "packaging_mode" in proposal and proposal["packaging_mode"] is not None:
+        _pm = str(proposal["packaging_mode"]).strip().lower()
+        if _pm not in VALID_PACKAGING_MODES:
+            violations.append(
+                f"packaging_mode 取值非法: '{proposal['packaging_mode']}'，仅允许 {VALID_PACKAGING_MODES}"
+            )
+    if "subtitle_margin_v" in proposal and proposal["subtitle_margin_v"] is not None:
+        try:
+            _smv = int(proposal["subtitle_margin_v"])
+            if not (220 <= _smv <= 720):
+                violations.append(f"subtitle_margin_v ({_smv}) 超出安全区间 [220, 720]")
+        except (TypeError, ValueError):
+            violations.append(f"subtitle_margin_v 必须为整数: {proposal['subtitle_margin_v']!r}")
+    if "subtitle_font_size" in proposal and proposal["subtitle_font_size"] is not None:
+        try:
+            _sfs = int(proposal["subtitle_font_size"])
+            if not (34 <= _sfs <= 64):
+                violations.append(f"subtitle_font_size ({_sfs}) 超出安全区间 [34, 64]")
+        except (TypeError, ValueError):
+            violations.append(f"subtitle_font_size 必须为整数: {proposal['subtitle_font_size']!r}")
+    if "max_highlights_per_line" in proposal and proposal["max_highlights_per_line"] is not None:
+        try:
+            _mhl = int(proposal["max_highlights_per_line"])
+            if not (0 <= _mhl <= 5):
+                violations.append(f"max_highlights_per_line ({_mhl}) 超出安全区间 [0, 5]")
+        except (TypeError, ValueError):
+            violations.append(f"max_highlights_per_line 必须为整数: {proposal['max_highlights_per_line']!r}")
+
+    _raw_badge = proposal.get("model_size_badge")
+    if _raw_badge is not None:
+        _b_lines: List[str] = []
+        if isinstance(_raw_badge, list):
+            _b_lines = [str(x).strip() for x in _raw_badge if str(x or "").strip()]
+        elif isinstance(_raw_badge, dict):
+            _raw_b_lines = _raw_badge.get("lines")
+            if not isinstance(_raw_b_lines, list):
+                violations.append("model_size_badge.lines 必须为字符串列表")
+            else:
+                _b_lines = [str(x).strip() for x in _raw_b_lines if str(x or "").strip()]
+            for _coord_k, (_lo, _hi) in (("x", (16, 300)), ("y", (180, 1100))):
+                if _coord_k in _raw_badge and _raw_badge[_coord_k] is not None:
+                    try:
+                        _cv = int(_raw_badge[_coord_k])
+                        if not (_lo <= _cv <= _hi):
+                            violations.append(f"model_size_badge.{_coord_k} ({_cv}) 超出安全区间 [{_lo}, {_hi}]")
+                    except (TypeError, ValueError):
+                        violations.append(f"model_size_badge.{_coord_k} 必须为整数: {_raw_badge[_coord_k]!r}")
+        else:
+            violations.append("model_size_badge 必须为字符串列表或含 lines 字段的字典")
+        if len(_b_lines) > 3:
+            violations.append(f"model_size_badge 最多允许 3 行，当前 {len(_b_lines)} 行")
+        _badge_corpus = profile_evidence_corpus + " " + " ".join(
+            str(c.get("text", "") or "") for c in selected_cands
+        )
+        for _bl in _b_lines:
+            if len(_bl) > 18:
+                violations.append(f"model_size_badge 单行过长 (>18字): '{_bl}'")
+            _validate_factual_text(
+                "model_size_badge", _bl, _badge_corpus, factual_tokens, violations
+            )
+
     # 2.5 V3.6: ASR 字幕校对与直播过场废话/断句前置审计（确保清晰介绍商品，零未校错字）
     from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles
 

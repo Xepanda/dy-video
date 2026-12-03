@@ -27,6 +27,7 @@ from src.graphics.video_overlays import (
     generate_platform_bar, generate_stage_sticker,
     generate_occlusion_patch, generate_split_labels,
     generate_magnifier_mask, generate_magnifier_ring,
+    generate_model_size_badge,
 )
 
 
@@ -1105,8 +1106,18 @@ class VideoAssembler:
             sub_events = new_events
             if fixed_count:
                 print(f"[ASSEMBLER] 已应用导演字幕精校: 修正 {fixed_count} 条字幕事件")
+        sub_margin_v = max(220, int(sub_cfg.get("margin_v") or 240))
+        sub_font_size = max(34, min(64, int(sub_cfg.get("font_size") or 50)))
+        sub_max_hl = max(0, int(sub_cfg.get("max_highlights_per_line") or 0))
         if text_on:
-            generate_ass_subtitles(sub_events, ass_path, keywords=keywords)
+            generate_ass_subtitles(
+                sub_events,
+                ass_path,
+                keywords=keywords,
+                margin_v=sub_margin_v,
+                font_size=sub_font_size,
+                max_highlights_per_line=sub_max_hl,
+            )
         elif os.path.exists(ass_path):
             os.remove(ass_path)   # 防止上一轮残留的 ASS 被 QC 误读
 
@@ -1129,27 +1140,54 @@ class VideoAssembler:
                 print(f"[ASSEMBLER] 生成静音占位轨失败（{e}），回退到生成音效")
                 generate_sub_bass_boom(boom_wav, duration=1.2)
 
-        # 3. 生成 Hook 卡片与 CTA 贴片
-        hook_text = plan.get("hook_card", {}).get("text", "今晚必看爆款")
-        hook_y = int(plan.get("hook_card", {}).get("y", 280))  # 动态避让人脸顶（B10）
-        hook_png = os.path.join(self.work_dir, "hook_card.png") if text_on else ""
+        # 3. 生成 Hook 卡片与 CTA 贴片（支持 V3.8 packaging 减法开关）
+        pkg_cfg = plan.get("packaging") if isinstance(plan.get("packaging"), dict) else {}
+        hook_cfg_plan = plan.get("hook_card") if isinstance(plan.get("hook_card"), dict) else {}
+        cta_cfg_plan = plan.get("cta") if isinstance(plan.get("cta"), dict) else {}
+        hook_enabled = bool(hook_cfg_plan.get("enabled", pkg_cfg.get("hook_card_enabled", True)))
+        cta_enabled = bool(cta_cfg_plan.get("enabled", pkg_cfg.get("cta_enabled", True)))
+
+        hook_text = hook_cfg_plan.get("text", "今晚必看爆款")
+        hook_y = int(hook_cfg_plan.get("y", 280))  # 动态避让人脸顶（B10）
+        hook_png = os.path.join(self.work_dir, "hook_card.png") if (text_on and hook_enabled) else ""
         hook_c = self.constraints.get("hook_card", {}) or {}
-        if text_on:
+        if hook_png:
             generate_hook_card(hook_text, hook_png,
                                width=int(hook_c.get("width", 720) or 720),
                                height=int(hook_c.get("height", 168) or 168))
 
-        cta_text = plan.get("cta", {}).get("text", "戳左下方小黄车查看上身搭配")
-        cta_png = os.path.join(self.work_dir, "cta_badge.png") if text_on else ""
-        if text_on:
+        cta_text = cta_cfg_plan.get("text", "戳左下方小黄车查看上身搭配")
+        cta_png = os.path.join(self.work_dir, "cta_badge.png") if (text_on and cta_enabled) else ""
+        if cta_png:
             generate_cta_badge(cta_text, cta_png)
 
-        # 3.5 顶部平台标识条（2026-10-24 新增，常驻水印区）
+        # 3.4 V3.8 极简左侧常驻身材尺码角标（仅在导演传入真实核实数据时启用）
+        badge_cfg = pkg_cfg.get("model_size_badge") if isinstance(pkg_cfg.get("model_size_badge"), dict) else {}
+        badge_png = ""
+        badge_box = {"x": 36, "y": 560, "w": 0, "h": 0, "lines": []}
+        if text_on and badge_cfg.get("enabled") and badge_cfg.get("lines"):
+            _b_path = os.path.join(self.work_dir, "model_size_badge.png")
+            try:
+                badge_png, bw, bh = generate_model_size_badge(badge_cfg["lines"], _b_path, cfg=badge_cfg)
+                badge_box = {
+                    "x": int(badge_cfg.get("x", 36) or 36),
+                    "y": int(badge_cfg.get("y", 560) or 560),
+                    "w": bw,
+                    "h": bh,
+                    "lines": list(badge_cfg["lines"]),
+                }
+                print(f"[ASSEMBLER] 极简身材尺码角标: {badge_box['lines']} @ ({badge_box['x']},{badge_box['y']}) {bw}x{bh}")
+            except Exception as e:
+                print(f"[WARN] 身材尺码角标生成失败（跳过）: {e}")
+                badge_png = ""
+
+        # 3.5 顶部平台标识条（2026-10-24 新增；V3.8 clean_highlight / live_minimal 默认克制关闭）
         bar_c = self.constraints.get("platform_bar", {}) or {}
+        bar_suppressed_by_pkg = (pkg_cfg.get("platform_bar_enabled") is False)
         bar_png = ""
         shop_name = ""
         account = ""
-        if bar_c.get("enabled", True) and text_on:
+        if bar_c.get("enabled", True) and text_on and not bar_suppressed_by_pkg:
             brand = plan.get("brand", {}) or {}
             shop_name = bar_c.get("shop_name") or brand.get("title_en") or ""
             account = bar_c.get("account") or (
@@ -1163,6 +1201,8 @@ class VideoAssembler:
                 except Exception as e:
                     print(f"[WARN] 平台标识条生成失败（不阻断）: {e}")
                     bar_png = ""
+        elif bar_suppressed_by_pkg and text_on:
+            print(f"[ASSEMBLER] 顶部平台标识条已按包装模式 ({pkg_cfg.get('mode')}) 克制关闭")
 
         # 3.6 挂角利益点贴纸（按分镟时序出现/消失）
         sticker_c = self.constraints.get("video_sticker", {}) or {}
@@ -1305,6 +1345,19 @@ class VideoAssembler:
             fc.append(f"[{cur_v}][bar{in_idx}]overlay=0:0:alpha=premultiplied[{nxt}]")
             cur_v = nxt
 
+        # V3.8 极简左侧常驻身材尺码角标
+        if badge_png:
+            in_idx += 1
+            rel = os.path.basename(badge_png)
+            inputs += ["-loop", "1", "-framerate", str(FPS),
+                       "-t", f"{total_dur:.2f}", "-i", rel]
+            fc.append(f"[{in_idx}:v]format=rgba[bdg{in_idx}]")
+            nxt = f"vbdg{in_idx}"
+            fc.append(
+                f"[{cur_v}][bdg{in_idx}]overlay={badge_box['x']}:{badge_box['y']}:alpha=straight[{nxt}]"
+            )
+            cur_v = nxt
+
         # Hook 卡片（0~2.5s；plain 模式不叠）
         if hook_png:
             in_idx += 1
@@ -1384,14 +1437,32 @@ class VideoAssembler:
             })
         overlay_meta = {
             "render_profile": render_profile,
+            "packaging_mode": pkg_cfg.get("mode", "standard"),
             "text_layers_enabled": text_on,
+            "subtitles": {
+                "margin_v": sub_margin_v,
+                "font_size": sub_font_size,
+                "max_highlights_per_line": sub_max_hl,
+            },
             "platform_bar": {
                 "applied": bool(bar_png),
+                "suppressed_by_packaging": bool(bar_suppressed_by_pkg),
                 "height": int(bar_c.get("height", 88) or 88) if bar_png else 0,
                 "top": int(bar_c.get("top", 0) or 0),
                 "shop_name": shop_name if bar_png else "",
                 "account": account if bar_png else "",
-            } if bar_png else {"applied": False},
+            } if bar_png else {
+                "applied": False,
+                "suppressed_by_packaging": bool(bar_suppressed_by_pkg),
+            },
+            "model_size_badge": {
+                "applied": bool(badge_png),
+                "x": badge_box["x"],
+                "y": badge_box["y"],
+                "w": badge_box["w"],
+                "h": badge_box["h"],
+                "lines": badge_box["lines"],
+            } if badge_png else {"applied": False},
             "hook_card": {
                 "applied": bool(hook_png),
                 "x": (OUT_W - int(hook_c.get("width", 720) or 720)) // 2,
