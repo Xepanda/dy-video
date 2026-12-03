@@ -124,6 +124,120 @@ def _probe_volume_db(video_path: str, t0: float, t1: float) -> Optional[float]:
     return None
 
 
+def diagnose_final_asr_price_hits(
+    segs: List[Dict[str, Any]],
+    p_hits: List[Dict[str, Any]],
+    *,
+    ass_text: str = "",
+    work_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """V3.9 成片 ASR 价格命中精准诊断：按字符 span 精确反查时间段与分镜 ID，并识别疑似 1.15x 变速裸数字幻觉。"""
+    if not p_hits:
+        return []
+    timeline: Dict[str, Any] = {}
+    clips_by_id: Dict[str, Dict[str, Any]] = {}
+    if work_dir:
+        tl_path = os.path.join(work_dir, "timeline.json")
+        if os.path.isfile(tl_path):
+            try:
+                with open(tl_path, "r", encoding="utf-8") as f:
+                    raw_tl = json.load(f)
+                if isinstance(raw_tl, dict):
+                    timeline = raw_tl
+            except Exception:
+                timeline = {}
+        plan_path = os.path.join(work_dir, "validated_plan.json")
+        if os.path.isfile(plan_path):
+            try:
+                with open(plan_path, "r", encoding="utf-8") as f:
+                    plan = json.load(f) or {}
+                if isinstance(plan, dict):
+                    for c in (plan.get("clips") or []):
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("id") or c.get("candidate_id") or "")
+                        if cid:
+                            clips_by_id[cid] = c
+            except Exception:
+                clips_by_id = {}
+
+    # 预构建每条 ASR segment 在 final_text 中的精确字符偏移区间，避免重复数字误定位到第一句
+    seg_offsets: List[Tuple[int, int, Dict[str, Any]]] = []
+    cursor = 0
+    for s in (segs or []):
+        if not isinstance(s, dict):
+            continue
+        txt = str(s.get("text") or "")
+        seg_offsets.append((cursor, cursor + len(txt), s))
+        cursor += len(txt)
+
+    norm_ass = _normalize_text(ass_text)
+    diagnostics: List[Dict[str, Any]] = []
+    for h in p_hits:
+        if not isinstance(h, dict):
+            continue
+        tok = str(h.get("text") or h.get("match") or "").strip()
+        rule = str(h.get("rule") or "")
+        span = h.get("span")
+        matched_segs: List[Dict[str, Any]] = []
+        if (
+            isinstance(span, (list, tuple))
+            and len(span) == 2
+            and isinstance(span[0], int)
+            and isinstance(span[1], int)
+            and seg_offsets
+        ):
+            s0, s1 = span[0], span[1]
+            for c0, c1, seg_obj in seg_offsets:
+                if c1 > s0 and c0 < s1:
+                    matched_segs.append(seg_obj)
+        if not matched_segs and tok:
+            for _, _, seg_obj in seg_offsets:
+                if tok in str(seg_obj.get("text") or ""):
+                    matched_segs.append(seg_obj)
+                    break
+
+        t0 = float(matched_segs[0].get("start") or 0.0) if matched_segs else None
+        t1 = float(matched_segs[-1].get("end") or t0 or 0.0) if matched_segs else None
+        hit_clip_id = None
+        source_clip_text = ""
+        if t0 is not None and timeline:
+            mid = (t0 + (t1 if t1 is not None else t0)) / 2.0
+            for cid, info in timeline.items():
+                if not isinstance(info, dict):
+                    continue
+                cs = float(info.get("start") or 0.0)
+                cd = float(info.get("dur") or 0.0)
+                if cs <= mid <= cs + cd + 0.2:
+                    hit_clip_id = cid
+                    c_obj = clips_by_id.get(cid) or {}
+                    source_clip_text = str(c_obj.get("full_text") or c_obj.get("text") or "")
+                    break
+        norm_tok = _normalize_text(tok)
+        in_ass = bool(norm_tok and norm_ass and norm_tok in norm_ass)
+        in_source = bool(norm_tok and source_clip_text and norm_tok in _normalize_text(source_clip_text))
+        suspected_hallucination = (
+            rule == "R1_digit_sequence"
+            and bool(norm_ass)
+            and not in_ass
+            and not in_source
+        )
+        seg_text_joined = "".join(str(s.get("text") or "") for s in matched_segs)
+        diagnostics.append(
+            {
+                "token": tok,
+                "rule": rule,
+                "final_time_window": [round(t0, 2), round(t1, 2)] if t0 is not None and t1 is not None else None,
+                "asr_segment_text": seg_text_joined[:80],
+                "clip_id": hit_clip_id,
+                "source_clip_text": source_clip_text[:80],
+                "in_burned_ass": in_ass,
+                "suspected_asr_hallucination": suspected_hallucination,
+            }
+        )
+    return diagnostics
+
+
 # ---------------------------------------------------------------- 主入口
 
 def verify_final_video_asr(
@@ -241,15 +355,36 @@ def verify_final_video_asr(
          + (f": {', '.join(h['word'] for h in v_hits[:5])}" if v_hits else ""),
          measured=len(v_hits), threshold=0)
 
-    # ---- V3 语音价格零残留（决策 3 音频通道延伸）----
+    # ---- V3 语音价格零残留（决策 3 音频通道延伸 + V3.9 变速裸数字幻觉定位诊断）----
     from src.tools.detect_price import find_price_matches
+    _ass_text_for_v3 = ""
+    if ass_path and os.path.exists(ass_path):
+        _ass_text_for_v3 = "".join(e["text"] for e in _read_ass_texts(ass_path))
     p_hits = find_price_matches(final_text)
+    v3_diag = diagnose_final_asr_price_hits(
+        segs or [], p_hits, ass_text=_ass_text_for_v3, work_dir=work_dir
+    )
+    v3_hint = ""
+    if v3_diag:
+        d0 = v3_diag[0]
+        parts_h = []
+        if d0.get("suspected_asr_hallucination"):
+            parts_h.append("疑似1.15x变速ASR裸数字幻觉(原字幕不含)")
+        if d0.get("final_time_window"):
+            parts_h.append(f"@{d0['final_time_window'][0]}s~{d0['final_time_window'][1]}s")
+        if d0.get("clip_id"):
+            parts_h.append(f"分镜={d0['clip_id']}")
+        if parts_h:
+            v3_hint = "（" + " ".join(parts_h) + "）"
     _add("V3", "语音价格零残留（决策3）",
          "PASS" if not p_hits else "BLOCK",
          f"成片原声检出 {len(p_hits)} 处价格表达"
          + (f": {[h.get('match', h.get('text', '')) for h in p_hits[:3]]}"
-            if p_hits else ""),
+            if p_hits else "")
+         + v3_hint,
          measured=len(p_hits), threshold=0)
+    if v3_diag:
+        checks[-1]["diagnostics"] = v3_diag
 
     # ---- V1 字幕-原声一致性 ----
     if ass_path and os.path.exists(ass_path):

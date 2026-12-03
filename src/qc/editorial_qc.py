@@ -25,6 +25,71 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
+CLOSING_DECISION_CUES = (
+    "码", "斤", "身高", "体重", "小个子", "高个子", "黄黑皮", "显白",
+    "颜色", "黑色", "白色", "棕色", "卡其", "燕麦", "闭眼入", "定制",
+    "周期", "内搭", "外穿", "单穿", "叠穿", "通勤", "百搭", "冲", "推荐",
+)
+
+
+def evaluate_pacing_breathing(
+    clips: List[Dict[str, Any]],
+    sub_repls: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """V3.8/V3.9 哑铃式呼吸节奏 + 决策推手收束审计（供 validate-plan 前置预检与 EditorialQc 共享）。"""
+    clip_durs = [
+        float(c.get("output_dur") or c.get("dur") or 0.0)
+        for c in (clips or [])
+        if float(c.get("output_dur") or c.get("dur") or 0.0) > 0
+    ]
+    if len(clip_durs) < 3:
+        return None
+    mean_d = sum(clip_durs) / len(clip_durs)
+    var_d = sum((d - mean_d) ** 2 for d in clip_durs) / len(clip_durs)
+    sigma_d = var_d ** 0.5
+    max_d = max(clip_durs)
+    min_d = max(0.1, min(clip_durs))
+    ratio_d = max_d / min_d
+    last_text = str((clips[-1].get("text") or clips[-1].get("full_text") or "")).strip()
+    for wrong_tok, fixed_tok in (sub_repls or {}).items():
+        if wrong_tok and wrong_tok in last_text:
+            last_text = last_text.replace(str(wrong_tok), str(fixed_tok or ""))
+    has_closing_cue = any(cue in last_text for cue in CLOSING_DECISION_CUES)
+    breathing_warns: List[str] = []
+    if len(clip_durs) >= 5 and sigma_d < 1.0 and ratio_d < 1.8:
+        breathing_warns.append(
+            f"分镜时长偏均质平铺 (σ={sigma_d:.2f}s, 极差比={ratio_d:.2f})，建议强化「快切+核心深讲长镜」呼吸感"
+        )
+    if not has_closing_cue and len(last_text) >= 6:
+        breathing_warns.append(
+            "尾段缺少明确决策收口线索（尺码体重/肤色人群/选色/场景建议），建议优化收束镜"
+        )
+    metrics = {
+        "clip_count": len(clip_durs),
+        "duration_sigma": round(sigma_d, 2),
+        "duration_ratio": round(ratio_d, 2),
+        "max_clip_sec": round(max_d, 2),
+        "has_closing_cue": has_closing_cue,
+    }
+    if breathing_warns:
+        return {
+            "gate": "PacingBreathingGate",
+            "status": "WARN",
+            "detail": "；".join(breathing_warns),
+            "metrics": metrics,
+        }
+    closing_desc = "且尾段具备决策收口线索" if has_closing_cue else "（尾段过短略过收口词判定）"
+    return {
+        "gate": "PacingBreathingGate",
+        "status": "AUTOMATED_PASS",
+        "detail": (
+            f"长短镜呼吸张力良好 (σ={sigma_d:.2f}s, 极差比={ratio_d:.2f}, "
+            f"最长核心镜={max_d:.1f}s) {closing_desc}"
+        ),
+        "metrics": metrics,
+    }
+
+
 class EditorialQcAuditor:
     """电商短视频内容层质量门禁审计器。"""
 
@@ -230,70 +295,12 @@ class EditorialQcAuditor:
                     "detail": "全部视听接缝审查通过，无跳变",
                 })
 
-        # 5. V3.8 Pacing Breathing & Decision Closing Gate（哑铃式呼吸节奏 + 决策推手收束审计，WARN 级）
-        clip_durs = [
-            float(c.get("output_dur") or c.get("dur") or 0.0)
-            for c in clips
-            if float(c.get("output_dur") or c.get("dur") or 0.0) > 0
-        ]
-        if len(clip_durs) >= 3:
-            mean_d = sum(clip_durs) / len(clip_durs)
-            var_d = sum((d - mean_d) ** 2 for d in clip_durs) / len(clip_durs)
-            sigma_d = var_d ** 0.5
-            max_d = max(clip_durs)
-            min_d = max(0.1, min(clip_durs))
-            ratio_d = max_d / min_d
-            # 检查最后一段是否含实用决策收口线索（先应用 subtitle_replacements，避免误报已校对的“必演入→闭眼入”）
-            last_text = str((clips[-1].get("text") or clips[-1].get("full_text") or "")).strip()
-            for wrong_tok, fixed_tok in (sub_repls or {}).items():
-                if wrong_tok and wrong_tok in last_text:
-                    last_text = last_text.replace(str(wrong_tok), str(fixed_tok or ""))
-            closing_cues = (
-                "码", "斤", "身高", "体重", "小个子", "高个子", "黄黑皮", "显白",
-                "颜色", "黑色", "白色", "棕色", "卡其", "燕麦", "闭眼入", "定制",
-                "周期", "内搭", "外穿", "单穿", "叠穿", "通勤", "百搭", "冲", "推荐",
-            )
-            has_closing_cue = any(cue in last_text for cue in closing_cues)
-            breathing_warns = []
-            if len(clip_durs) >= 5 and sigma_d < 1.0 and ratio_d < 1.8:
-                breathing_warns.append(
-                    f"分镜时长偏均质平铺 (σ={sigma_d:.2f}s, 极差比={ratio_d:.2f})，建议强化「快切+核心深讲长镜」呼吸感"
-                )
-            if not has_closing_cue and len(last_text) >= 6:
-                breathing_warns.append(
-                    "尾段缺少明确决策收口线索（尺码体重/肤色人群/选色/场景建议），建议优化收束镜"
-                )
-            if breathing_warns:
-                checks.append({
-                    "gate": "PacingBreathingGate",
-                    "status": "WARN",
-                    "detail": "；".join(breathing_warns),
-                    "metrics": {
-                        "clip_count": len(clip_durs),
-                        "duration_sigma": round(sigma_d, 2),
-                        "duration_ratio": round(ratio_d, 2),
-                        "max_clip_sec": round(max_d, 2),
-                        "has_closing_cue": has_closing_cue,
-                    },
-                })
+        # 5. V3.8/V3.9 Pacing Breathing & Decision Closing Gate（哑铃式呼吸节奏 + 决策推手收束审计，WARN 级）
+        pacing_res = evaluate_pacing_breathing(clips, sub_repls=sub_repls)
+        if pacing_res:
+            checks.append(pacing_res)
+            if pacing_res.get("status") == "WARN":
                 warn_count += 1
-            else:
-                closing_desc = "且尾段具备决策收口线索" if has_closing_cue else "（尾段过短略过收口词判定）"
-                checks.append({
-                    "gate": "PacingBreathingGate",
-                    "status": "AUTOMATED_PASS",
-                    "detail": (
-                        f"长短镜呼吸张力良好 (σ={sigma_d:.2f}s, 极差比={ratio_d:.2f}, "
-                        f"最长核心镜={max_d:.1f}s) {closing_desc}"
-                    ),
-                    "metrics": {
-                        "clip_count": len(clip_durs),
-                        "duration_sigma": round(sigma_d, 2),
-                        "duration_ratio": round(ratio_d, 2),
-                        "max_clip_sec": round(max_d, 2),
-                        "has_closing_cue": has_closing_cue,
-                    },
-                })
 
         # 总结
         passed = (block_count == 0)

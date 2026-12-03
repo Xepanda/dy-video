@@ -43,7 +43,8 @@ def _validate_factual_text(
         violations.append(f"{label} 命中违规极限词: '{text}' -> {[m.get('word') for m in block_v]}")
     for tok in factual_tokens:
         if tok and tok in text and tok not in evidence_corpus:
-            violations.append(f"{label} 包含未经商品档案或台词证实的成分/材质宣称 '{tok}': '{text}'")
+            hint = "（若档案未字面写明 100%，建议改用「全羊毛/纯羊毛」等口播原词）" if tok == "100%" else ""
+            violations.append(f"{label} 包含未经商品档案或台词证实的成分/材质宣称 '{tok}': '{text}'{hint}")
 
 
 def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
@@ -349,6 +350,11 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
 
     mitigation_mode = str(proposal.get("violation_mitigation_mode") or "strict_block").strip().lower()
     constraints = _load_constraints()
+    try:
+        from src.tools.feature_flags import apply as apply_feature_flags
+        constraints = apply_feature_flags(constraints, spec)
+    except Exception:
+        pass
     max_cut_adjust_ms = int((constraints.get("vision_v33") or {}).get("max_cut_adjust_ms", DEFAULT_MAX_CUT_ADJUST_MS))
 
     # 2. 验证候选 ID 白名单、合规性、时间边界与切点微调
@@ -707,10 +713,9 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         "audited_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     audit_path = os.path.join(work_dir, "plan_audit.json")
-    with open(audit_path, "w", encoding="utf-8") as f:
-        json.dump(audit_report, f, ensure_ascii=False, indent=2)
-
     if violations:
+        with open(audit_path, "w", encoding="utf-8") as f:
+            json.dump(audit_report, f, ensure_ascii=False, indent=2)
         _write_run_state(work_dir, "PLAN_REJECTED", "validate_plan", 0.55, f"提案未通过审计: {'; '.join(violations)}")
         _log_event(work_dir, "PLAN_VALIDATION_FAILED", "Agent 提案被约束网关拦截", audit_report)
         raise ValueError("提案未通过质量与安全门禁:\n" + "\n".join(f"- {v}" for v in violations))
@@ -735,6 +740,52 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         spec_data=spec,
         constraints=constraints,
     )
+
+    # 5.5 V3.9 门禁左移：在进入 FFmpeg 渲染前即校验「面料占比 ≤25%」（与 qc_auditor 严格同口径）与「哑铃节奏/收束」
+    compiled_clips_pre = compiled_plan.get("clips") or []
+    _fab_total_s = sum(float(c.get("dur", 0) or 0) for c in compiled_clips_pre)
+    _fab_clips = [c for c in compiled_clips_pre if str(c.get("category", "")).startswith("fabric")]
+    _fab_dur_s = sum(float(c.get("dur", 0) or 0) for c in _fab_clips)
+    _fab_ratio = (_fab_dur_s / _fab_total_s) if _fab_total_s > 0 else 0.0
+    audit_report["fabric_ratio"] = round(_fab_ratio, 4)
+    _fab_mode = "strict"
+    try:
+        from src.tools.feature_flags import features_of
+        _fab_mode = str((features_of(constraints).get("values") or {}).get("fabric_ratio", "strict"))
+    except Exception:
+        _fab_mode = "strict"
+    if _fab_total_s > 0 and _fab_ratio > 0.25:
+        _excess_s = max(0.5, _fab_dur_s - _fab_total_s * 0.25)
+        _fab_ids = [str(c.get("id") or c.get("candidate_id")) for c in _fab_clips]
+        _fab_msg = (
+            f"参数类（面料/做工）分镜时长占比超标 ({_fab_dur_s:.1f}s / {_fab_total_s:.1f}s = "
+            f"{_fab_ratio * 100:.1f}% > 25% 红线，涉及 {_fab_ids})；"
+            f"请减少约 {_excess_s:.1f}s 面料镜或替换为版型/上身/搭配镜后再提交"
+        )
+        if _fab_mode == "strict":
+            violations.append(_fab_msg)
+            audit_report["audit_status"] = "REJECTED"
+            audit_report["passed"] = False
+            audit_report["violations"] = violations
+            with open(audit_path, "w", encoding="utf-8") as f:
+                json.dump(audit_report, f, ensure_ascii=False, indent=2)
+            _write_run_state(work_dir, "PLAN_REJECTED", "validate_plan", 0.55, f"提案未通过审计: {'; '.join(violations)}")
+            _log_event(work_dir, "PLAN_VALIDATION_FAILED", "Agent 提案被门禁左移拦截（面料占比超标）", audit_report)
+            raise ValueError("提案未通过质量与安全门禁:\n" + "\n".join(f"- {v}" for v in violations))
+        warnings.append(_fab_msg)
+
+    try:
+        from src.qc.editorial_qc import evaluate_pacing_breathing
+        _pacing_preview = evaluate_pacing_breathing(compiled_clips_pre, sub_repls=_sub_repls_eff)
+        if _pacing_preview:
+            audit_report["pacing_preview"] = _pacing_preview
+            if _pacing_preview.get("status") == "WARN":
+                warnings.append(f"[PacingBreathingGate 预检] {_pacing_preview.get('detail')}")
+    except Exception:
+        pass
+    audit_report["warnings"] = warnings
+    with open(audit_path, "w", encoding="utf-8") as f:
+        json.dump(audit_report, f, ensure_ascii=False, indent=2)
     if selected_cover:
         compiled_plan["selected_cover"] = selected_cover
         compiled_plan["cover"] = selected_cover

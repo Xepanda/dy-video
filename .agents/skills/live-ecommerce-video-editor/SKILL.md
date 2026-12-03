@@ -3,7 +3,7 @@ name: live-ecommerce-video-editor
 description: Autonomously direct and produce short e-commerce product videos from livestream footage and verified product specs using evidence-based SKU matching, visual Contact Sheets, coherent narrative selection, precise timestamp cuts, FFmpeg rendering, seam review Critic Loop, and strict technical/editorial QC; use when directed by task handoff.
 ---
 
-# Live E-Commerce Video Editor — V3.8 Agent-First Visual Director Skill
+# Live E-Commerce Video Editor — V3.9 Agent-First Visual Director Skill
 
 ## Core Architecture Principle: AI Agent Leads, Scripts Are Atomic Tools
 
@@ -20,31 +20,37 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
 
 ---
 
-## Universal V3.8 Agent-First Execution Pipeline
+## Universal V3.9 Agent-First Execution Pipeline
 
-### 0. Phase A: Pre-Flight Ledger Check & Wireless Phone Material Intake (When Pulling from Phone)
-1. **Check Historical Excel Ledger** (deduplicate daily product choices):
+### 0. Phase A: Pre-Flight Quota/Queue Check, Ledger Dedup & Wireless Phone Intake (When Pulling from Phone)
+1. **Check Daily Quota & Carry-Over Queue FIRST** (V3.9 — prevents exceeding Douyin's per-account daily cart-video limit and prioritizes previously deferred ready-to-publish videos):
+   ```bash
+   python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2
+   ```
+   - Inspect `carryover_assigned` vs `new_production_needed`: always schedule verified carry-over videos in `workspace/publish_queue.json` first, and only collect/produce `new_production_needed` fresh SKUs!
+2. **Check Historical Excel Ledger** (deduplicate daily product choices):
    ```bash
    python -m src.cli log-excel --list
    ```
-2. **Verify Wireless ADB Health** (zero-tap check; supports Android 11+ wireless TLS without USB cable):
+3. **Verify Wireless ADB Health** (zero-tap check; supports Android 11+ wireless TLS without USB cable):
    ```bash
    python scripts/jiuyifang_collector.py --mode doctor --wireless-only
    ```
-3. **Collect In-Stock Showcase-Verified Product Footage & Link** (main-account first, flexible segments, in-editor SKU sync, dual-SHA-256 verified post-copy phone cleanup):
+4. **Collect In-Stock Showcase-Verified Product Footage & Link** (main-account first, flexible segments, Fail-Closed in-editor SKU sync, automatic `≥120MB` official direct-link PC download, dual-SHA-256 verified post-copy phone cleanup):
    ```bash
    python scripts/jiuyifang_collector.py --mode full --wireless-only \
      --product-index 0 --account-policy main_first --segments auto \
-     --output-root "workspace/YYYY-MM-DD/01_raw" --clean-phone
+     --download-mode auto --output-root "workspace/YYYY-MM-DD/01_raw" --clean-phone
    ```
-   - **Pre-Edit In-Stock & Showcase Gate (Mandatory)**: Workbench collection automatically activates BOTH **`有素材`** AND **`有库存`** filters, and synchronizes the exact target SKU inside `直播剪辑` via `搜索商品` (`[SKU-SYNC]`) so off-shelf or 1st-slot livestream SKUs never cause SKU drift. Before investing render time, confirm the SKU is in stock and linkable in cloned Douyin (`我的橱窗` / `选品车` or added via Jiuyifang mini-program).
+   - **Pre-Edit In-Stock & Fail-Closed `[SKU-SYNC]` Gate (V3.9 Mandatory)**: Workbench collection automatically activates BOTH **`有素材`** AND **`有库存`** filters. If the workbench card truncates the SKU, `[SKU-SYNC]` pre-fetches the full SKU from `product_url` (with core product-title verification fallback) and switches to the exact SKU inside `直播剪辑` via `搜索商品` — if switching fails, it aborts Fail-Closed (`SkuSyncMismatchError`) rather than silently downloading an off-SKU video.
+   - **Auto Direct-Link Bypass for Large Files (`≥120MB`)**: With `--download-mode auto` (default), clips `≥120MB` or encountering WeChat album save timeout automatically tap Jiuyifang's official `复制链接` and stream directly to PC (`ffprobe` + atomic `.part`), leaving zero temporary bytes on the phone.
    - Supports `--account-tab "<标签名>"` and `--livestream-index <N>` when the Agent chooses another account or extra livestream session.
    - **Strict SHA-256 Verified Cleanup Gate**: `--clean-phone` (and batch `--mode cleanup-phone --apply-cleanup`) removes `/sdcard/Pictures/WeiXin/<file>.mp4` **only after** verifying a readable `ffprobe`-valid local MP4, exact byte count equality, non-symlink path, and matching current phone/local SHA-256 (with zero auto-retry on destructive delete). Any mismatch or device check failure preserves the phone file. Standalone `--mode cleanup-phone` defaults to read-only preview (`--dry-run`):
      ```bash
      python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --dry-run
      python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --apply-cleanup
      ```
-4. **Optional Link-Only Intake** (when user already has local raw MP4s + Douyin product link):
+5. **Optional Link-Only Intake** (when user already has local raw MP4s + Douyin product link):
    ```bash
    python -m src.cli fetch-product --url "<douyin_product_url>" --project "<project_root>" --spec-out "<job_spec.json>"
    ```
@@ -62,9 +68,9 @@ python -m src.cli analyze --run "<work_dir>"
 ```
 - Runs Faster-Whisper ASR, pause/scene cut detection, 3-point frame extraction, cover candidate extraction, and `HybridGarmentVisionBackend`.
 - Freezes `analysis/candidates.json` (`candidate_pool_hash`) and builds:
-  - `analysis/director_brief.md` (with Section 0 auto-injected from `contracts/competitor_playbooks.yaml`)
+  - `analysis/director_brief.md` (with Section 0 auto-injected from `contracts/competitor_playbooks.yaml`, explicit `valid_cover_ids` vs rejected covers, and `LOW_ON_TOPIC_COVERAGE` early-exit alert when deduplicated on-SKU speech `<38s`)
   - `analysis/storyboards/sheet_01.jpg ...` (4×4 annotated Contact Sheets)
-  - `analysis/storyboards/cover_sheet.jpg` (all cover candidates side-by-side)
+  - `analysis/storyboards/cover_sheet.jpg` (all cover candidates side-by-side with green `[PASS]` / red `[FAIL]` gate badges — **only select green `[PASS]` cover IDs!**)
 
 ### 3. Visual Directorial Decision & Mandatory ASR Subtitle Audit (V3.8)
 - **Read** `<work_dir>/analysis/director_brief.md` (including Section 0 competitor benchmarks & auto-matched style preset: `lcut_atmosphere_highlight`, `live_hardcut_multicolor_proof`, `trust_proof_three_stage`, or `high_energy_styling_fastcut`).
@@ -120,7 +126,7 @@ python -m src.cli analyze --run "<work_dir>"
 ```bash
 python -m src.cli validate-plan --run "<work_dir>" --proposal "<work_dir>/decisions/sequence_proposal.json"
 ```
-- Audits `candidate_pool_hash`, source allowlist, `visual_overrides`, `cut_adjust_ms` (±500ms), factual sticker claims, **unproofread ASR typos & off-product fillers (BLOCK)**, dangling sentence endings, playback speed (`1.15x`), duration bounds (`45–65s`), and cover framing gate.
+- Audits `candidate_pool_hash`, source allowlist, `visual_overrides`, `cut_adjust_ms` (±500ms), factual sticker/replacement claims (do NOT write literal `100%` in `subtitle_replacements` unless verified in spec — use `全羊毛/纯羊毛`), **unproofread ASR typos & off-product fillers (BLOCK)**, dangling sentence endings, playback speed (`1.15x`), duration bounds (`45–65s`), cover framing gate, **shift-left `fabric_ratio ≤ 25%` (BLOCK before FFmpeg render)**, and **`PacingBreathingGate` preview (WARN before render)**.
 
 ### 5. Phase `render`: Physical Assembly
 ```bash
@@ -153,11 +159,13 @@ python -m src.cli log-excel --run "<work_dir>" \
 - Copy verified `final.mp4`, `cover.jpg`, and `copywriting.md` into `workspace/YYYY-MM-DD/03_publish/` so the user only picks publish-ready files from one flat folder.
 - Append the delivered record into `workspace/daily_production_ledger.xlsx` via `log-excel`.
 
-### 9. Phase `schedule-publish`: Cloned Douyin (`User 999`) Next-Day Staggered Scheduled Publishing (V3.7)
-When daily production targets **next-day scheduled publishing** (default 3 videos/day in MIUI Dual App cloned Douyin `--user 999` at non-top-of-hour Beijing slots **`11:45`**, **`17:35`**, **`20:20`**):
-1. **Plan next-day slots** (verifies Douyin's `>= +2h` and `<= 14d` window):
+### 9. Phase `schedule-publish`: Cloned Douyin (`User 999`) Next-Day Staggered Scheduled Publishing (V3.9)
+When daily production targets **next-day scheduled publishing** in MIUI Dual App cloned Douyin (`--user 999`):
+- **Respect Daily Cart-Video Quota**: Before scheduling, run `--action queue-plan --daily-quota <2|3>` (for 2/day quota accounts, default slots are **`11:45`** + **`20:20`** Beijing time; for 3/day accounts, **`11:45`**, **`17:35`**, **`20:20`**).
+- **Wireless ADB Keep-Alive & Safe Screenshots**: All `douyin_scheduled_publisher.py` actions auto-reconnect wireless ADB (`adb connect` + mDNS rediscovery). **NEVER use Windows PowerShell `adb exec-out screencap -p > out.png`** (PowerShell writes UTF-16LE and corrupts PNGs) — always use `--action screencap --out-png <path>` or `--action dump-xml --out-xml <path>`.
+1. **Plan quota & carry-over slots** (verifies Douyin's `>= +2h` and `<= 14d` window):
    ```bash
-   python scripts/douyin_scheduled_publisher.py --plan-slots 3
+   python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2
    ```
 2. **Push delivered video & 3:4 cover to phone** (Android 13 MediaStore `scan_file` immediate refresh):
    ```bash
@@ -166,22 +174,23 @@ When daily production targets **next-day scheduled publishing** (default 3 video
    ```
 3. **Configure Post in Cloned Douyin (`--user 999`)**:
    - Launch cloned Douyin (`--action launch`), select the pushed `.mp4`, and apply the custom `3:4` cover (`编辑封面 → + 相册 → 保存`, visually verify zero crop).
-   - **Exact SKU Small-Yellow-Cart Anchor (Fail-Closed)**: Open `添加标签 → 商品 → 我的橱窗 / 选品车`, match the exact SKU via `find_exact_sku_node_in_xml` (strict boundary matching — **NEVER attach a different/approximate SKU**; if unavailable, abort or save to drafts and report).
-   - **Douyin Native `AI 润色` + 4–5 Hot `#话题`**: Enter a factual seed title + `>= 10`-character seed description (so `AI 润色` activates), tap `AI 润色`, append 4–5 high-heat relevant `#话题` (e.g., `#秋冬穿搭`, category tags), and audit via `audit_publish_copy_compliance` + visual screenshot check (zero price digits, zero prohibited superlatives, zero IME typos).
-4. **Lock Staggered Schedule Time & Submit**:
-   - Open `高级设置 → 定时发布` and dial the wheel via RapidOCR triple-row feedback loop:
+   - **Exact SKU Small-Yellow-Cart Anchor + Quota Fail-Closed**: Open `添加标签 → 商品`. Immediately check for Douyin's daily cart-video quota modal (`--action check-quota` -> exit code `3` / `QUOTA_EXCEEDED`). If hit, **NEVER publish without the cart anchor** — abort and defer the video into `workspace/publish_queue.json` via `--action queue-defer --sku-id <SKU> --video <mp4> --cover <jpg>` for next-day priority scheduling! Otherwise match the exact SKU via `find_exact_sku_node_in_xml` (strict boundary matching).
+   - **Zero-Typo Short Title (`AI小应帮写标题`)**: On the product short-title page, prefer `--action ai-short-title` (invokes Douyin's built-in `AI小应帮写标题`, waits for streaming completion, runs `audit_publish_copy_compliance`, and taps `采纳`) instead of blind Sogou pinyin input.
+   - **Douyin Native `AI 润色` + End-Anchored `#话题` + Safe Back**: Enter a factual seed title + `>= 10`-character seed description, tap `AI 润色`, then use `--action append-hashtags --hashtag-count 4` (sends `KEYCODE_MOVE_END (123)` before every chip tap so hashtags always append at the end, and dismisses the keyboard with `KEYCODE_BACK (4)` instead of top-left coordinates). Audit via `audit_publish_copy_compliance` + visual screenshot check.
+4. **Lock Staggered Schedule Time (Scroll-Inertia-Safe) & Submit**:
+   - After scrolling to the bottom of `高级设置`, use `--action open-and-dial-picker` (waits `1.8s` for bottom-sheet scroll inertia to settle, taps `定时发布`, verifies `发布时间（北京时区）` appears, then runs RapidOCR triple-row closed-loop wheel dialing):
      ```bash
      python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> \
-       --action dial-picker --schedule-date tomorrow --schedule-time <11:45|17:35|20:20> \
-       --out-png <sku>_scheduled_ready.png
+       --action open-and-dial-picker --schedule-date tomorrow --schedule-time <11:45|17:35|20:20> \
+       --out-png workspace/YYYY-MM-DD/04_logs/douyin_schedule/<sku>_scheduled_ready.png
      ```
-   - **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before tapping submit.
+   - **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before tapping submit. If the video came from `publish_queue.json`, run `--action queue-mark-scheduled --sku-id <SKU> --scheduled-datetime "<YYYY-MM-DD HH:MM>"`.
 5. **Post-Upload Verification & Isolated Batch Phone Cleanup**:
    - Record the unique `batch_id` returned by each `push-media` call. After confirming that video has finished uploading to cloned Douyin, clean **only** its staged video and cover (never `rm -rf` the folder):
      ```bash
      python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media --batch-id <BATCH_ID>
      ```
-   - Capture the `我 → 作品` profile screenshot confirming all scheduled videos show `定时发布中`.
+   - Capture the `我 → 作品` profile screenshot via `--action screencap` confirming all scheduled videos show `定时发布中`.
 
 ---
 
