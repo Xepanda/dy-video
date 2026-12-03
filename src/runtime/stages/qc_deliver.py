@@ -94,6 +94,11 @@ def stage_qc(run_arg: str) -> Dict[str, Any]:
     _log_event(work_dir, "QC_START", "开始双层质检")
 
     constraints = _load_constraints()
+    try:
+        from src.tools.feature_flags import apply as apply_feature_flags
+        constraints = apply_feature_flags(constraints, spec)
+    except Exception:
+        pass
     qc_auditor_cls = resolve_dep("QcAuditor", QcAuditor)
     ed_auditor_cls = resolve_dep("EditorialQcAuditor", EditorialQcAuditor)
     cont_auditor_cls = resolve_dep("ContinuityAuditor", ContinuityAuditor)

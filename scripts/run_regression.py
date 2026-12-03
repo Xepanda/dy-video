@@ -85,6 +85,7 @@ UNIT_TESTS = [
     "tests/test_douyin_scheduled_publisher.py",
     "tests/test_phone_cleanup_safety.py",
     "tests/test_v38_benchmark_workflow.py",
+    "tests/test_v39_reliability_and_shift_left.py",
 ]
 
 PYTHON = sys.executable

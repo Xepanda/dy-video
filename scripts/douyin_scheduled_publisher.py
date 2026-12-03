@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import json
 import os
@@ -39,11 +40,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.tools.adb_transport import run_adb_with_reconnect
 
 try:
     from zoneinfo import ZoneInfo
@@ -72,8 +80,28 @@ def _batch_media_paths(batch_id: str) -> Tuple[str, str]:
 # - 17:35：承接 18:00-19:30 下班通勤与饭前逛女装高峰
 # - 20:20：承接 20:30-22:30 晚间女装全天最高成交窗口
 RECOMMENDED_STAGGERED_SLOTS: Tuple[str, ...] = ("11:45", "17:35", "20:20")
+# 账号处于每日 2 条挂车视频限额时，优先取午休 + 晚间成交双主峰
+RECOMMENDED_STAGGERED_SLOTS_2: Tuple[str, ...] = ("11:45", "20:20")
+DEFAULT_PUBLISH_QUEUE_PATH = "workspace/publish_queue.json"
+
+# 抖音购物车视频每日数量限额弹窗特征词（命中立即 Fail-Closed 中止挂车发布，禁止裸发）
+QUOTA_LIMIT_KEYWORDS: Tuple[str, ...] = (
+    "购物车视频数量已经达到限额",
+    "可发布的购物车视频数量已经达到限额",
+    "明日再尝试添加商品",
+    "请明日再尝试添加商品到视频中",
+)
+
+
+class QuotaLimitExceededError(RuntimeError):
+    """抖音当日可发布的购物车视频数量已达平台硬限额（需延期至次日优先补排）。"""
+
 
 # 合规校验：润色后正文禁止出现价格数字或典型广告法极限词
+# 注：法定纺织品成分标注（如 100%绵羊毛/桑蚕丝/纯棉）按 GB/T 属于客观成分，不误判为功效绝对化用语
+_LEGAL_FABRIC_100_RE = re.compile(
+    r"100%\s*(?:绵羊毛|羊毛|山羊绒|羊绒|桑蚕丝|真丝|纯棉|全棉|棉|亚麻|莫代尔|聚酯纤维|白鹅绒|白鸭绒)"
+)
 PROHIBITED_COPY_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (r"[¥￥]\s*\d+", "含人民币价格符号"),
     (r"\d+(?:\.\d+)?\s*(?:元|块|折|米)", "含明确价格/折扣表述"),
@@ -162,10 +190,15 @@ def plan_next_day_slots(
     custom_slots: Optional[Sequence[str]] = None,
     now: Optional[_dt.datetime] = None,
 ) -> List[Dict[str, str]]:
-    """生成次日（明天）错峰发布时间槽列表。"""
+    """生成次日（明天）错峰发布时间槽列表（2 条配额默认取午休+晚间黄金双峰 11:45 / 20:20）。"""
     if count <= 0:
         raise ValueError("count 必须 >= 1")
-    slots = list(custom_slots) if custom_slots else list(RECOMMENDED_STAGGERED_SLOTS)
+    if custom_slots:
+        slots = list(custom_slots)
+    elif count == 2:
+        slots = list(RECOMMENDED_STAGGERED_SLOTS_2)
+    else:
+        slots = list(RECOMMENDED_STAGGERED_SLOTS)
     if count > len(slots):
         raise ValueError(f"请求槽位数 {count} 超出预设档位数 {len(slots)}，请通过 --slots 自定义")
     bj_now = resolve_beijing_now(now)
@@ -228,14 +261,260 @@ def find_exact_sku_node_in_xml(xml_text: str, sku_id: str) -> Optional[Dict[str,
 
 
 def audit_publish_copy_compliance(title: str, desc: str) -> List[str]:
-    """对抖音发布标题与润色后正文进行合规审计（禁止价格数字与极限词）。"""
+    """对抖音发布标题与润色后正文进行合规审计（禁止价格数字与极限词；豁免法定纺织品 100% 材质成分标注）。"""
     violations: List[str] = []
     combined = f"{title or ''}\n{desc or ''}"
+    sanitized = _LEGAL_FABRIC_100_RE.sub("", combined)
     for pattern, label in PROHIBITED_COPY_PATTERNS:
-        m = re.search(pattern, combined)
+        m = re.search(pattern, sanitized)
         if m:
             violations.append(f"{label}: 命中 {m.group(0)!r}")
     return violations
+
+
+def detect_quota_limit_prompt(text_or_xml: str) -> Optional[str]:
+    """检测抖音是否弹出「今日可发布的购物车视频数量已经达到限额」硬限额拦截提示。"""
+    s = str(text_or_xml or "")
+    for kw in QUOTA_LIMIT_KEYWORDS:
+        if kw in s:
+            return kw
+    return None
+
+
+def find_ui_node_by_text(
+    xml_text: str,
+    keywords: Sequence[str],
+    *,
+    y_range: Optional[Tuple[int, int]] = None,
+    exact: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """在 uiautomator XML 树中按关键词与可选 Y 坐标区间查找首个匹配节点及中心坐标。"""
+    if not xml_text or not keywords:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
+        if not txt:
+            continue
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
+            continue
+        cx, cy = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+        if y_range and not (y_range[0] <= cy <= y_range[1]):
+            continue
+        matched = any((txt == kw if exact else kw in txt) for kw in keywords)
+        if matched:
+            return {"text": txt, "bounds": list(b), "center_xy": [cx, cy]}
+    return None
+
+
+def is_schedule_picker_open(ocr_texts: Sequence[str], xml_text: str = "") -> bool:
+    """校验「发布时间（北京时区）」定时滚轮弹窗是否已真实弹起（不误匹配高级设置页静态文案）。"""
+    joined = "\n".join(str(t or "") for t in (ocr_texts or [])) + "\n" + str(xml_text or "")
+    return ("北京时区" in joined) or ("发布时间" in joined and "确定" in joined)
+
+
+# ── V3.9 跨日结转待排期队列（publish_queue.json，带文件锁与原子 fsync 写盘）──────
+@contextlib.contextmanager
+def _queue_file_lock(queue_path: Path, timeout_sec: float = 5.0):
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = queue_path.with_name(f".{queue_path.name}.lock")
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    fd: Optional[int] = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}:{time.time()}\n".encode("ascii", errors="ignore"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            try:
+                if lock_path.exists() and (time.time() - lock_path.stat().st_mtime) > 60.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"等待队列文件锁超时 ({lock_path})")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def load_publish_queue(queue_path: Path, *, strict: bool = False) -> Dict[str, Any]:
+    if not queue_path.exists():
+        return {"schema_version": "3.9", "items": []}
+    try:
+        data = json.loads(queue_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+        if strict:
+            raise RuntimeError(f"队列文件结构非法（缺少 items 列表）: {queue_path}")
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"读取待排期队列失败（拒绝覆盖以防数据丢失）: {queue_path} -> {exc}") from exc
+    return {"schema_version": "3.9", "items": []}
+
+
+def save_publish_queue(queue_path: Path, data: Dict[str, Any]) -> None:
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(queue_path.parent),
+            prefix=f".{queue_path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(json.dumps(data, ensure_ascii=False, indent=2))
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, str(queue_path))
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def enqueue_deferred_video(
+    queue_path: Path,
+    *,
+    sku_id: str,
+    video_path: str,
+    cover_path: str,
+    copywriting_path: str = "",
+    reason: str = "QUOTA_EXCEEDED",
+    deferred_date: str = "",
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """将当日因平台挂车限额未排期的成片登记入结转队列（带排他锁与严格读取，次日优先占位）。"""
+    sku = normalize_sku_token(sku_id)
+    if not sku:
+        raise ValueError("sku_id 不能为空")
+    if not str(video_path or "").strip() or not str(cover_path or "").strip():
+        raise ValueError("video_path 与 cover_path 均不能为空")
+    bj_now = resolve_beijing_now(now)
+    with _queue_file_lock(queue_path):
+        q = load_publish_queue(queue_path, strict=True)
+        items = [it for it in q["items"] if normalize_sku_token(str(it.get("sku_id") or "")) != sku]
+        entry = {
+            "sku_id": sku,
+            "video_path": str(video_path).strip(),
+            "cover_path": str(cover_path).strip(),
+            "copywriting_path": str(copywriting_path or "").strip(),
+            "status": "QUOTA_DEFERRED",
+            "reason": str(reason or "QUOTA_EXCEEDED"),
+            "deferred_date": deferred_date or bj_now.strftime("%Y-%m-%d"),
+            "updated_at": bj_now.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        items.append(entry)
+        q["items"] = items
+        q["updated_at"] = entry["updated_at"]
+        save_publish_queue(queue_path, q)
+    return entry
+
+
+def mark_queue_item_scheduled(
+    queue_path: Path,
+    sku_id: str,
+    scheduled_datetime: str,
+    now: Optional[_dt.datetime] = None,
+) -> bool:
+    """排期成功后更新结转队列状态为 SCHEDULED（带排他锁防并发覆盖）。"""
+    sku = normalize_sku_token(sku_id)
+    bj_now = resolve_beijing_now(now)
+    with _queue_file_lock(queue_path):
+        q = load_publish_queue(queue_path, strict=True)
+        changed = False
+        for it in q["items"]:
+            if normalize_sku_token(str(it.get("sku_id") or "")) == sku:
+                it["status"] = "SCHEDULED"
+                it["scheduled_datetime"] = str(scheduled_datetime)
+                it["updated_at"] = bj_now.strftime("%Y-%m-%d %H:%M:%S")
+                changed = True
+        if changed:
+            q["updated_at"] = bj_now.strftime("%Y-%m-%d %H:%M:%S")
+            save_publish_queue(queue_path, q)
+    return changed
+
+
+def plan_daily_quota_allocation(
+    queue_path: Path,
+    *,
+    daily_quota: int = 2,
+    custom_slots: Optional[Sequence[str]] = None,
+    now: Optional[_dt.datetime] = None,
+    verify_files_exist: bool = True,
+) -> Dict[str, Any]:
+    """按账号每日挂车额度生成次日排期分配计划：扣除次日已排槽位、优先消耗结转队列，剩余再安排新采新剪。"""
+    slots = plan_next_day_slots(count=daily_quota, custom_slots=custom_slots, now=now)
+    target_date_iso = slots[0]["date_iso"] if slots else ""
+    q = load_publish_queue(queue_path, strict=False)
+    pending: List[Dict[str, Any]] = []
+    already_scheduled_for_target: List[Dict[str, Any]] = []
+    occupied_times: set = set()
+    missing_files: List[Dict[str, Any]] = []
+    for it in q["items"]:
+        st = str(it.get("status") or "").upper()
+        if st == "SCHEDULED":
+            sdt = str(it.get("scheduled_datetime") or "").strip()
+            if target_date_iso and sdt.startswith(target_date_iso):
+                already_scheduled_for_target.append(it)
+                m_hm = re.search(r"(\d{1,2}:\d{2})", sdt)
+                if m_hm:
+                    occupied_times.add(m_hm.group(1).zfill(5))
+            continue
+        if st not in ("QUOTA_DEFERRED", "READY_TO_SCHEDULE"):
+            continue
+        vp = Path(str(it.get("video_path") or ""))
+        cp = Path(str(it.get("cover_path") or ""))
+        if verify_files_exist and (not vp.is_file() or not cp.is_file()):
+            missing_files.append({"sku_id": it.get("sku_id"), "video_path": str(vp), "cover_path": str(cp)})
+            continue
+        pending.append(it)
+
+    remaining_quota = max(0, daily_quota - len(already_scheduled_for_target))
+    free_slots = [s for s in slots if s["time_hm"] not in occupied_times][:remaining_quota]
+
+    carryover_assigned: List[Dict[str, Any]] = []
+    new_slots: List[Dict[str, str]] = []
+    for idx, slot in enumerate(free_slots):
+        if idx < len(pending):
+            carryover_assigned.append({**slot, "source": "carryover_queue", "item": pending[idx]})
+        else:
+            new_slots.append(slot)
+
+    return {
+        "daily_quota": daily_quota,
+        "total_slots": len(slots),
+        "already_scheduled_count": len(already_scheduled_for_target),
+        "remaining_quota": remaining_quota,
+        "carryover_assigned": carryover_assigned,
+        "remaining_deferred_count": max(0, len(pending) - len(carryover_assigned)),
+        "new_production_needed": len(new_slots),
+        "new_production_slots": new_slots,
+        "missing_queue_files": missing_files,
+    }
 
 
 def parse_picker_ocr_boxes(
@@ -310,9 +589,34 @@ class DouyinScheduledPublisher:
             self._ocr = RapidOCR()
         return self._ocr
 
-    def adb(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        cmd = [self.adb_path, "-s", self.serial, *args]
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=check)
+    def adb(
+        self,
+        *args: str,
+        check: bool = True,
+        timeout: int = 60,
+        retry_on_disconnect: bool = True,
+    ) -> subprocess.CompletedProcess:
+        res, live_serial = run_adb_with_reconnect(
+            self.adb_path,
+            self.serial,
+            args,
+            check=check,
+            timeout=timeout,
+            retry_on_disconnect=retry_on_disconnect,
+        )
+        self.serial = live_serial
+        return res
+
+    def _resolve_local_path(self, filename: str) -> Path:
+        """兼容纯文件名（落入 debug_dir）与带目录相对/绝对路径（含 ./foo.png），并自动创建父目录。"""
+        raw = str(filename or "").strip()
+        if not raw:
+            raise ValueError("输出文件名不能为空")
+        p = Path(raw)
+        has_dir = p.is_absolute() or ("/" in raw) or ("\\" in raw) or len(p.parts) > 1
+        local = p if has_dir else (self.debug_dir / p)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        return local
 
     def tap(self, x: int, y: int, wait: float = 1.5) -> None:
         self.adb("shell", "input", "tap", str(x), str(y))
@@ -324,24 +628,160 @@ class DouyinScheduledPublisher:
         if wait > 0:
             time.sleep(wait)
 
+    def keyevent(self, keycode: int, wait: float = 0.4) -> None:
+        self.adb("shell", "input", "keyevent", str(keycode))
+        if wait > 0:
+            time.sleep(wait)
+
+    def dismiss_keyboard_safe(self, wait: float = 0.8) -> None:
+        """统一用 KEYCODE_BACK (4) 收起输入法/浮层，避免硬点顶部坐标误触返回。"""
+        self.keyevent(4, wait=wait)
+
+    def move_cursor_to_end(self, wait: float = 0.3) -> None:
+        """发送 KEYCODE_MOVE_END (123) 将光标移至正文末尾，防止 #话题 插进句子中间。"""
+        self.keyevent(123, wait=wait)
+
     def screencap(self, filename: str) -> Path:
-        local = self.debug_dir / filename
+        local = self._resolve_local_path(filename)
         # 写入 /data/local/tmp 而非 /sdcard，避免被 Android MediaStore 索引污染系统相册首位
         remote = "/data/local/tmp/_dy_pub_scr.png"
         self.adb("shell", "screencap", "-p", remote)
         self.adb("pull", remote, str(local))
-        self.adb("shell", "rm", "-f", remote, check=False)
+        self.adb("shell", "rm", "-f", remote, check=False, retry_on_disconnect=False)
         return local
 
     def dump_xml(self, filename: str) -> str:
-        local = self.debug_dir / filename
+        local = self._resolve_local_path(filename)
         remote = "/data/local/tmp/_dy_pub_ui.xml"
         self.adb("shell", "uiautomator", "dump", remote, check=False)
         res = self.adb("pull", remote, str(local), check=False)
-        self.adb("shell", "rm", "-f", remote, check=False)
+        self.adb("shell", "rm", "-f", remote, check=False, retry_on_disconnect=False)
         if res.returncode != 0 or not local.exists():
             return ""
         return local.read_text(encoding="utf-8", errors="replace")
+
+    def check_quota_limit_on_screen(self, dump_name: str = "_quota_check.xml") -> Optional[str]:
+        """核查当前屏幕是否弹出抖音每日购物车视频硬限额弹窗（XML 与 OCR 均不可读时 Fail-Closed 抛错）。"""
+        xml = self.dump_xml(dump_name)
+        if xml:
+            hit = detect_quota_limit_prompt(xml)
+            if hit:
+                raise QuotaLimitExceededError(hit)
+        shot = self.screencap("_quota_check.png")
+        try:
+            res, _ = self._get_ocr()(str(shot))
+            ocr_joined = "\n".join(str(item[1]) for item in (res or []) if len(item) >= 2)
+        except Exception as exc:
+            if not xml:
+                raise RuntimeError(f"无法读取屏幕 UI 树且 OCR 失败，拒绝放行限额检查: {exc}") from exc
+            return None
+        hit = detect_quota_limit_prompt(ocr_joined)
+        if hit:
+            raise QuotaLimitExceededError(hit)
+        return None
+
+    def apply_ai_short_title(self, max_wait_sec: float = 12.0) -> Dict[str, Any]:
+        """在抖音添加商品/编辑短标题页调用内置「AI小应帮写标题」，对比点击前后差异且稳定+合规后采纳（0 拼音错字）。"""
+        xml = self.dump_xml("_ai_title_entry.xml")
+        ai_btn = find_ui_node_by_text(xml, ("AI小应帮写", "AI帮写", "帮写标题"))
+        if not ai_btn:
+            raise RuntimeError("当前页面未检测到「AI小应帮写标题」入口，请确认已进入商品短标题编辑页")
+
+        # 记录点击前页面已有静态文本，防止误把原商品标题或静态占位符当成 AI 新生成结果
+        pre_texts: set = set()
+        try:
+            pre_root = ET.fromstring(xml)
+            for node in pre_root.iter("node"):
+                t0 = (node.attrib.get("text") or "").strip()
+                if t0:
+                    pre_texts.add(t0)
+        except ET.ParseError:
+            pass
+
+        self.tap(ai_btn["center_xy"][0], ai_btn["center_xy"][1], wait=2.0)
+
+        deadline = time.time() + max(4.0, float(max_wait_sec))
+        last_candidate = ""
+        stable_hits = 0
+        accept_node: Optional[Dict[str, Any]] = None
+        while time.time() < deadline:
+            cur_xml = self.dump_xml("_ai_title_poll.xml")
+            accept_node = find_ui_node_by_text(cur_xml, ("采纳", "使用", "填入", "确认使用"), exact=True)
+            cand_text = ""
+            try:
+                root = ET.fromstring(cur_xml)
+                for node in root.iter("node"):
+                    t = (node.attrib.get("text") or "").strip()
+                    if t in pre_texts:
+                        continue
+                    if 4 <= len(t) <= 30 and not any(
+                        skip in t for skip in ("AI小应", "帮写", "采纳", "换一批", "生成中", "重新生成", "取消", "保存", "字数")
+                    ):
+                        b = parse_bounds(node.attrib.get("bounds", ""))
+                        if b and 400 <= (b[1] + b[3]) // 2 <= 1800:
+                            cand_text = t
+                            break
+            except ET.ParseError:
+                pass
+            if accept_node and cand_text:
+                if cand_text == last_candidate:
+                    stable_hits += 1
+                else:
+                    last_candidate = cand_text
+                    stable_hits = 0
+                if stable_hits >= 1:
+                    break
+            time.sleep(1.0)
+
+        if not accept_node or not last_candidate or stable_hits < 1:
+            raise RuntimeError("AI小应帮写标题超时或流式结果尚未稳定，拒绝采纳未完稿标题")
+        violations = audit_publish_copy_compliance(last_candidate, "")
+        if violations:
+            return {
+                "accepted": False,
+                "candidate_title": last_candidate,
+                "violations": violations,
+            }
+        self.tap(accept_node["center_xy"][0], accept_node["center_xy"][1], wait=1.0)
+        return {
+            "accepted": True,
+            "candidate_title": last_candidate,
+            "violations": [],
+        }
+
+    def append_hashtag_chips(self, count: int = 4) -> Dict[str, Any]:
+        """点击推荐 #话题 胶囊前强制 KEYCODE_MOVE_END (123) 定位文末并合规预检，杜绝插进句中或误退页面。"""
+        added: List[str] = []
+        for idx in range(max(1, int(count))):
+            self.move_cursor_to_end(wait=0.35)
+            xml = self.dump_xml(f"_hashtag_{idx + 1}.xml")
+            chip = None
+            try:
+                root = ET.fromstring(xml)
+                for node in root.iter("node"):
+                    cls_name = (node.attrib.get("class") or "")
+                    if "EditText" in cls_name:
+                        continue
+                    t = (node.attrib.get("text") or "").strip()
+                    if not t.startswith("#") or t in ("#", "#话题", "#添加话题") or t in added:
+                        continue
+                    if not (2 <= len(t) <= 20):
+                        continue
+                    if audit_publish_copy_compliance(t, ""):
+                        continue
+                    b = parse_bounds(node.attrib.get("bounds", ""))
+                    if b and 700 <= (b[1] + b[3]) // 2 <= 1650:
+                        chip = {"text": t, "center_xy": [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2]}
+                        break
+            except ET.ParseError:
+                chip = None
+            if not chip:
+                break
+            self.tap(chip["center_xy"][0], chip["center_xy"][1], wait=0.8)
+            added.append(chip["text"])
+        if added:
+            self.dismiss_keyboard_safe(wait=0.8)
+        return {"added_hashtags": added, "count": len(added)}
 
     def push_and_scan_media(self, video_path: Path, cover_path: Path, tag: str) -> Tuple[str, str, str]:
         """推送成片与 3:4 封面至手机中转相册并调用 Android 13 MediaStore scan_file 即时刷新。"""
@@ -383,7 +823,8 @@ class DouyinScheduledPublisher:
         cmd += ' && '.join(f'[ ! -L "{path}" ]' for path in paths)
         cmd += ' && rm -f -- ' + ' '.join(f'"{path}"' for path in paths)
         cmd += ' && ' + ' && '.join(f'[ ! -e "{path}" ] && [ ! -L "{path}" ]' for path in paths)
-        self.adb("shell", cmd)
+        # 破坏性删除禁止在模糊断连后自动重试
+        self.adb("shell", cmd, retry_on_disconnect=False)
         for path in paths:
             self.adb(
                 "shell", "content", "call",
@@ -401,6 +842,53 @@ class DouyinScheduledPublisher:
         self.adb("shell", "am", "start", "--user", str(self.user_id), "-n", DEFAULT_DOUYIN_ACTIVITY)
         time.sleep(2.5)
 
+    def open_and_dial_schedule_picker(
+        self,
+        target_dt: _dt.datetime,
+        out_png: str,
+        *,
+        swipe_settle_sec: float = 1.8,
+    ) -> Dict[str, object]:
+        """在「高级设置」底部弹窗滑到底后，等待惯性停稳 → 点开「定时发布」→ 确认出现「发布时间（北京时区）」再启动拨轮。"""
+        time.sleep(max(0.0, float(swipe_settle_sec)))
+        for attempt in range(2):
+            xml = self.dump_xml(f"_adv_sheet_{attempt + 1}.xml")
+            if is_schedule_picker_open([], xml_text=xml):
+                break
+            sched_node = find_ui_node_by_text(xml, ("定时发布",), y_range=(900, 2250))
+            if sched_node:
+                self.tap(sched_node["center_xy"][0], sched_node["center_xy"][1], wait=1.5)
+            else:
+                shot = self.screencap(f"_adv_sheet_{attempt + 1}.png")
+                res, _ = self._get_ocr()(str(shot))
+                ocr_texts = [str(item[1]) for item in (res or []) if len(item) >= 2]
+                if is_schedule_picker_open(ocr_texts):
+                    break
+                tapped = False
+                for item in (res or []):
+                    if len(item) >= 2 and "定时发布" in str(item[1]):
+                        box = item[0]
+                        cx = int(sum(float(p[0]) for p in box) / 4.0)
+                        cy = int(sum(float(p[1]) for p in box) / 4.0)
+                        if 900 <= cy <= 2250:
+                            self.tap(cx, cy, wait=1.5)
+                            tapped = True
+                            break
+                if not tapped and attempt == 0:
+                    time.sleep(1.0)
+                    continue
+            # 校验「发布时间（北京时区）」弹窗是否真实弹起，避免惯性漏触导致盲拨
+            verify_xml = self.dump_xml(f"_picker_open_check_{attempt + 1}.xml")
+            if is_schedule_picker_open([], xml_text=verify_xml):
+                break
+            verify_shot = self.screencap(f"_picker_open_check_{attempt + 1}.png")
+            vres, _ = self._get_ocr()(str(verify_shot))
+            if is_schedule_picker_open([str(it[1]) for it in (vres or []) if len(it) >= 2]):
+                break
+            if attempt == 1:
+                raise RuntimeError("点击「定时发布」后未检测到「发布时间（北京时区）」时间滚轮，请检查高级设置弹窗位置")
+        return self.dial_schedule_picker(target_dt, out_png=out_png)
+
     def dial_schedule_picker(self, target_dt: _dt.datetime, out_png: str) -> Dict[str, object]:
         """在已打开的「发布时间（北京时区）」滚轮弹窗上闭环拨轮至精确目标时间并确认。"""
         import numpy as np
@@ -412,11 +900,16 @@ class DouyinScheduledPublisher:
         target_m = target_dt.minute
         ocr = self._get_ocr()
 
-        def read_once() -> Tuple[str, Optional[int], Optional[int]]:
+        def read_once() -> Tuple[str, Optional[int], Optional[int], List[str]]:
             shot = self.screencap("_picker_step.png")
-            im = Image.open(shot).convert("RGB")
-            res, _ = ocr(np.array(im.crop((0, 1520, 1080, 2140))))
-            return parse_picker_ocr_boxes(res or [], crop_y_offset=1520)
+            with Image.open(shot) as im_raw:
+                im = im_raw.convert("RGB")
+                # 同时覆盖标题栏 y=1320..2140，便于快速校验「发布时间（北京时区）」弹窗存在性
+                crop_arr = np.array(im.crop((0, 1320, 1080, 2140)))
+            res, _ = ocr(crop_arr)
+            texts = [str(it[1]) for it in (res or []) if len(it) >= 2]
+            d, h, m = parse_picker_ocr_boxes(res or [], crop_y_offset=1320)
+            return d, h, m, texts
 
         def nudge(x: int, cur: int, tgt: int) -> None:
             diff = tgt - cur
@@ -431,9 +924,21 @@ class DouyinScheduledPublisher:
 
         matched = False
         last_seen: Tuple[str, Optional[int], Optional[int]] = ("", None, None)
+        missing_picker_streak = 0
         for _ in range(20):
-            d, h, m = read_once()
+            d, h, m, hdr_texts = read_once()
             last_seen = (d, h, m)
+            has_full_wheel = bool(d and h is not None and m is not None)
+            if not has_full_wheel and not is_schedule_picker_open(hdr_texts):
+                missing_picker_streak += 1
+                if missing_picker_streak >= 2:
+                    raise RuntimeError(
+                        "未检测到「发布时间（北京时区）」时间滚轮弹窗（可能是高级设置滑动惯性导致漏触），"
+                        "请改用 --action open-and-dial-picker 或等待 1.8s 后重新点击「定时发布」"
+                    )
+                time.sleep(0.8)
+                continue
+            missing_picker_streak = 0
             if d and h is not None and m is not None:
                 if target_date in d and h == target_h and m == target_m:
                     matched = True
@@ -475,20 +980,48 @@ def resolve_adb_binary(explicit: str = "") -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="分身抖音（User 999）定时发布 / 草稿箱原子工具")
-    p.add_argument("--plan-slots", type=int, default=0, help="仅打印次日错峰发布时间槽 JSON（例如 3）")
-    p.add_argument("--slots", type=str, default="", help="自定义逗号分隔时间槽，默认 11:45,17:35,20:20")
+    p = argparse.ArgumentParser(description="分身抖音（User 999）定时发布 / 限额结转队列 / 原子 UI 工具（V3.9）")
+    p.add_argument("--plan-slots", type=int, default=0, help="仅打印次日错峰发布时间槽 JSON（例如 2 或 3）")
+    p.add_argument("--slots", type=str, default="", help="自定义逗号分隔时间槽，默认 2槽=11:45,20:20 / 3槽=11:45,17:35,20:20")
+    p.add_argument("--daily-quota", type=int, default=2, help="当前账号每日可发购物车视频硬限额（默认 2）")
+    p.add_argument("--queue-path", type=str, default=DEFAULT_PUBLISH_QUEUE_PATH, help="跨日结转待排期队列 JSON 路径")
+    p.add_argument("--sku-id", type=str, default="", help="队列登记/回写时的精确 SKU 编号")
+    p.add_argument("--copywriting", type=str, default="", help="队列登记时的文案文件路径（可选）")
+    p.add_argument("--defer-reason", type=str, default="QUOTA_EXCEEDED", help="队列延期原因")
+    p.add_argument("--scheduled-datetime", type=str, default="", help="排期完成后回写队列的时间（YYYY-MM-DD HH:MM）")
     p.add_argument("--adb", type=str, default="", help="adb.exe 路径")
     p.add_argument("--serial", type=str, default="", help="目标无线 ADB 序列号（如 192.168.1.100:5555）")
     p.add_argument("--user", type=int, default=DEFAULT_DUAL_USER_ID, help="Android 用户 ID（MIUI 软件分身默认 999）")
-    p.add_argument("--action", choices=("plan", "push-media", "dial-picker", "cleanup-media", "launch"), default="plan")
+    p.add_argument(
+        "--action",
+        choices=(
+            "plan",
+            "queue-plan",
+            "queue-defer",
+            "queue-mark-scheduled",
+            "push-media",
+            "dial-picker",
+            "open-and-dial-picker",
+            "cleanup-media",
+            "launch",
+            "screencap",
+            "dump-xml",
+            "check-quota",
+            "ai-short-title",
+            "append-hashtags",
+        ),
+        default="plan",
+    )
     p.add_argument("--video", type=str, default="", help="本地成片 .mp4 路径")
     p.add_argument("--cover", type=str, default="", help="本地 3:4 封面 .jpg 路径")
     p.add_argument("--tag", type=str, default="video", help="手机中转文件 ASCII 前缀")
     p.add_argument("--batch-id", default="", help="cleanup-media 必填：本次 push-media 返回的 batch_id")
     p.add_argument("--schedule-date", type=str, default="tomorrow", help="定时日期（tomorrow / YYYY-MM-DD / M月D日）")
     p.add_argument("--schedule-time", type=str, default="11:45", help="定时时间（HH:MM 北京时间）")
-    p.add_argument("--out-png", type=str, default="scheduled_ready.png", help="确认截屏文件名")
+    p.add_argument("--swipe-settle-sec", type=float, default=1.8, help="open-and-dial-picker 滑到底部弹窗后的惯性稳定等待秒数")
+    p.add_argument("--hashtag-count", type=int, default=4, help="append-hashtags 追加推荐 #话题 数量（默认 4）")
+    p.add_argument("--out-png", type=str, default="scheduled_ready.png", help="截屏输出路径（支持纯文件名或带目录相对/绝对路径）")
+    p.add_argument("--out-xml", type=str, default="screen_ui.xml", help="dump-xml 输出路径")
     p.add_argument("--debug-dir", type=str, default="output/douyin_schedule_debug", help="调试截屏输出目录")
     return p
 
@@ -496,6 +1029,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     custom_slots = [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots else None
+
+    if args.action == "queue-plan":
+        alloc = plan_daily_quota_allocation(
+            Path(args.queue_path),
+            daily_quota=args.daily_quota,
+            custom_slots=custom_slots,
+        )
+        print(json.dumps({"status": "OK", "timezone": "Asia/Shanghai", **alloc}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "queue-defer":
+        if not args.sku_id.strip() or not args.video.strip() or not args.cover.strip():
+            print(
+                json.dumps(
+                    {"status": "ERROR", "message": "queue-defer 必须同时提供 --sku-id、--video 与 --cover"},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        entry = enqueue_deferred_video(
+            Path(args.queue_path),
+            sku_id=args.sku_id,
+            video_path=args.video,
+            cover_path=args.cover,
+            copywriting_path=args.copywriting,
+            reason=args.defer_reason,
+        )
+        print(json.dumps({"status": "OK", "action": "queue-defer", "entry": entry}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "queue-mark-scheduled":
+        ok = mark_queue_item_scheduled(Path(args.queue_path), args.sku_id, args.scheduled_datetime)
+        print(json.dumps({"status": "OK" if ok else "NOT_FOUND", "sku_id": args.sku_id}, ensure_ascii=False))
+        return 0 if ok else 1
 
     if args.plan_slots > 0 or args.action == "plan":
         n = args.plan_slots if args.plan_slots > 0 else 3
@@ -520,12 +1087,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.action == "launch":
         pub.launch_cloned_douyin()
-        print(json.dumps({"status": "OK", "action": "launch", "user_id": args.user}, ensure_ascii=False))
+        print(json.dumps({"status": "OK", "action": "launch", "user_id": args.user, "serial": pub.serial}, ensure_ascii=False))
+        return 0
+
+    if args.action == "screencap":
+        out_p = pub.screencap(args.out_png)
+        print(json.dumps({"status": "OK", "action": "screencap", "path": str(out_p), "serial": pub.serial}, ensure_ascii=False))
+        return 0
+
+    if args.action == "dump-xml":
+        xml_txt = pub.dump_xml(args.out_xml)
+        out_p = pub._resolve_local_path(args.out_xml)
+        print(json.dumps({"status": "OK" if xml_txt else "EMPTY", "action": "dump-xml", "path": str(out_p), "chars": len(xml_txt), "serial": pub.serial}, ensure_ascii=False))
+        return 0 if xml_txt else 1
+
+    if args.action == "check-quota":
+        try:
+            pub.check_quota_limit_on_screen()
+        except QuotaLimitExceededError as q_err:
+            print(json.dumps({"status": "QUOTA_EXCEEDED", "matched_keyword": str(q_err), "serial": pub.serial}, ensure_ascii=False))
+            return 3
+        print(json.dumps({"status": "OK", "quota_exceeded": False, "serial": pub.serial}, ensure_ascii=False))
+        return 0
+
+    if args.action == "ai-short-title":
+        res = pub.apply_ai_short_title()
+        print(json.dumps({"status": "OK" if res.get("accepted") else "REJECTED", **res}, ensure_ascii=False, indent=2))
+        return 0 if res.get("accepted") else 1
+
+    if args.action == "append-hashtags":
+        res = pub.append_hashtag_chips(count=args.hashtag_count)
+        print(json.dumps({"status": "OK", **res}, ensure_ascii=False, indent=2))
         return 0
 
     if args.action == "push-media":
         batch_id, rv, rc = pub.push_and_scan_media(Path(args.video), Path(args.cover), tag=args.tag)
-        print(json.dumps({"status": "OK", "batch_id": batch_id, "remote_video": rv, "remote_cover": rc}, ensure_ascii=False))
+        print(json.dumps({"status": "OK", "batch_id": batch_id, "remote_video": rv, "remote_cover": rc, "serial": pub.serial}, ensure_ascii=False))
         return 0
 
     if args.action == "dial-picker":
@@ -534,9 +1131,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"status": "OK", **res}, ensure_ascii=False, indent=2))
         return 0
 
+    if args.action == "open-and-dial-picker":
+        dt = resolve_schedule_datetime(args.schedule_date, args.schedule_time)
+        res = pub.open_and_dial_schedule_picker(dt, out_png=args.out_png, swipe_settle_sec=args.swipe_settle_sec)
+        print(json.dumps({"status": "OK", **res}, ensure_ascii=False, indent=2))
+        return 0
+
     if args.action == "cleanup-media":
         paths = pub.cleanup_remote_batch(args.batch_id)
-        print(json.dumps({"status": "OK", "batch_id": args.batch_id, "cleaned_files": paths}, ensure_ascii=False))
+        print(json.dumps({"status": "OK", "batch_id": args.batch_id, "cleaned_files": paths, "serial": pub.serial}, ensure_ascii=False))
         return 0
 
     return 0

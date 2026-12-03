@@ -1,4 +1,4 @@
-# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.8)
+# dy-live-ecommerce-editor (抖音带货直播切片 AI 视觉导演剪辑系统 V3.9)
 
 一套以 **AI Agent 主导决策与执行、脚本严格作为原子工具** 为核心理念的**抖音带货短视频 AI 视觉导演剪辑系统与高定封面工具链**。
 聚焦女装直播切片带货，将多段数小时直播素材提炼为 **45~65 秒（默认 `1.15x` 干脆节奏 + 同源连续口播无缝合并）** 黄金高转化成片，同步输出 **抖音 `3:4` 标准竖版高定封面（`1080×1440`，零黑屏门禁）**，并配套完整防篡改哈希链、视觉联系表审片、成片接缝与图层回看 Critic Loop、安卓真机防风控素材采集器及双层质量硬门禁。
@@ -18,7 +18,7 @@
 
 ---
 
-## V3.8 视觉导演全流程（Universal CLI Pipeline）
+## V3.9 视觉导演全流程（Universal CLI Pipeline）
 
 ### 0. 素材采集、商品链接一键抓取与任务配置（Windows EXE / CLI / 安卓真机采集器）
 1. 运行根目录 `启动任务配置器.exe`（或 `SpecCreator.exe`）：
@@ -38,8 +38,8 @@ python scripts/jiuyifang_collector.py --mode pair --pair-addr 192.168.1.100:<配
 python scripts/jiuyifang_collector.py --mode doctor --wireless-only
 # 检查当前屏幕与 OCR（零点击）
 python scripts/jiuyifang_collector.py --mode inspect --wireless-only
-# 从工作台完整采集指定商品（主号优先、主号不足时评估其他账号，auto优选2-6分中短段，加 --clean-phone 可在本地 ffprobe + 字节数 + 双端 SHA-256 核验一致后自动清理手机临时 MP4）
-python scripts/jiuyifang_collector.py --mode full --wireless-only --product-index 0 --account-policy main_first --segments auto --clean-phone
+# 从工作台完整采集指定商品（主号优先、Fail-Closed [SKU-SYNC] 防串品、≥120MB 自动切换官方复制直链 PC 拉取、加 --clean-phone 双端 SHA-256 核验清理手机临时 MP4）
+python scripts/jiuyifang_collector.py --mode full --wireless-only --product-index 0 --account-policy main_first --segments auto --download-mode auto --clean-phone
 # 独立清理模式默认只读预览（需显式 --apply-cleanup 才删除双端 SHA-256 核验通过的微信临时 MP4）
 python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --dry-run
 python scripts/jiuyifang_collector.py --mode cleanup-phone --wireless-only --apply-cleanup
@@ -58,14 +58,14 @@ python -m src.cli log-excel --list
 # 双层 QC 通过并 deliver 后追加记录到 Excel
 python -m src.cli log-excel --run "<work_dir>" --publish-video "<发布视频.mp4>" --publish-cover "<封面_3x4.jpg>"
 ```
-6. **分身抖音（User 999）次日错峰定时发布原子工具**（支持 Android 13 MediaStore 即时刷新、精确 SKU 小黄车防错挂、抖音原生 `AI 润色` + 多热 `#话题` 合规复核、RapidOCR 三行冗余时间滚轮闭环拨轮、默认次日 `11:45 / 17:35 / 20:20` 非整点错峰排期及发布后清理）：
+6. **分身抖音（User 999）次日错峰定时发布原子工具（V3.9）**（支持无线 ADB 自动重连保活、账号每日挂车配额与跨日结转队列 `publish_queue.json`、限额弹窗 Fail-Closed 检测、Android 13 MediaStore 即时刷新、精确 SKU 小黄车防错挂、`AI小应帮写标题` 零拼音错字、`KEYCODE_MOVE_END` 尾插 `#话题`、`open-and-dial-picker` 防惯性漏触闭环拨轮及发布后按 `batch_id` 隔离清理）：
 ```bash
-# 预览次日三档错峰排期
-python scripts/douyin_scheduled_publisher.py --plan-slots 3
+# 每日任务前先查跨日结转队列与当日可用挂车额度（2条配额自动分配 11:45 + 20:20 黄金双峰）
+python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2
 # 推送成片与 3:4 封面至手机中转相册并即时刷新
 python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
-# 闭环拨动定时发布时间滚轮至精确目标时间
-python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action dial-picker --schedule-date tomorrow --schedule-time 17:35 --out-png ready.png
+# 高级设置滑到底后自动等待惯性停稳 → 点开定时发布 → 校验滚轮并闭环拨轮（--out-png 支持带目录路径自动建父目录）
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action open-and-dial-picker --schedule-date tomorrow --schedule-time 20:20 --out-png workspace/YYYY-MM-DD/04_logs/ready.png
 # 上传完成并确认后，仅清理本次 push-media 返回的 batch_id 对应文件
 python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media --batch-id <BATCH_ID>
 ```

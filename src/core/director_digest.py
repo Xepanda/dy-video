@@ -369,17 +369,77 @@ def render_candidate_contact_sheets(
     return sheet_paths, slot_map
 
 
+def _compute_non_overlapping_duration_s(candidates: List[Dict[str, Any]]) -> float:
+    """按源视频合并去重区间，计算有效本品候选的真实不重叠口播总时长（秒）。"""
+    by_src: Dict[str, List[Tuple[int, int]]] = {}
+    for c in candidates or []:
+        st = int(c.get("source_start_ms", 0) or 0)
+        en = int(c.get("source_end_ms", 0) or 0)
+        if en <= st:
+            continue
+        sid = str(c.get("source_id") or c.get("source_file") or "default")
+        by_src.setdefault(sid, []).append((st, en))
+    total_ms = 0
+    for intervals in by_src.values():
+        intervals.sort()
+        cur_s, cur_e = intervals[0]
+        for s, e in intervals[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                total_ms += cur_e - cur_s
+                cur_s, cur_e = s, e
+        total_ms += cur_e - cur_s
+    return round(total_ms / 1000.0, 2)
+
+
+def evaluate_cover_candidates_for_digest(
+    cover_candidates: List[Dict[str, Any]],
+    constraints: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """用 DecisionGateway 对封面候选预跑门禁（Fail-Closed：校验器异常一律记 FAIL，绝不误标绿框 PASS）。"""
+    results: Dict[str, Dict[str, Any]] = {}
+    if not cover_candidates:
+        return results
+    try:
+        from src.agent.decision_gateway import DecisionGateway
+        gw = DecisionGateway(constraints=constraints)
+    except Exception as e:
+        for cov in cover_candidates:
+            cid = str(cov.get("id") or "")
+            if cid:
+                results[cid] = {"passed": False, "reasons": [f"门禁加载失败(Fail-Closed): {e}"]}
+        return results
+    for cov in cover_candidates:
+        cid = str(cov.get("id") or "")
+        if not cid:
+            continue
+        try:
+            ok, reasons = gw.validate_cover_candidate(cov)
+        except Exception as e:
+            ok, reasons = False, [f"门禁预检异常(Fail-Closed): {e}"]
+        results[cid] = {"passed": bool(ok), "reasons": list(reasons or [])}
+    return results
+
+
 def render_cover_contact_sheet(
     cover_candidates: List[Dict[str, Any]],
     out_path: str,
     cell_w: int = 420,
     cell_h: int = 740,
+    constraints: Optional[Dict[str, Any]] = None,
+    cover_gate_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Optional[str]:
-    """把全部封面候选渲染为同屏对比拼板 cover_sheet.jpg，方便外部 Agent 一眼定封面。"""
+    """把全部封面候选渲染为同屏对比拼板 cover_sheet.jpg，并直标门禁 [PASS]/[FAIL] 红绿灯避免盲选返工。"""
     if not cover_candidates:
         return None
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     items = cover_candidates[:8]
+    gate_map = (
+        cover_gate_map
+        if cover_gate_map is not None
+        else evaluate_cover_candidates_for_digest(items, constraints=constraints)
+    )
     cols = min(4, max(1, len(items)))
     rows = int(math.ceil(len(items) / float(cols)))
 
@@ -404,8 +464,17 @@ def render_cover_contact_sheet(
         else:
             draw.rectangle([x0 + 3, y0 + 3, x0 + cell_w - 3, y0 + cell_h - 3], fill=(40, 40, 46))
 
+        cid = str(cov.get("id", ""))
+        gate_info = gate_map.get(cid) or {"passed": False, "reasons": ["未通过封面门禁预检"]}
+        gate_ok = bool(gate_info.get("passed", False))
+        gate_reasons = gate_info.get("reasons") or []
+
         draw.rectangle([x0 + 3, y0 + 3, x0 + cell_w - 3, y0 + 62], fill=(12, 12, 16))
-        draw.text((x0 + 12, y0 + 6), f"#{idx + 1} | {str(cov.get('id', ''))[:26]}", fill=(255, 225, 110), font=font_top)
+        draw.text((x0 + 12, y0 + 6), f"#{idx + 1} | {cid[:20]}", fill=(255, 225, 110), font=font_top)
+        badge_bg = (34, 139, 64) if gate_ok else (196, 48, 48)
+        badge_txt = "PASS" if gate_ok else "FAIL"
+        draw.rectangle([x0 + cell_w - 88, y0 + 6, x0 + cell_w - 8, y0 + 34], fill=badge_bg)
+        draw.text((x0 + cell_w - 76, y0 + 8), badge_txt, fill=(255, 255, 255), font=font_bot)
         strat = str(cov.get("strategy", "frontal"))
         draw.text((x0 + 12, y0 + 34), f"score={float(cov.get('frontal_score', 0) or 0):.1f} | {strat}", fill=(215, 225, 240), font=font_bot)
 
@@ -422,9 +491,15 @@ def render_cover_contact_sheet(
         wr = framing.get("achieved_width_ratio")
         wr_s = f"{float(wr):.2f}" if isinstance(wr, (int, float)) else "?"
         yaw = face_info.get("yaw_deg", "?")
-        draw.rectangle([x0 + 3, y0 + cell_h - 46, x0 + cell_w - 3, y0 + cell_h - 3], fill=(12, 12, 16))
-        draw.text((x0 + 10, y0 + cell_h - 38), f"sh={sharp} wr={wr_s} yaw={yaw} gm={gm}", fill=(160, 240, 180), font=font_bot)
-        draw.rectangle([x0 + 2, y0 + 2, x0 + cell_w - 3, y0 + cell_h - 3], outline=(90, 90, 105), width=2)
+        bot_h = 68 if (not gate_ok and gate_reasons) else 46
+        draw.rectangle([x0 + 3, y0 + cell_h - bot_h, x0 + cell_w - 3, y0 + cell_h - 3], fill=(12, 12, 16))
+        metric_color = (160, 240, 180) if gate_ok else (255, 135, 135)
+        draw.text((x0 + 10, y0 + cell_h - bot_h + 6), f"sh={sharp} wr={wr_s} yaw={yaw} gm={gm}", fill=metric_color, font=font_bot)
+        if not gate_ok and gate_reasons:
+            reason_snip = str(gate_reasons[0])[:26]
+            draw.text((x0 + 10, y0 + cell_h - 28), f"禁选: {reason_snip}", fill=(255, 190, 120), font=font_bot)
+        border_color = (65, 195, 110) if gate_ok else (220, 75, 75)
+        draw.rectangle([x0 + 2, y0 + 2, x0 + cell_w - 3, y0 + cell_h - 3], outline=border_color, width=3)
 
     canvas.save(out_path, quality=88)
     return out_path
@@ -436,6 +511,7 @@ def build_director_digest(
     scores: List[Dict[str, Any]],
     cover_candidates: List[Dict[str, Any]],
     product_profile: Optional[Dict[str, Any]] = None,
+    constraints: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """生成完整的视觉导演简报（director_brief.md / .json）与联系表拼图（storyboards/*）。"""
     analysis_dir = os.path.join(work_dir, "analysis")
@@ -445,9 +521,50 @@ def build_director_digest(
     featured, gray_zone = _select_digest_candidates(candidates, scores, product_profile=product_profile)
     combined_for_sheets = featured + gray_zone
 
+    cover_gate_map = evaluate_cover_candidates_for_digest(cover_candidates, constraints=constraints)
+    valid_cover_ids = [
+        str(cov.get("id"))
+        for cov in (cover_candidates or [])
+        if cov.get("id") and (cover_gate_map.get(str(cov.get("id"))) or {}).get("passed", False)
+    ]
+    rejected_covers = [
+        {"id": str(cov.get("id")), "reasons": (cover_gate_map.get(str(cov.get("id"))) or {}).get("reasons") or ["未通过封面门禁"]}
+        for cov in (cover_candidates or [])
+        if cov.get("id") and not (cover_gate_map.get(str(cov.get("id"))) or {}).get("passed", False)
+    ]
+
+    # 按全量合格非 OTHER_SKU 候选计算真实不重叠本品口播时长（避免 featured 上限/60% 重叠去重导致低估）
+    score_lookup = {s["candidate_id"]: s for s in (scores or []) if isinstance(s, dict) and s.get("candidate_id")}
+    all_eligible_on_sku = []
+    for c in candidates or []:
+        cid = c.get("candidate_id")
+        sc = score_lookup.get(cid, {})
+        rel = sc.get("product_relation") or c.get("product_relation", "UNCERTAIN")
+        elig = bool(sc.get("eligible") if "eligible" in sc else c.get("eligible", False))
+        if elig and rel != "OTHER_SKU":
+            all_eligible_on_sku.append(c)
+    eligible_total_dur_s = _compute_non_overlapping_duration_s(all_eligible_on_sku or featured)
+    # 结合目标时长下限与倍速计算有效口播阈值（默认 45s @ 1.15x ≈ 38s 安全底线）
+    low_topic_threshold_s = 38.0
+    if isinstance(constraints, dict):
+        vid_c = constraints.get("video") or {}
+        dr = vid_c.get("duration_range")
+        if isinstance(dr, (list, tuple)) and len(dr) >= 1:
+            try:
+                min_target = float(dr[0])
+                spd = float(vid_c.get("playback_speed") or 1.15)
+                if min_target > 0:
+                    low_topic_threshold_s = round(min_target * max(1.0, spd) * 0.74, 1)
+            except (TypeError, ValueError):
+                pass
+    low_topic_coverage = eligible_total_dur_s < low_topic_threshold_s
+
     sheet_paths, slot_map = render_candidate_contact_sheets(combined_for_sheets, work_dir=work_dir, out_dir=sb_dir)
     cover_sheet_path = render_cover_contact_sheet(
-        cover_candidates, out_path=os.path.join(sb_dir, "cover_sheet.jpg")
+        cover_candidates,
+        out_path=os.path.join(sb_dir, "cover_sheet.jpg"),
+        constraints=constraints,
+        cover_gate_map=cover_gate_map,
     )
 
     def _compact_entry(c: Dict[str, Any]) -> Dict[str, Any]:
@@ -480,10 +597,14 @@ def build_director_digest(
     recommended_preset = match_competitor_preset(product_profile)
 
     brief_json = {
-        "schema_version": "3.3",
+        "schema_version": "3.9",
         "total_raw_candidates": len(candidates),
         "featured_count": len(featured_entries),
         "gray_zone_count": len(gray_entries),
+        "eligible_total_dur_s": eligible_total_dur_s,
+        "low_topic_coverage": low_topic_coverage,
+        "valid_cover_ids": valid_cover_ids,
+        "rejected_covers": rejected_covers,
         "storyboard_sheets": sheet_paths,
         "cover_sheet_path": cover_sheet_path,
         "recommended_competitor_preset": recommended_preset,
@@ -498,17 +619,29 @@ def build_director_digest(
     # 渲染极易阅读的 Markdown 导演简报
     prod_name = (product_profile or {}).get("name", "当前商品")
     lines = [
-        f"# V3.3 视觉导演简报 — {prod_name}",
+        f"# V3.9 视觉导演简报 — {prod_name}",
         "",
-        f"- **原始候选总数**：`{len(candidates)}` → **去重精选**：`{len(featured_entries)}` | **灰区待肉眼复核**：`{len(gray_entries)}`",
+        f"- **原始候选总数**：`{len(candidates)}` → **去重精选**：`{len(featured_entries)}`（不重叠有效本品口播约 `{eligible_total_dur_s:.1f}s`）| **灰区待肉眼复核**：`{len(gray_entries)}`",
         f"- **封面对比拼板**：`{cover_sheet_path or '无'}`",
+        f"- **门禁通过封面 ID（绿框 PASS）**：`{', '.join(valid_cover_ids) if valid_cover_ids else '无（请核查封面候选）'}`",
         "- **分镜视觉联系表**：",
     ]
     for sp in sheet_paths:
         lines.append(f"  - `{sp}`")
+    if rejected_covers:
+        rej_summary = "；".join(
+            f"`{rc['id']}`({(rc.get('reasons') or ['不达标'])[0]})" for rc in rejected_covers[:4]
+        )
+        lines.append(f"- **门禁拦截封面（红框 FAIL，请勿选择）**：{rej_summary}")
+    if low_topic_coverage:
+        lines += [
+            "",
+            f"> [!WARNING]",
+            f"> **LOW_ON_TOPIC_COVERAGE（口播偏题/有效时长不足预警）**：去重后本品有效口播仅 `{eligible_total_dur_s:.1f}s`（< 38s 最低成片安全线），请先审看联系表确认是否存在大段他品讲解；若不足以支撑 45–60s 单品叙事，建议直接弃用换款！",
+        ]
     lines += [
         "",
-        "> **导演工作指引**：先用 `read_file` 查看上方 `cover_sheet.jpg` 与 `sheet_*.jpg` 联系表，结合下方精选台词编排 45–65s 漏斗叙事；若某条灰区候选画面确认是本品，可在 `sequence_proposal.json` 的 `visual_overrides` 中引用对应 `slot_ref` 与肉眼特征说明放行。",
+        "> **导演工作指引**：先用 `read_file` 查看上方 `cover_sheet.jpg`（仅选绿框 `[PASS]` 封面）与 `sheet_*.jpg` 联系表，结合下方精选台词编排 45–65s 漏斗叙事（注意面料类镜总时长须 ≤25%）；若某条灰区候选画面确认是本品，可在 `sequence_proposal.json` 的 `visual_overrides` 中引用对应 `slot_ref` 与肉眼特征说明放行。",
         "",
     ]
     if competitor_guidelines or recommended_preset:
@@ -584,4 +717,8 @@ def build_director_digest(
         "cover_sheet_path": cover_sheet_path,
         "featured_count": len(featured_entries),
         "gray_zone_count": len(gray_entries),
+        "eligible_total_dur_s": eligible_total_dur_s,
+        "low_topic_coverage": low_topic_coverage,
+        "valid_cover_ids": valid_cover_ids,
+        "rejected_covers": rejected_covers,
     }

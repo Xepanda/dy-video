@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import ipaddress
 import math
 import json
 import os
@@ -42,9 +43,13 @@ import random
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -57,6 +62,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from src.tools.adb_transport import TRANSIENT_ADB_ERROR_HINTS, is_transient_adb_error
 from src.tools.fetch_product_link import (
     ProductFetchBlockedError,
     ProductFetchError,
@@ -94,24 +100,13 @@ RISK_KEYWORDS = (
 SEGMENT_TIME_RE = re.compile(r"(\d{1,2}:\d{2})\s*[~～\-—]\s*(\d{1,2}:\d{2})")
 MP4_FILENAME_RE = re.compile(r"([A-Za-z0-9_\-]{6,64}\.mp4)", re.IGNORECASE)
 SKU_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,4}\d{3,6}[A-Za-z0-9\-]*)(?![A-Za-z0-9])")
+FILE_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(GB|MB|M|KB|K)\b", re.IGNORECASE)
+WECHAT_SAFE_SIZE_MB = 120.0
+HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>\]\)）】]+", re.IGNORECASE)
 
 DEFAULT_WIRELESS_CONFIG = os.path.join(PROJECT_ROOT, "output", "collector_debug", "adb_wireless.json")
-
-TRANSIENT_ADB_ERROR_HINTS = (
-    "device offline",
-    "not found",
-    "closed",
-    "protocol fault",
-    "broken pipe",
-    "connection reset",
-    "cannot connect",
-    "unable to connect",
-    "host is down",
-    "no route to host",
-    "timed out",
-    "超时",
-    "transport error",
-)
+MAX_DIRECT_DOWNLOAD_BYTES = 1_500_000_000  # 1.5 GB 单片直链硬上限，防恶意超长流写爆磁盘
+PRODUCT_PAGE_DOMAINS = ("haohuo.jinritemai.com", "jinritemai.com")
 
 
 def _default_adb_candidates(wireless_config_path: Optional[str] = None) -> Tuple[str, ...]:
@@ -151,6 +146,10 @@ class RiskBlockedError(CollectorError):
 
 class ClockDriftError(CollectorError):
     """手机系统时间与本机偏差过大（极易导致防盗链签名校验失败）。"""
+
+
+class SkuSyncMismatchError(CollectorError):
+    """直播剪辑页商品与工作台目标 SKU/标题不一致且无法切换，按 Fail-Closed 拦截防串品。"""
 
 
 # ---------------------------------------------------------------- 数据结构
@@ -248,12 +247,6 @@ def pick_preferred_wireless_device(devices: Sequence[AdbDevice]) -> Optional[Adb
         return None
     online_wireless.sort(key=lambda d: (0 if d.transport_type == "wireless_tls" else 1, d.serial))
     return online_wireless[0]
-
-
-def is_transient_adb_error(message: str) -> bool:
-    """判断异常文本是否属于可自动重连恢复的瞬时无线 ADB 断连故障。"""
-    low = (message or "").lower()
-    return any(hint in low for hint in TRANSIENT_ADB_ERROR_HINTS)
 
 
 def parse_power_and_lock_state(power_output: str, window_output: str) -> Dict[str, Any]:
@@ -496,6 +489,80 @@ def parse_export_filename(boxes: Sequence[OcrBox]) -> Optional[str]:
     return None
 
 
+def parse_export_file_size_mb(boxes: Sequence[OcrBox]) -> Optional[float]:
+    """从「文件下载」页 OCR 提取视频文件大小（统一折算为 MB），用于判断 >120MB 自动走直链。"""
+    for b in boxes:
+        m = FILE_SIZE_RE.search(b.text or "")
+        if not m:
+            continue
+        val = float(m.group(1))
+        unit = m.group(2).upper()
+        if unit == "GB":
+            return round(val * 1024.0, 2)
+        if unit in ("MB", "M"):
+            return round(val, 2)
+        if unit in ("KB", "K"):
+            return round(val / 1024.0, 2)
+    return None
+
+
+def extract_sku_from_product_info(fetched: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """从 fetch_product_from_url() 返回的结构化商品信息中提取完整标题（优先 raw_title）与精确 SKU。"""
+    if not isinstance(fetched, dict):
+        return "", ""
+    prod = fetched.get("product") if isinstance(fetched.get("product"), dict) else fetched
+    raw_title = str(
+        prod.get("raw_title")
+        or fetched.get("raw_title")
+        or prod.get("title")
+        or prod.get("name")
+        or fetched.get("title")
+        or fetched.get("product_title")
+        or ""
+    ).strip()
+    display_title = str(
+        prod.get("name") or prod.get("title") or raw_title
+    ).strip()
+    explicit_sku = str(prod.get("sku_id") or fetched.get("sku_id") or "").strip().upper()
+    if explicit_sku and SKU_RE.fullmatch(explicit_sku):
+        return display_title or raw_title, explicit_sku
+    for cand_title in (raw_title, display_title):
+        if not cand_title:
+            continue
+        collapsed = re.sub(r"([A-Za-z]{1,3}\d{2,5})\s+(\d{1,3})\b", r"\1\2", cand_title)
+        m = SKU_RE.search(collapsed)
+        if m:
+            return display_title or raw_title, m.group(1).upper()
+    return display_title or raw_title, ""
+
+
+def _clean_product_title_for_match(title: str) -> str:
+    """去除品牌前缀、店铺方括号标签、英文款号/字母数字与标点，提取纯中文商品核心名。"""
+    s = str(title or "")
+    s = re.sub(r"[【\[][^】\]]{1,24}[】\]]", " ", s)
+    s = re.sub(r"[A-Za-z0-9]+", " ", s)
+    return "".join(re.findall(r"[\u4e00-\u9fff]+", s))
+
+
+def titles_seem_same_product(card_title: str, editor_title: str) -> bool:
+    """当工作台卡片 SKU 被截断时，用去品牌噪声后的核心中文商品名做 Fail-Closed 二级防串品核验。"""
+    a = _clean_product_title_for_match(card_title)
+    b = _clean_product_title_for_match(editor_title)
+    # Fail-Closed：任意一方无有效中文核心名（如空 OCR / 纯英文品牌头）一律拒绝放行
+    if len(a) < 2 or len(b) < 2:
+        return False
+    # 短词（如“大衣”“衫”）不做子串包含放行，至少 4 个中文核心字才允许子串包含
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        return True
+    a_grams = {a[i : i + 2] for i in range(len(a) - 1)}
+    b_grams = {b[i : i + 2] for i in range(len(b) - 1)}
+    if not a_grams or not b_grams:
+        return False
+    overlap = len(a_grams & b_grams)
+    min_len = min(len(a_grams), len(b_grams))
+    return overlap >= max(2, int(math.ceil(min_len * 0.4)))
+
+
 def parse_product_title_and_sku(boxes: Sequence[OcrBox], y_range: Tuple[int, int] = (1800, 2020)) -> Tuple[str, str]:
     """从「直播剪辑」页商品信息区域提取商品标题片段与 SKU 编号（自动修复 OCR 空格拆断如 'S265 76' -> 'S26576'）。"""
     parts = [
@@ -730,6 +797,160 @@ def parse_ui_xml_for_url(xml_text: str) -> Optional[str]:
                     except ProductFetchError:
                         continue
     return None
+
+
+def parse_ui_xml_for_any_url(xml_text: str) -> Optional[str]:
+    """从 uiautomator XML 中提取最新一条视频直链 http/https URL（排除商品详情页域名，优先 .mp4 / 对象存储 CDN）。"""
+    if not xml_text:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    found: List[str] = []
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip()
+        low_txt = txt.lower()
+        if "http://" not in low_txt and "https://" not in low_txt:
+            continue
+        for m in HTTP_URL_RE.finditer(txt):
+            u = m.group(0).rstrip(".,;!?")
+            parsed = urllib.parse.urlparse(u)
+            host_low = (parsed.hostname or "").lower()
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                continue
+            # 排除步骤 1 残留在剪贴板中的商品详情页链接，防止把 HTML 当成视频直链下载
+            if any(dom in host_low for dom in PRODUCT_PAGE_DOMAINS):
+                continue
+            found.append(u)
+    if not found:
+        return None
+    for u in reversed(found):
+        low = u.lower()
+        if ".mp4" in low or any(k in low for k in ("oss-", "myqcloud", "aliyuncs", "download", "vod", "jiuyifang")):
+            return u
+    return found[-1]
+
+
+def _validate_public_http_url(url: str) -> str:
+    """校验直链必须为公网 http/https URL，拒绝回环/内网/链路本地/元数据 IP（防 SSRF）。"""
+    clean_url = (url or "").strip()
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise CollectorError(f"直链 URL 非法（仅允许 http/https）: {url!r}")
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise CollectorError(f"直链域名解析失败 ({host}): {exc}") from exc
+    if not addr_infos:
+        raise CollectorError(f"直链域名未解析到有效地址: {host}")
+    for info in addr_infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise CollectorError(f"直链解析到非法 IP ({ip_str}): {host}") from exc
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise CollectorError(f"拒绝访问非公网地址（防 SSRF）: {host} -> {ip_str}")
+    return clean_url
+
+
+class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """限制最多 5 跳重定向，并对每一跳目标重新校验 scheme 与公网 IP（防重定向 SSRF / ftp 协议跳转）。"""
+
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        safe_target = _validate_public_http_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, safe_target)
+
+
+def download_video_direct_http(
+    url: str,
+    local_path: str,
+    timeout: int = 300,
+    *,
+    max_bytes: int = MAX_DIRECT_DOWNLOAD_BYTES,
+) -> Dict[str, Any]:
+    """通过官方复制直链在 PC 端原子流式下载视频并执行 ffprobe 校验（含 SSRF/重定向/上限/总耗时门禁）。"""
+    clean_url = _validate_public_http_url(url)
+    os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+    tmp_path = f"{local_path}.part"
+    wall_timeout = max(30, int(timeout))
+    deadline = time.monotonic() + wall_timeout
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        req = urllib.request.Request(
+            clean_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+            },
+        )
+        opener = urllib.request.build_opener(_SafeHttpRedirectHandler())
+        total_written = 0
+        expected_len: Optional[int] = None
+        with opener.open(req, timeout=min(60, wall_timeout)) as resp, open(tmp_path, "wb") as out_f:
+            cl_hdr = resp.headers.get("Content-Length") if resp.headers else None
+            if cl_hdr and str(cl_hdr).strip().isdigit():
+                expected_len = int(str(cl_hdr).strip())
+                if expected_len > max_bytes:
+                    raise CollectorError(
+                        f"直链声明体积 ({expected_len / (1024 * 1024):.1f} MB) 超过安全上限 "
+                        f"({max_bytes / (1024 * 1024):.0f} MB)"
+                    )
+            while True:
+                if time.monotonic() > deadline:
+                    raise CollectorError(f"直链下载超过总耗时上限 ({wall_timeout}s): {clean_url[:80]}")
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    raise CollectorError(
+                        f"直链下载写入字节 ({total_written}) 超过安全上限 ({max_bytes} bytes)"
+                    )
+                out_f.write(chunk)
+        if expected_len is not None and total_written != expected_len:
+            raise CollectorError(
+                f"直链下载不完整 ({total_written} != Content-Length {expected_len} bytes)"
+            )
+        if total_written < 100_000:
+            raise CollectorError(f"直链下载文件异常过小 ({total_written} bytes): {clean_url[:80]}")
+        probe = ffprobe_verify(tmp_path)
+        os.replace(tmp_path, local_path)
+        return {
+            **probe,
+            "local_sha256": _file_sha256(local_path),
+            "download_url": clean_url,
+            "download_method": "direct_link",
+        }
+    except CollectorError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise CollectorError(f"直链下载失败: {exc}") from exc
 
 
 def is_pill_highlighted_yellow(image_path: str, box: OcrBox) -> bool:
@@ -1499,12 +1720,14 @@ class JiuyifangCollector:
         *,
         clean_phone: bool = False,
         fetch_product_info: bool = True,
+        download_mode: str = "auto",
     ) -> None:
         self.adb = adb
         self.ocr = ocr
         self.debug_dir = debug_dir
         self.clean_phone = clean_phone
         self.fetch_product_info = fetch_product_info
+        self.download_mode = (download_mode or "auto").strip().lower()
         os.makedirs(self.debug_dir, exist_ok=True)
         self._shot_seq = 0
 
@@ -1533,12 +1756,13 @@ class JiuyifangCollector:
             "box_count": len(boxes),
         }
 
-    def extract_clipboard_url_via_native_input(self) -> str:
+    def extract_clipboard_url_via_native_input(self, *, allow_any_http: bool = False) -> str:
         """
-        MIUI/Android 12+ 免装 App 精准读取剪贴板中的抖音商品链接：
-        打开本地全新空草稿（绝不发送）→ 点击输入框 → 粘贴或点剪贴板历史 → UIA 读出全文 → 精准退回微信工作台。
+        MIUI/Android 12+ 免装 App 精准读取剪贴板中的链接（抖音商品链接或久一坊官方视频直链）：
+        打开本地全新空草稿（绝不发送）→ 点击输入框 → 粘贴或点剪贴板历史 → UIA 读出全文 → 精准退回微信。
         """
-        print("  [CLIP] 通过原生输入框 + 剪贴板历史提取完整抖音商品链接...")
+        label = "官方视频直链" if allow_any_http else "抖音商品链接"
+        print(f"  [CLIP] 通过原生输入框 + 剪贴板历史提取完整{label}...")
         # 使用唯一临时草稿号避免历史草稿拼接旧链接
         dummy_num = f"999{int(time.time()) % 100000}"
         self.adb.shell(f"am start -a android.intent.action.SENDTO -d smsto:{dummy_num}")
@@ -1550,14 +1774,15 @@ class JiuyifangCollector:
         self.adb.keyevent(279, wait_min=0.7, wait_max=0.9)
         xml_path = os.path.join(self.debug_dir, f"{self._shot_seq:03d}_clip.xml")
         xml_text = self.adb.dump_ui_xml(xml_path)
-        url = parse_ui_xml_for_url(xml_text)
+        parser_fn = parse_ui_xml_for_any_url if allow_any_http else parse_ui_xml_for_url
+        url = parser_fn(xml_text)
 
         if not url:
             # 3) MIUI 剪贴板隐私保护下，点击键盘剪贴板历史图标（✂）再点第一条记录
             self.adb.human_tap(int(w * 0.65), int(h * 0.652), wait_min=0.8, wait_max=1.1, label="打开剪贴板历史")
             self.adb.human_tap(int(w * 0.42), int(h * 0.728), wait_min=0.8, wait_max=1.1, label="选择最新剪贴板链接")
             xml_text = self.adb.dump_ui_xml(xml_path)
-            url = parse_ui_xml_for_url(xml_text)
+            url = parser_fn(xml_text)
 
         # 逐次按返回键，检测到前台回到 com.tencent.mm 立即停止（绝不误退工作台）
         for _ in range(3):
@@ -1568,8 +1793,8 @@ class JiuyifangCollector:
         time.sleep(0.8)
 
         if not url:
-            raise CollectorError("未能从手机剪贴板历史中提取到抖音商品链接，请确认已点击「复制链接」")
-        print(f"  [CLIP] 成功提取链接: {url}")
+            raise CollectorError(f"未能从手机剪贴板历史中提取到{label}，请确认已点击「复制链接」")
+        print(f"  [CLIP] 成功提取{label}: {url[:110]}")
         return url
 
     def _dismiss_transient_dialogs(self, boxes: List[OcrBox], tag: str = "dialog") -> List[OcrBox]:
@@ -1740,8 +1965,54 @@ class JiuyifangCollector:
             except Exception:
                 pass
 
+        file_size_mb = parse_export_file_size_mb(dl_boxes)
+        copy_link_btn = find_text(dl_boxes, "复制链接", y_range=(1200, 1800))
+
+        def _do_direct_download(btn: OcrBox, reason: str) -> Dict[str, Any]:
+            print(f"  [DIRECT-DL] {reason}，走久一坊官方「复制链接」PC 直链拉取（零手机微信空间占用）...")
+            self.adb.human_tap(btn.cx, btn.cy, wait_min=2.0, wait_max=2.8, label="复制视频直链")
+            direct_url = self.extract_clipboard_url_via_native_input(allow_any_http=True)
+            info = download_video_direct_http(
+                direct_url,
+                local_target,
+                timeout=max(180, self.adb.safety.download_timeout_sec),
+            )
+            print(
+                f"  [OK] 直链校验通过: {export_filename} | {info['width']}x{info['height']} "
+                f"| {info['duration_sec']}s | {info['size_bytes'] / (1024 * 1024):.1f} MB"
+            )
+            self._back_to_clip_editor()
+            return {
+                "segment": pill.label,
+                "filename": export_filename,
+                "local_path": local_target,
+                "phone_path": "",
+                "cleaned_from_phone": True,
+                "freed_phone_bytes": 0,
+                "skipped": False,
+                **info,
+            }
+
+        # V3.9: direct 模式或 auto 模式下文件体积 >=120MB（避开微信 125MB 沙盒超时红线）自动走官方复制直链
+        if copy_link_btn and (
+            self.download_mode == "direct"
+            or (
+                self.download_mode == "auto"
+                and file_size_mb is not None
+                and file_size_mb >= WECHAT_SAFE_SIZE_MB
+            )
+        ):
+            reason = (
+                "用户指定 --download-mode direct"
+                if self.download_mode == "direct"
+                else f"识别视频体积 {file_size_mb:.1f} MB ≥ {WECHAT_SAFE_SIZE_MB:.0f} MB 微信安全阈值"
+            )
+            return _do_direct_download(copy_link_btn, reason)
+
         start_btn = find_text(dl_boxes, "开始下载", y_range=(1280, 1550))
         if not start_btn:
+            if copy_link_btn and self.download_mode != "wechat":
+                return _do_direct_download(copy_link_btn, "未找到「开始下载」按钮，自动切官方直链")
             raise CollectorError(f"在「文件下载」页未找到「开始下载」按钮（{export_filename}）")
 
         before_files = self.adb.list_weixin_mp4s()
@@ -1754,8 +2025,18 @@ class JiuyifangCollector:
             if allow_btn:
                 self.adb.human_tap(allow_btn.cx, allow_btn.cy, wait_min=3.5, wait_max=4.5, label="允许保存相册")
 
-        # 轮询等待手机端 /sdcard/Pictures/WeiXin 出现新 mp4 且文件大小稳定
-        remote_name, remote_size = self._wait_for_downloaded_mp4(before_files, export_filename)
+        # 轮询等待手机端 /sdcard/Pictures/WeiXin 出现新 mp4 且文件大小稳定；auto 模式下超时自动降级直链（风控熔断绝不吞掉）
+        try:
+            remote_name, remote_size = self._wait_for_downloaded_mp4(before_files, export_filename)
+        except RiskBlockedError:
+            raise
+        except CollectorError as dl_err:
+            if self.download_mode == "auto":
+                _, retry_boxes = self._capture_and_scan(f"dl_fallback_check_{pill.start_hhmm.replace(':', '')}", check_risk=True)
+                fb_copy = find_text(retry_boxes, "复制链接", y_range=(1200, 1800)) or copy_link_btn
+                if fb_copy:
+                    return _do_direct_download(fb_copy, f"微信相册保存超时/失败({dl_err})，自动降级直链")
+            raise
         remote_path = f"/sdcard/Pictures/WeiXin/{remote_name}"
 
         print(f"  [PULL] 拉取 {remote_path} ({remote_size / (1024 * 1024):.1f} MB) -> {local_target}")
@@ -2014,6 +2295,27 @@ class JiuyifangCollector:
         if copy_btn:
             self.adb.human_tap(copy_btn.cx, copy_btn.cy, wait_min=2.5, wait_max=3.4, label="复制商品链接")
             product_url = self.extract_clipboard_url_via_native_input()
+            # V3.9: 当工作台卡片 SKU 缺失、不足 6 位（可能被截断如 S265）或标题带省略号时，从商品链接反查完整 SKU 与全名
+            _card_truncated = (not card_sku) or (len(card_sku) < 6) or ("..." in card_title) or ("…" in card_title)
+            if _card_truncated and product_url and self.fetch_product_info:
+                try:
+                    pre_fetched = fetch_product_from_url(product_url, download_dir=None, max_images=0)
+                    f_title, f_sku = extract_sku_from_product_info(pre_fetched)
+                    if f_sku:
+                        print(f"  [SKU-SYNC] 工作台卡片 SKU 截断，已通过商品详情链接补全真实 SKU={f_sku}")
+                        card_sku = f_sku
+                    if f_title and (not card_title or len(f_title) > len(card_title)):
+                        card_title = f_title
+                except Exception as pre_err:
+                    print(f"  [SKU-SYNC] 商品详情预查跳过（将启用商品名二级核验）: {pre_err}")
+                if card_sku and card_sku in skip_sku_set:
+                    print(f"  [SKIP] 反查完整 SKU={card_sku} 已在历史/当日账本中，免进剪辑页跳过")
+                    return {
+                        "skipped_processed": True,
+                        "sku_id": card_sku,
+                        "product_name": card_title,
+                        "product_index": product_index,
+                    }
             # 返回后复核当前仍在工作台，如意外退到首页则自动重新进入
             _, boxes = self._capture_and_scan("after_clip_return")
             if detect_screen_state(boxes) != "WORKBENCH":
@@ -2087,39 +2389,76 @@ class JiuyifangCollector:
         )
 
         # 确定落盘目录名（优先按 SKU 命名）；久一坊直播剪辑页默认打开该场第 1 个商品，
-        # 若与工作台选中的 card_sku 不一致，自动点击「搜索商品」切换至精确目标 SKU 防止串品
+        # 采用正向 Fail-Closed 核验：仅当 SKU 精确相等（或无 SKU 时标题核心词核验通过）才放行，否则自动切换并切失败阻断防串品
         _, ed_boxes = self._capture_and_scan("clip_editor_peek")
         title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
         norm_card_sku = re.sub(r"\s+", "", (card_sku or "").upper())
         norm_ed_sku = re.sub(r"\s+", "", (sku_ocr or "").upper())
-        if norm_card_sku and norm_ed_sku and norm_card_sku != norm_ed_sku:
-            print(
-                f"  [SKU-SYNC] 直播剪辑页默认商品 SKU={sku_ocr} != 工作台目标 SKU={card_sku}，"
-                "自动点击「搜索商品」切换至目标款..."
+
+        def _editor_matches_target(ed_sku: str, ed_title: str) -> bool:
+            if norm_card_sku:
+                return bool(ed_sku and ed_sku == norm_card_sku)
+            if card_title:
+                return bool(ed_title and titles_seem_same_product(card_title, ed_title))
+            return True
+
+        if not _editor_matches_target(norm_ed_sku, title_ocr):
+            mismatch_desc = (
+                f"当前剪辑页 SKU={sku_ocr or '缺失'} != 目标 SKU={card_sku}"
+                if norm_card_sku
+                else f"当前剪辑页标题「{title_ocr[:24]}」与工作台卡片「{card_title[:24]}」不匹配"
+            )
+            print(f"  [SKU-SYNC] 直播剪辑页默认商品与目标不符（{mismatch_desc}），自动点击「搜索商品」切换...")
+            switched = False
+            sku_boundary_re = (
+                re.compile(rf"(?<![A-Z0-9]){re.escape(norm_card_sku)}(?![A-Z0-9])")
+                if norm_card_sku
+                else None
             )
             search_btn = find_text(ed_boxes, "搜索商品", y_range=(1550, 1950))
             if search_btn:
                 self.adb.human_tap(search_btn.cx, search_btn.cy, wait_min=1.8, wait_max=2.4, label="剪辑页搜索商品")
                 _, drawer_boxes = self._capture_and_scan("clip_editor_product_drawer")
-                switched = False
                 for swipe_try in range(4):
+                    tapped_wrong_row = False
                     for bx in drawer_boxes:
-                        if norm_card_sku in re.sub(r"\s+", "", bx.text.upper()) and bx.cy > 650:
-                            self.adb.human_tap(bx.cx, bx.cy, wait_min=2.5, wait_max=3.2, label=f"切换目标SKU_{card_sku}")
+                        if bx.cy <= 650:
+                            continue
+                        norm_bx = re.sub(r"\s+", "", bx.text.upper())
+                        hit_by_sku = bool(sku_boundary_re and sku_boundary_re.search(norm_bx))
+                        hit_by_title = bool(
+                            not norm_card_sku and card_title and titles_seem_same_product(card_title, bx.text)
+                        )
+                        if hit_by_sku or hit_by_title:
+                            self.adb.human_tap(bx.cx, bx.cy, wait_min=2.5, wait_max=3.2, label=f"切换目标商品_{card_sku or card_title[:8]}")
                             _, ed_boxes = self._capture_and_scan("clip_editor_after_sku_switch")
                             title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
-                            switched = True
+                            norm_ed_sku = re.sub(r"\s+", "", (sku_ocr or "").upper())
+                            if _editor_matches_target(norm_ed_sku, title_ocr):
+                                switched = True
+                            else:
+                                tapped_wrong_row = True
                             break
                     if switched:
                         break
+                    # 若误点错行导致商品抽屉关闭，先重新点开「搜索商品」再继续翻页
+                    if tapped_wrong_row or detect_screen_state(drawer_boxes) == "CLIP_EDITOR":
+                        reopen_btn = find_text(ed_boxes, "搜索商品", y_range=(1550, 1950))
+                        if not reopen_btn:
+                            break
+                        self.adb.human_tap(reopen_btn.cx, reopen_btn.cy, wait_min=1.8, wait_max=2.4, label="重开商品抽屉")
                     w, h = self.adb.screen_w, self.adb.screen_h
                     self.adb.human_swipe(
                         int(w * 0.5), int(h * 0.80), int(w * 0.5), int(h * 0.35),
                         dur_ms=480, wait_min=1.2, wait_max=1.6, label=f"商品抽屉下翻({swipe_try + 1})"
                     )
                     _, drawer_boxes = self._capture_and_scan(f"clip_editor_drawer_scroll_{swipe_try + 1}")
-                if not switched:
-                    print(f"  [WARN] 未能在直播商品抽屉定位到 {card_sku}，将按实际识别 SKU={sku_ocr} 继续（请 Agent 看图核验）")
+            if not switched:
+                raise SkuSyncMismatchError(
+                    f"[SKU-SYNC FAIL-CLOSED] 未能将直播剪辑页切换至目标商品"
+                    f"（目标 SKU={card_sku or '未知'} / 标题={card_title[:24]}，当前剪辑页 SKU={sku_ocr or '未知'} / 标题={title_ocr[:24]}），"
+                    "已中止下载以严防串品"
+                )
         if sku_ocr and sku_ocr.upper() in skip_sku_set:
             print(f"  [SKIP] 进入剪辑页识别 SKU={sku_ocr} 已在跳过名单中，免下载返回工作台")
             return {
@@ -2394,6 +2733,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-showcase", action="store_true", help="跳过加橱窗步骤")
     p.add_argument("--no-fetch-product", action="store_true", help="跳过调用 fetch_product_link.py")
     p.add_argument("--clean-phone", action="store_true", help="显式启用采集后清理：仅删除本地视频有效且大小及双端 SHA-256 一致的原文件")
+    p.add_argument(
+        "--download-mode",
+        choices=("auto", "direct", "wechat"),
+        default="auto",
+        help="视频下载通道：auto=默认 <120MB 走微信相册、≥120MB 或微信超时自动切换官方「复制链接」PC 直链；direct=始终走直链；wechat=仅走微信相册",
+    )
     p.add_argument("--ignore-clock-check", action="store_true", help="忽略手机时钟偏差检查")
     p.add_argument(
         "--debug-dir",
@@ -2452,6 +2797,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         debug_dir=args.debug_dir,
         clean_phone=args.clean_phone,
         fetch_product_info=not args.no_fetch_product,
+        download_mode=args.download_mode,
     )
 
     if args.mode == "inspect":

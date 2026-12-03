@@ -376,9 +376,15 @@ def stage_analyze(run_arg: str) -> Dict[str, Any]:
             scores=scores,
             cover_candidates=cover_candidates,
             product_profile=product_profile,
+            constraints=constraints,
         )
     except Exception as e:
         print(f"[STAGE-ANALYZE][WARN] 视觉导演简报生成跳过: {e}")
+
+    if digest_artifacts.get("low_topic_coverage"):
+        warnings.append(
+            f"LOW_ON_TOPIC_COVERAGE: 去重后本品有效口播仅 {digest_artifacts.get('eligible_total_dur_s', 0)}s (<38s)，疑似素材偏题，建议复核或弃用换款"
+        )
 
     # 7. 计算候选池哈希快照 (不可篡改证据)
     candidate_pool_hash = compute_candidate_pool_hash(final_candidates)
@@ -450,5 +456,8 @@ def stage_analyze(run_arg: str) -> Dict[str, Any]:
         "director_brief_json": digest_artifacts.get("director_brief_json"),
         "storyboard_sheets": digest_artifacts.get("storyboard_sheets", []),
         "cover_sheet_path": digest_artifacts.get("cover_sheet_path"),
+        "eligible_total_dur_s": digest_artifacts.get("eligible_total_dur_s"),
+        "low_topic_coverage": bool(digest_artifacts.get("low_topic_coverage", False)),
+        "valid_cover_ids": digest_artifacts.get("valid_cover_ids", []),
         "next_step": f"python -m src.cli validate-plan --run {work_dir} --proposal <path_to_sequence_proposal.json>",
     }
