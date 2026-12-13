@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """单元测试：分身抖音定时发布工具核心逻辑（V3.7）。"""
 
+import base64
 import datetime as dt
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -119,6 +125,659 @@ class TestDouyinScheduledPublisher(unittest.TestCase):
         src = (ROOT / "src" / "runtime" / "stages" / "qc_deliver.py").read_text(encoding="utf-8")
         self.assertIn('for auto_key in ("reference_images", "item_images"):', src)
         self.assertIn("if auto_key not in lp and auto_key in sp_prod:", src)
+
+
+class TestV4FastPhoneControl(unittest.TestCase):
+    """V4.0 极速后端 / SKU 库存过滤 / 文末定位 / 拨轮单调 / publish-assist 离线单元测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_find_all_exact_sku_nodes_flags_out_of_stock(self):
+        xml = """
+        <hierarchy>
+          <node text="CONCISETXM【唐小木】立领腰带中长大衣 DY26651" bounds="[396,519][1058,574]" />
+          <node text="无库存" bounds="[900,600][1050,640]" />
+          <node text="【唐小木】蜜熊手工钉钻半高领针织衫 S26576" bounds="[396,900][1058,955]" />
+          <node text="库存 12" bounds="[900,980][1050,1020]" />
+          <node text="【唐小木】百搭半高领针织打底衫 S26776" bounds="[396,1200][1058,1255]" />
+          <node text="已售罄" bounds="[900,1280][1050,1320]" />
+        </hierarchy>
+        """
+        nodes = dsp.find_all_exact_sku_nodes_in_xml(xml, "DY26651")
+        self.assertEqual(len(nodes), 1)
+        self.assertFalse(nodes[0]["in_stock"])
+        self.assertIn("无库存", nodes[0]["stock_texts"])
+
+        nodes2 = dsp.find_all_exact_sku_nodes_in_xml(xml, "S26576")
+        self.assertEqual(len(nodes2), 1)
+        self.assertTrue(nodes2[0]["in_stock"])
+
+        # 全部无库存时精确查找必须返回 None；有库存项优先返回
+        self.assertIsNone(dsp.find_exact_sku_node_in_xml(xml, "DY26651"))
+        self.assertIsNone(dsp.find_exact_sku_node_in_xml(xml, "S26776"))
+        hit = dsp.find_exact_sku_node_in_xml(xml, "S26576")
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit["in_stock"])
+        self.assertEqual(hit["checkbox_xy"], [70, 1025])
+
+        # 前缀误匹配仍然拒绝
+        self.assertEqual(dsp.find_all_exact_sku_nodes_in_xml(xml, "S267"), [])
+
+    def test_find_all_exact_sku_nodes_ambiguous_all_in_stock(self):
+        xml = """
+        <hierarchy>
+          <node text="大衣 DY26651 尺码S" bounds="[396,519][1058,574]" />
+          <node text="大衣 DY26651 尺码M" bounds="[396,841][1058,896]" />
+        </hierarchy>
+        """
+        nodes = dsp.find_all_exact_sku_nodes_in_xml(xml, "DY26651")
+        self.assertEqual(len(nodes), 2)
+        self.assertTrue(all(n["in_stock"] for n in nodes))
+
+    def test_find_sku_tab_switch_target(self):
+        xml = """
+        <hierarchy>
+          <node text="选品车" bounds="[40,300][300,360]" />
+          <node text="我的橱窗" bounds="[380,300][700,360]" />
+          <node text="专属高佣" bounds="[760,300][1040,360]" />
+        </hierarchy>
+        """
+        target = dsp.find_sku_tab_switch_target(xml)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["label"], "我的橱窗")
+        self.assertEqual(target["center_xy"], [540, 330])
+        self.assertIsNone(dsp.find_sku_tab_switch_target("<hierarchy><node text='选品车' /></hierarchy>"))
+
+    def test_verify_publish_copy_text_hashtag_and_compliance(self):
+        ok = dsp.verify_publish_copy_text("秋冬大衣好看 #秋冬穿搭 #大衣 #显瘦 #女装", min_hashtags=4)
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["hashtag_count"], 4)
+        self.assertEqual(ok["violations"], [])
+
+        short = dsp.verify_publish_copy_text("秋冬大衣好看 #秋冬穿搭", min_hashtags=4)
+        self.assertFalse(short["passed"])
+        self.assertEqual(short["hashtag_count"], 1)
+        self.assertTrue(any("话题" in p for p in short["problems"]))
+
+        bad = dsp.verify_publish_copy_text("到手只要¥89.9 #a #b #c #d", min_hashtags=4)
+        self.assertFalse(bad["passed"])
+        self.assertTrue(bad["violations"])
+
+    def test_move_cursor_to_end_sends_repeated_dpad_down_then_move_end(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name)
+        sent = []
+        pub.keyevent = lambda code, wait=0.4: sent.append(code)
+        pub.move_cursor_to_end(wait=0.0)
+        self.assertEqual(sent, [20, 20, 20, 20, 123])
+
+    def test_backend_auto_degrades_to_adb_when_u2_unavailable(self):
+        backend = dsp.FastPhoneBackend("adb", "mock", requested="auto")
+        self.assertEqual(backend.active, "pending")
+        with mock.patch.dict(sys.modules, {"uiautomator2": None}):
+            self.assertFalse(backend.ensure())
+        self.assertEqual(backend.active, "adb")
+        self.assertFalse(backend.is_u2)
+
+    def test_backend_explicit_u2_raises_on_connect_failure(self):
+        backend = dsp.FastPhoneBackend("adb", "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": None}):
+            with self.assertRaises(RuntimeError):
+                backend.ensure()
+
+    def test_backend_u2_reuses_single_device_and_ocr(self):
+        calls = []
+
+        class FakeDevice:
+            def window_size(self):
+                return (1080, 2400)
+
+            def click(self, x, y):
+                calls.append(("click", x, y))
+
+            def screenshot(self, filename):
+                Path(filename).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+            def dump_hierarchy(self):
+                return "<hierarchy><node text='ok' bounds='[0,0][10,10]' /></hierarchy>"
+
+            def press(self, key):
+                calls.append(("press", key))
+
+            def swipe(self, *a, **kw):
+                calls.append(("swipe", a))
+
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = FakeDevice()
+        backend = dsp.FastPhoneBackend("adb", "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}):
+            self.assertTrue(backend.ensure())
+            self.assertTrue(backend.ensure())
+        self.assertEqual(fake_u2.connect.call_count, 1)
+        self.assertEqual(backend.active, "u2")
+
+    def test_publisher_screencap_uses_adb_memory_stream_and_falls_back(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        with mock.patch.object(dsp, "adb_screencap_bytes", return_value=png):
+            out = pub.screencap("shot.png")
+        self.assertEqual(out.read_bytes(), png)
+        self.assertEqual(out, Path(self.tmp.name) / "shot.png")
+
+        fallback_calls = []
+
+        def fake_adb(*args, **kwargs):
+            fallback_calls.append(list(args))
+            target = Path(args[2]) if args[0] == "pull" else None
+            if target:
+                target.write_bytes(b"\x89PNG\r\n\x1a\nfallback")
+            return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+        pub.adb = fake_adb
+        with mock.patch.object(dsp, "adb_screencap_bytes", return_value=None):
+            out2 = pub.screencap("shot2.png")
+        self.assertEqual(out2.read_bytes(), b"\x89PNG\r\n\x1a\nfallback")
+        self.assertIn(["shell", "screencap", "-p", "/data/local/tmp/_dy_pub_scr.png"], fallback_calls)
+
+    def test_input_chinese_text_uses_adbkeyboard_and_restores_ime(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        calls = []
+
+        def fake_adb(*args, **kwargs):
+            calls.append(list(args))
+            if args[:3] == ("shell", "settings", "get"):
+                return subprocess.CompletedProcess(["adb"], 0, "com.sohu.inputmethod.sogou/.SogouIME\n", "")
+            return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+        pub.adb = fake_adb
+        with mock.patch("time.sleep") as mock_sleep:
+            result = pub.input_chinese_text("立领腰带中长大衣")
+        self.assertEqual(result["input_method"], "adbkeyboard_b64")
+        self.assertTrue(result["slow_type"])
+        self.assertGreaterEqual(result["chunks_count"], 4)
+        self.assertIn(["shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], calls)
+        b64_calls = [c for c in calls if "ADB_INPUT_B64" in c]
+        self.assertEqual(len(b64_calls), result["chunks_count"])
+        reconstructed = "".join(base64.b64decode(c[-1]).decode("utf-8") for c in b64_calls)
+        self.assertEqual(reconstructed, "立领腰带中长大衣")
+        self.assertEqual(mock_sleep.call_count, result["chunks_count"] - 1)
+        self.assertEqual(calls[-1], ["shell", "ime", "set", "com.sohu.inputmethod.sogou/.SogouIME"])
+
+        # slow_type=False 保留单次整段发送能力
+        calls.clear()
+        result_fast = pub.input_chinese_text("立领腰带中长大衣", slow_type=False)
+        self.assertFalse(result_fast["slow_type"])
+        self.assertEqual(result_fast["chunks_count"], 1)
+        self.assertEqual(len([c for c in calls if "ADB_INPUT_B64" in c]), 1)
+
+        with self.assertRaises(ValueError):
+            pub.input_chinese_text("   ")
+
+    def test_set_short_title_rejects_noncompliant_copy(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        res = pub.set_short_title("到手只要¥89.9")
+        self.assertFalse(res["accepted"])
+        self.assertTrue(res["violations"])
+
+    def test_publish_assist_fail_closed_without_final_click(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        pub.launch_cloned_douyin = lambda: None
+        pub.check_quota_limit_on_screen = lambda *a, **kw: None
+        pub.dump_xml = lambda name: (
+            '<hierarchy><node text="大衣 DY26651" bounds="[396,519][1058,574]" />'
+            '<node text="无库存" bounds="[900,600][1050,640]" /></hierarchy>'
+        )
+        pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
+        result = pub.publish_assist(
+            sku_id="DY26651", publish_mode="immediate", auto_navigate=False, ignore_local_quota=True
+        )
+        self.assertEqual(result["status"], "NO_IN_STOCK_SKU")
+        self.assertFalse(result["final_publish_clicked"])
+        self.assertTrue(any(s["state"] == "NO_IN_STOCK_SKU" for s in result["states"]))
+        self.assertTrue(any(s["state"] == "QUOTA_OK" for s in result["states"]))
+
+    def test_publish_assist_reports_ambiguous_sku(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        pub.launch_cloned_douyin = lambda: None
+        pub.check_quota_limit_on_screen = lambda *a, **kw: None
+        pub.dump_xml = lambda name: (
+            '<hierarchy><node text="CONCISETXM【唐小木】大衣 DY26651 尺码S" bounds="[396,519][1058,574]" />'
+            '<node text="CONCISETXM【唐小木】大衣 DY26651 尺码M" bounds="[396,841][1058,896]" /></hierarchy>'
+        )
+        pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
+        result = pub.publish_assist(sku_id="DY26651", auto_navigate=False, ignore_local_quota=True)
+        self.assertEqual(result["status"], "AMBIGUOUS_SKU")
+        self.assertEqual(len(result["candidates"]), 2)
+
+    def test_publish_assist_reports_quota_exceeded(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        pub.launch_cloned_douyin = lambda: None
+
+        def raise_quota(*a, **kw):
+            raise dsp.QuotaLimitExceededError("购物车视频数量已经达到限额")
+
+        pub.check_quota_limit_on_screen = raise_quota
+        pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
+        result = pub.publish_assist(publish_mode="immediate", auto_navigate=False, ignore_local_quota=True)
+        self.assertEqual(result["status"], "QUOTA_EXCEEDED")
+        self.assertFalse(result["final_publish_clicked"])
+
+    def test_resolve_picker_delta_is_strictly_linear_no_wrap(self):
+        # 抖音时间滚轮是有界线性滚轮：恒返回 tgt - cur，绝不跨 00/59 回卷
+        self.assertEqual(dsp.resolve_picker_delta(0, 55, wrap=60), 55)
+        self.assertEqual(dsp.resolve_picker_delta(55, 5, wrap=60), -50)
+        self.assertEqual(dsp.resolve_picker_delta(0, 23, wrap=24), 23)
+        self.assertEqual(dsp.resolve_picker_delta(23, 0, wrap=24), -23)
+        self.assertEqual(dsp.resolve_picker_delta(10, 17, wrap=60), 7)
+        self.assertEqual(dsp.resolve_picker_delta(17, 10, wrap=60), -7)
+        self.assertEqual(dsp.resolve_picker_delta(17, 17, wrap=60), 0)
+        self.assertEqual(dsp.resolve_picker_delta(0, 0), 0)
+        # wrap 仅为签名兼容保留，传入与否结果一致
+        self.assertEqual(
+            dsp.resolve_picker_delta(0, 55, wrap=60), dsp.resolve_picker_delta(0, 55)
+        )
+        self.assertEqual(dsp.resolve_picker_delta(2, 5), 3)
+        self.assertEqual(dsp.resolve_picker_delta(5, 2), -3)
+
+    def test_backend_ensure_injects_adb_path_env(self):
+        adb_exe = Path(self.tmp.name) / "platform-tools" / "adb.exe"
+        adb_exe.parent.mkdir(parents=True, exist_ok=True)
+        adb_exe.write_bytes(b"fake-adb")
+
+        class FakeDevice:
+            def window_size(self):
+                return (1080, 2400)
+
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = FakeDevice()
+        backend = dsp.FastPhoneBackend(str(adb_exe), "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": "/usr/bin"}, clear=False
+        ):
+            os.environ.pop("ADBUTILS_ADB_PATH", None)
+            self.assertTrue(backend.ensure())
+            self.assertEqual(os.environ["ADBUTILS_ADB_PATH"], str(adb_exe))
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(adb_exe.parent))
+
+    def test_backend_ensure_skips_env_injection_when_adb_missing(self):
+        backend = dsp.FastPhoneBackend(
+            str(Path(self.tmp.name) / "nope" / "adb.exe"), "mock", requested="auto"
+        )
+        fake_u2 = mock.Mock()
+        fake_u2.connect.side_effect = OSError("no adb")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": "/usr/bin"}, clear=False
+        ):
+            os.environ.pop("ADBUTILS_ADB_PATH", None)
+            self.assertFalse(backend.ensure())
+            self.assertNotIn("ADBUTILS_ADB_PATH", os.environ)
+            self.assertEqual(os.environ["PATH"], "/usr/bin")
+
+    def test_backend_ensure_does_not_duplicate_path_entry(self):
+        adb_exe = Path(self.tmp.name) / "pt" / "adb.exe"
+        adb_exe.parent.mkdir(parents=True, exist_ok=True)
+        adb_exe.write_bytes(b"fake-adb")
+
+        class FakeDevice:
+            def window_size(self):
+                return (1080, 2400)
+
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = FakeDevice()
+        backend = dsp.FastPhoneBackend(str(adb_exe), "mock", requested="u2")
+        existing = os.pathsep.join([str(adb_exe.parent), "/usr/bin"])
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": existing}, clear=False
+        ):
+            self.assertTrue(backend.ensure())
+            self.assertEqual(os.environ["PATH"], existing)
+            self.assertEqual(os.environ["PATH"].count(str(adb_exe.parent)), 1)
+
+    def test_tap_and_swipe_apply_human_coordinate_jitter(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        calls = []
+        pub.adb = lambda *args, **kwargs: calls.append(list(args)) or subprocess.CompletedProcess(["adb"], 0, "", "")
+        with mock.patch("time.sleep"):
+            for _ in range(5):
+                pub.tap(500, 800, wait=0.1)
+                pub.swipe(500, 1800, 500, 1200, duration_ms=350, wait=0.1)
+        tap_calls = [c for c in calls if c[:3] == ["shell", "input", "tap"]]
+        swipe_calls = [c for c in calls if c[:3] == ["shell", "input", "swipe"]]
+        self.assertEqual(len(tap_calls), 5)
+        for c in tap_calls:
+            tx, ty = int(c[3]), int(c[4])
+            self.assertTrue(4 <= abs(tx - 500) <= 7)
+            self.assertTrue(4 <= abs(ty - 800) <= 7)
+        self.assertEqual(len(swipe_calls), 5)
+        for c in swipe_calls:
+            sx1, sy1, sx2, sy2, dur = int(c[3]), int(c[4]), int(c[5]), int(c[6]), int(c[7])
+            self.assertTrue(4 <= abs(sx1 - 500) <= 7)
+            self.assertTrue(4 <= abs(sy1 - 1800) <= 7)
+            self.assertTrue(4 <= abs(sx2 - 500) <= 7)
+            self.assertTrue(4 <= abs(sy2 - 1200) <= 7)
+            self.assertTrue(80 <= dur <= 450)
+
+    def test_backend_close_stops_uiautomator_and_ignores_errors(self):
+        dev = mock.Mock()
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = dev
+        backend = dsp.FastPhoneBackend("adb", "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}):
+            self.assertTrue(backend.ensure())
+        backend.close()
+        dev.stop_uiautomator.assert_called_once()
+        # 再次 close 不应重复调用或抛错
+        backend.close()
+        dev.stop_uiautomator.assert_called_once()
+
+        dev2 = mock.Mock()
+        dev2.stop_uiautomator.side_effect = RuntimeError("device offline")
+        backend._device = dev2
+        backend.close()
+
+
+class TestV41NavigationAndPrecheck(unittest.TestCase):
+    """V4.1 本地限额预检、无线端点自动读取、前段拟人导航状态机与 finally 释放测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tz_bj = dt.timezone(dt.timedelta(hours=8))
+        self.now = dt.datetime(2026, 12, 13, 18, 0, tzinfo=self.tz_bj)
+
+    def test_detect_douyin_publish_screen_from_real_mi10s_xml_patterns(self):
+        home_xml = (
+            '<hierarchy><node content-desc="首页，按钮" bounds="[57,2192][149,2255]" />'
+            '<node content-desc="拍摄，按钮" bounds="[427,2161][642,2291]" /></hierarchy>'
+        )
+        cam_xml = (
+            '<hierarchy><node content-desc="拍摄，按钮" bounds="[402,1781][677,2056]" />'
+            '<node text="分段拍" bounds="[268,1677][463,1801]" />'
+            '<node text="相册" bounds="[762,1986][955,2035]" /></hierarchy>'
+        )
+        album_xml = (
+            '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" />'
+            '<node text="全部" bounds="[67,266][149,321]" />'
+            '<node text="视频" bounds="[283,266][365,321]" />'
+            '<node text="图片" bounds="[499,266][581,321]" /></hierarchy>'
+        )
+        editor_xml = (
+            '<hierarchy><node text="选音乐" bounds="[400,100][600,160]" />'
+            '<node text="剪辑" bounds="[900,400][1000,460]" />'
+            '<node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>'
+        )
+        pub_xml = (
+            '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="添加标题" bounds="[44,781][1058,867]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        pub_modified_xml = (
+            '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" /></hierarchy>'
+        )
+        cover_xml = (
+            '<hierarchy><node text="取消" bounds="[44,112][220,189]" />'
+            '<node text="保存" bounds="[860,112][1036,189]" />'
+            '<node text="相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        tag_xml = (
+            '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" />'
+            '<node text="商品" bounds="[138,1185][220,1240]" />'
+            '<node text="添加作品同款商品" bounds="[708,1185][1036,1240]" />'
+            '<node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>'
+        )
+        prod_xml = (
+            '<hierarchy><node text="选品车" bounds="[40,300][300,360]" />'
+            '<node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>'
+        )
+
+        self.assertEqual(dsp.detect_douyin_publish_screen(home_xml), "HOME_FEED")
+        self.assertEqual(dsp.detect_douyin_publish_screen(cam_xml), "CAMERA_SHOOT")
+        self.assertEqual(dsp.detect_douyin_publish_screen(album_xml), "ALBUM_PICKER")
+        self.assertEqual(dsp.detect_douyin_publish_screen(editor_xml), "VIDEO_EDITOR")
+        self.assertEqual(dsp.detect_douyin_publish_screen(pub_xml), "PUBLISH_PAGE")
+        self.assertEqual(dsp.detect_douyin_publish_screen(pub_modified_xml), "PUBLISH_PAGE")
+        self.assertEqual(dsp.detect_douyin_publish_screen(cover_xml), "COVER_EDITOR")
+        self.assertEqual(dsp.detect_douyin_publish_screen(tag_xml), "TAG_SHEET")
+        self.assertEqual(dsp.detect_douyin_publish_screen(prod_xml), "PRODUCT_SEARCH")
+        self.assertEqual(dsp.detect_douyin_publish_screen("<hierarchy><node text='其他' /></hierarchy>"), "UNKNOWN")
+
+    def test_find_album_first_media_node_picks_top_left_root_view(self):
+        xml = """
+        <hierarchy>
+          <node class="android.widget.RelativeLayout" resource-id="com.ss.android.ugc.aweme:id/x3u" clickable="true" bounds="[0,239][216,349]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[361,349][718,706]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/jqg" clickable="true" bounds="[179,349][357,527]" />
+        </hierarchy>
+        """
+        node = dsp.find_album_first_media_node(xml)
+        self.assertIsNotNone(node)
+        self.assertEqual(node["bounds"], [0, 349, 357, 706])
+        self.assertEqual(node["center_xy"], [178, 527])
+
+    def test_check_local_daily_quota_and_cli_precheck_quota(self):
+        qpath = Path(self.tmp.name) / "publish_queue.json"
+        qpath.write_text(
+            json.dumps(
+                {
+                    "schema_version": "3.9",
+                    "items": [
+                        {"sku_id": "DY26651", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 11:45"},
+                        {"sku_id": "S26576", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 20:20"},
+                        {"sku_id": "S26776", "status": "QUOTA_DEFERRED", "deferred_date": "2026-12-13"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res_today = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="today", now=self.now)
+        self.assertEqual(res_today["target_date"], "2026-12-13")
+        self.assertEqual(res_today["scheduled_count"], 2)
+        self.assertEqual(res_today["remaining"], 0)
+        self.assertTrue(res_today["quota_full"])
+        self.assertEqual(res_today["scheduled_skus"], ["DY26651", "S26576"])
+
+        res_tmr = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="tomorrow", now=self.now)
+        self.assertEqual(res_tmr["target_date"], "2026-12-14")
+        self.assertFalse(res_tmr["quota_full"])
+        self.assertEqual(res_tmr["remaining"], 2)
+
+        rc_full = dsp.main(
+            ["--action", "precheck-quota", "--queue-path", str(qpath), "--daily-quota", "2", "--schedule-date", "2026-12-13"]
+        )
+        self.assertEqual(rc_full, 3)
+
+        rc_ok = dsp.main(
+            ["--action", "precheck-quota", "--queue-path", str(qpath), "--daily-quota", "2", "--schedule-date", "2026-12-14"]
+        )
+        self.assertEqual(rc_ok, 0)
+
+    def test_resolve_default_wireless_serial_precedence(self):
+        cache1 = Path(self.tmp.name) / "cache1.json"
+        cache1.write_text(json.dumps({"serial": "10.0.0.1:5555"}), encoding="utf-8")
+        with mock.patch.object(dsp, "DEFAULT_WIRELESS_CACHE_PATH", str(cache1)):
+            with mock.patch.dict(os.environ, {"ADB_WIRELESS_TARGET": "10.0.0.2:5555"}, clear=False):
+                self.assertEqual(dsp.resolve_default_wireless_serial("10.0.0.9:5555"), "10.0.0.9:5555")
+                self.assertEqual(dsp.resolve_default_wireless_serial(""), "10.0.0.2:5555")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADB_WIRELESS_TARGET", None)
+                self.assertEqual(dsp.resolve_default_wireless_serial(""), "10.0.0.1:5555")
+
+    def test_navigate_to_publish_page_full_sequence(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node content-desc="首页，按钮" bounds="[57,2192][149,2255]" /><node content-desc="拍摄，按钮" bounds="[427,2161][642,2291]" /></hierarchy>',
+                '<hierarchy><node text="分段拍" bounds="[268,1677][463,1801]" /><node text="相册" bounds="[762,1986][955,2035]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="全部" bounds="[67,266][149,321]" /><node text="视频" bounds="[283,266][365,321]" /><node text="图片" bounds="[499,266][581,321]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>',
+                '<hierarchy><node text="剪辑" bounds="[900,400][1000,460]" /><node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>',
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.navigate_to_publish_page(pause_range=(0.0, 0.0))
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(
+            res["steps"],
+            [
+                "TAP_HOME_SHOOT",
+                "TAP_CAMERA_ALBUM",
+                "TAP_ALBUM_VIDEO_TAB",
+                "TAP_ALBUM_FIRST_VIDEO",
+                "TAP_ALBUM_NEXT",
+                "TAP_EDITOR_NEXT",
+            ],
+        )
+        self.assertEqual(len(taps), 6)
+
+    def test_apply_custom_cover_from_album_sequence(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.apply_custom_cover_from_album(pause_range=(0.0, 0.0))
+        self.assertTrue(res["cover_applied"])
+        self.assertEqual(
+            res["steps"],
+            ["TAP_EDIT_COVER", "TAP_COVER_ALBUM", "TAP_COVER_FIRST_IMAGE", "TAP_COVER_SAVE"],
+        )
+        self.assertEqual(len(taps), 4)
+
+    def test_open_product_tag_and_check_quota_normal_and_fail_closed(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.check_quota_limit_on_screen = lambda *a, **kw: None
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="添加标签" bounds="[132,1781][296,1834]" /></hierarchy>',
+                '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" /><node text="添加作品同款商品" bounds="[708,1185][1036,1240]" /><node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>',
+                '<hierarchy><node text="选品车" bounds="[40,300][300,360]" /><node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.open_product_tag_and_check_quota(pause_range=(0.0, 0.0))
+        self.assertTrue(res["quota_ok"])
+        self.assertEqual(res["screen"], "PRODUCT_SEARCH")
+
+        # 命中限额弹窗时必须原样抛出 QuotaLimitExceededError
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub2.tap = lambda x, y, wait=0.0, **kw: None
+        pub2.check_quota_limit_on_screen = mock.Mock(
+            side_effect=dsp.QuotaLimitExceededError("购物车视频数量已经达到限额")
+        )
+        xml_seq2 = iter(
+            [
+                '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" /><node text="添加作品同款商品" bounds="[708,1185][1036,1240]" /><node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>',
+            ]
+        )
+        pub2.dump_xml = lambda name: next(xml_seq2)
+        with self.assertRaises(dsp.QuotaLimitExceededError):
+            pub2.open_product_tag_and_check_quota(pause_range=(0.0, 0.0))
+
+    def test_publish_assist_local_quota_full_early_exit_and_finally_closes_backend(self):
+        qpath = Path(self.tmp.name) / "publish_queue.json"
+        today_str = dsp.resolve_beijing_now().strftime("%Y-%m-%d")
+        qpath.write_text(
+            json.dumps(
+                {
+                    "schema_version": "3.9",
+                    "items": [
+                        {"sku_id": "A1", "status": "SCHEDULED", "scheduled_datetime": f"{today_str} 11:45"},
+                        {"sku_id": "A2", "status": "SCHEDULED", "scheduled_datetime": f"{today_str} 20:20"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._backend.close = mock.Mock()
+        pub.launch_cloned_douyin = mock.Mock()
+        res = pub.publish_assist(
+            queue_path=str(qpath),
+            daily_quota=2,
+            publish_mode="immediate",
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(res["status"], "LOCAL_QUOTA_FULL")
+        self.assertFalse(res["final_publish_clicked"])
+        self.assertIn("precheck_quota", res["step_timings_ms"])
+        pub.launch_cloned_douyin.assert_not_called()
+        pub._backend.close.assert_called_once()
+
+    def test_publish_assist_full_auto_navigate_happy_path_and_finally_closes_backend(self):
+        qpath = Path(self.tmp.name) / "empty_queue.json"
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._backend.close = mock.Mock()
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.push_and_scan_media = lambda v, c, tag="": ("DY26651-00000000000000000000000000000000", "/r/v.mp4", "/r/c.jpg")
+        pub.launch_cloned_douyin = lambda: None
+        pub.navigate_to_publish_page = lambda **kw: {"screen": "PUBLISH_PAGE", "steps": ["TAP_HOME_SHOOT"]}
+        pub.apply_custom_cover_from_album = lambda **kw: {"cover_applied": True, "steps": ["TAP_EDIT_COVER"]}
+        pub.open_product_tag_and_check_quota = lambda **kw: {"quota_ok": True, "steps": ["TAP_ADD_TAG"]}
+        pub.set_short_title = lambda t: {"accepted": True, "short_title": t, "violations": []}
+        pub.append_hashtag_chips = lambda count=4: {"added_hashtags": ["#a", "#b", "#c", "#d"], "count": 4}
+        pub.verify_publish_copy_on_screen = lambda min_hashtags=4: {
+            "passed": True,
+            "hashtag_count": 4,
+            "screen_text_found": True,
+            "problems": [],
+        }
+        pub.screencap = lambda name: Path(self.tmp.name) / "ready.png"
+
+        xml_seq = iter(
+            [
+                # 首次选品车无结果，存在「我的橱窗」Tab
+                '<hierarchy><node text="选品车" bounds="[40,300][300,360]" /><node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>',
+                # 切换「我的橱窗」后命中唯一有库存 SKU
+                '<hierarchy><node text="CONCISETXM【唐小木】立领腰带中长大衣 DY26651" bounds="[396,519][1058,574]" /></hierarchy>',
+                # 发布页（触发 append_hashtag_chips）
+                '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+
+        res = pub.publish_assist(
+            video="v.mp4",
+            cover="c.jpg",
+            sku_id="DY26651",
+            short_title="立领腰带中长大衣",
+            publish_mode="immediate",
+            queue_path=str(qpath),
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(res["status"], "AWAITING_FINAL_CONFIRM")
+        self.assertFalse(res["final_publish_clicked"])
+        self.assertIn("navigate_to_publish_page", res["step_timings_ms"])
+        self.assertIn("apply_custom_cover", res["step_timings_ms"])
+        self.assertIn("open_product_tag_and_check_quota", res["step_timings_ms"])
+        self.assertIn("sku_match", res["step_timings_ms"])
+        self.assertTrue(any(s["state"] == "SKU_TAB_SWITCHED" for s in res["states"]))
+        self.assertTrue(any(s["state"] == "SKU_MATCHED" for s in res["states"]))
+        pub._backend.close.assert_called_once()
 
 
 if __name__ == "__main__":

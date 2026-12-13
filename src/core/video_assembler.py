@@ -190,6 +190,7 @@ def build_clip_filter(
     parts = []
     if effect == "hflip":
         parts.append("hflip")
+    parts.append(f"scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=increase:flags=lanczos")
     parts.append(f"crop={OUT_W}:{OUT_H}:(iw-{OUT_W})/2:0")
     if abs(speed - 1.0) > 1e-4:
         parts.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")

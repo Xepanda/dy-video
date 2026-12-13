@@ -207,22 +207,11 @@ def run_adb_with_reconnect(
     retry_on_disconnect: bool = True,
     allow_mdns: bool = True,
 ) -> Tuple[subprocess.CompletedProcess, str]:
-    """执行设备级 ADB 命令，支持无线会话断连/超时自动 `adb connect` 恢复并重试 1 次。
+    """执行设备级 ADB 命令，乐观直连优先，仅在瞬时断连时 `adb connect` 恢复并重试 1 次。
 
     注意：对 `rm` 等破坏性命令请传 `retry_on_disconnect=False`，绝不在模糊传输失败或超时后重复删除。
     """
     active_serial = (serial or "").strip()
-    if is_wireless_serial(active_serial):
-        try:
-            dev_res = _run_raw(adb_path, ["devices"], timeout=10)
-            state = _device_state_from_list(dev_res.stdout or "", active_serial)
-        except subprocess.TimeoutExpired:
-            state = None
-        if state != "device":
-            active_serial = ensure_wireless_connected(
-                adb_path, active_serial, allow_mdns=allow_mdns, retries=2
-            )
-
     try:
         res = _run_raw(adb_path, ["-s", active_serial, *args], timeout=timeout, binary=binary)
     except subprocess.TimeoutExpired:
@@ -253,3 +242,38 @@ def run_adb_with_reconnect(
             stderr=res.stderr,
         )
     return res, active_serial
+
+
+PNG_MAGIC: bytes = b"\x89PNG\r\n\x1a\n"
+
+
+def adb_screencap_bytes(
+    adb_path: str,
+    serial: str,
+    *,
+    timeout: int = 20,
+    allow_mdns: bool = True,
+) -> Optional[bytes]:
+    """经 `exec-out screencap -p` 直接取回 PNG 二进制流（手机零落盘、零 pull、零 rm）。
+
+    失败（命令非 0、超时或 PNG 魔数不符）一律返回 None，由调用方回退落盘拉取模式。
+    """
+    try:
+        res, _ = run_adb_with_reconnect(
+            adb_path,
+            serial,
+            ["exec-out", "screencap", "-p"],
+            check=False,
+            timeout=timeout,
+            binary=True,
+            retry_on_disconnect=False,
+            allow_mdns=allow_mdns,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    if res.returncode != 0:
+        return None
+    data = res.stdout if isinstance(res.stdout, bytes) else bytes(res.stdout or b"")
+    if not data or not data.startswith(PNG_MAGIC):
+        return None
+    return data

@@ -94,6 +94,41 @@ def _resolve_cover_size(framing_params: Optional[Dict[str, Any]] = None) -> Tupl
     return OUT_W, OUT_H
 
 
+# 源分辨率分级标定：720p 源上采样到 1080x1440 存在约 1.5x 插值平滑，
+# 放大后 Laplacian 方差天然低于 1080p 源，必须按源分辨率分档下发清晰度门禁。
+TIER_1080P_MIN_SIDE = 1000
+TIER_720P_MAX_SIDE = 760
+
+
+def resolve_sharpness_tier(
+    src_w: int,
+    src_h: int,
+    cover_c: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """按源视频实际分辨率分级标定 `post_scale_sharpness` 门禁，返回档位与生效阈值。"""
+    c = cover_c or {}
+    sharp_min = float(c.get("sharpness_min", 200))
+    sharp_floor = float(c.get("sharp_admission_min", 80))
+    short_side = int(min(int(src_w or 0), int(src_h or 0)))
+    if short_side >= TIER_1080P_MIN_SIDE:
+        tier = "1080p+"
+        effective = sharp_min
+    elif short_side <= TIER_720P_MAX_SIDE:
+        tier = "720p"
+        default_720 = max(sharp_floor, round(sharp_min * 0.45, 1))
+        effective = float(c.get("sharpness_min_720p", default_720))
+    else:
+        tier = "1080p+"
+        effective = sharp_min
+    return {
+        "source_resolution": f"{int(src_w or 0)}x{int(src_h or 0)}",
+        "source_short_side": short_side,
+        "resolution_tier": tier,
+        "effective_sharpness_min": round(float(effective), 1),
+        "base_sharpness_min": round(sharp_min, 1),
+    }
+
+
 def _smart_center_crop_cover(frame_bgr: np.ndarray, out_w: int, out_h: int, center_y_ratio: float = 0.28) -> np.ndarray:
     """等比裁切任意输入帧为目标封面尺寸（默认偏上构图保护人像头部与上装主体，绝不拉伸变形）。"""
     h, w = frame_bgr.shape[:2]
@@ -324,7 +359,6 @@ def extract_cover_candidates(
     top_k = top_k or int(cover_c.get("top_k", 5))
     sample_step_sec = sample_step_sec or float(cover_c.get("scan_step_sec", 1.5))
     scan_limit_sec = scan_limit_sec or float(cover_c.get("scan_limit_sec", 180))
-    sharp_min = float(cover_c.get("sharpness_min", 200))  # 放大后清晰度门禁（post_scale）
     sharp_floor = float(cover_c.get("sharp_admission_min", 80))       # 扫描绝对地板
     sharp_ratio = float(cover_c.get("sharp_relative_ratio", 0.8))     # 相对素材分位校准
     shoulder_dz_soft = float(cover_c.get("shoulder_dz_soft", SHOULDER_DZ_SOFT))
@@ -360,6 +394,13 @@ def extract_cover_candidates(
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    sharp_tier = resolve_sharpness_tier(src_w, src_h, cover_c)
+    effective_sharp_min = float(sharp_tier["effective_sharpness_min"])
+    print(f"[EXTRACT-COVER v2] 源分辨率 {sharp_tier['source_resolution']}"
+          f"（档位 {sharp_tier['resolution_tier']}）：放大后清晰度门禁 "
+          f"{effective_sharp_min}（基准 {sharp_tier['base_sharpness_min']}）")
 
     print(f"[EXTRACT-COVER v2] 扫描前 {min(total_frames / fps, scan_limit_sec):.1f}s"
           f"（步长 {sample_step_sec}s）：严格正面 + 人脸质量 + 水平 1:6:1 构图")
@@ -542,8 +583,9 @@ def extract_cover_candidates(
         score = s_width + s_sharp + s_face + s_yaw + s_frontal
         if not f_meta["knees_visible"]:
             score -= 25.0
-        if f_meta["post_scale_sharpness"] < sharp_min:
-            score -= 20.0  # 放大糊脸罚分
+        if f_meta["post_scale_sharpness"] < effective_sharp_min:
+            score -= 20.0  # 放大糊脸罚分（按源分辨率分级阈值）
+        f_meta.update(sharp_tier)
 
         raw_candidates.append({
             "timestamp": round(curr_t, 2),
@@ -684,6 +726,9 @@ def extract_cover_candidates(
             "background_text_ratio": (item.get("background_text") or {}).get("ratio"),
             "background_text_passed": (item.get("background_text") or {}).get("passed"),
             "ocr_fallback": bool(item.get("ocr_fallback", False)),
+            "source_resolution": sharp_tier["source_resolution"],
+            "resolution_tier": sharp_tier["resolution_tier"],
+            "effective_sharpness_min": effective_sharp_min,
             "framing": item["framing"],
             "description": (
                 f"严格正面立姿 @{item['timestamp']:.1f}s, 人像宽占比 "
