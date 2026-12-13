@@ -97,19 +97,82 @@ def _mean(values: List[float]) -> float:
     return (sum(values) / len(values)) if values else 0.0
 
 
+#: 实盘 schema 的键名别名（`2026-12-13_tangxiaomu_input.json` 用 videos / jiuyifang_orders / audience_profile）
+WORKS_KEY_ALIASES: Tuple[str, ...] = ("works", "videos", "douyin_videos")
+ORDERS_KEY_ALIASES: Tuple[str, ...] = ("orders", "jiuyifang_orders")
+FAN_KEY_ALIASES: Tuple[str, ...] = ("fan_profile", "audience_profile")
+
+#: 逐作品缺失时回退到 account_summary 的 7 日均值字段
+SUMMARY_FALLBACK_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("completion_5s_rate", "completion_5s_rate_7d"),
+    ("avg_watch_sec", "avg_watch_sec_7d"),
+    ("bounce_2s_rate", "bounce_2s_rate_7d"),
+    ("completion_rate", "completion_rate_7d"),
+)
+
+
+def _pick(payload: Dict[str, Any], aliases) -> Any:
+    """按别名顺序取第一个非空值。"""
+    for key in aliases:
+        v = payload.get(key)
+        if v:
+            return v
+    return None
+
+
+def _present_mean(works: List[Dict[str, Any]], field: str) -> Tuple[List[float], bool]:
+    """只对**显式提供**该字段的作品求均值（缺失不得当 0 稀释）。
+
+    返回 (值列表, 是否有任何作品显式提供)。
+    """
+    vals = [float(_num(w[field])) for w in works
+            if isinstance(w, dict) and w.get(field) is not None]
+    return vals, bool(vals)
+
+
+def _order_price(order: Dict[str, Any]) -> float:
+    """订单单价：`price` 缺失或 <= 0 时依次回退 `gmv` / `pay_amount`。
+
+    实盘订单行常只有 `gmv` / `pay_amount` 而无 `price`，不回退会让
+    价格带全部落到「未知」，GPM 与推荐价格带失真。
+    """
+    price = _num(order.get("price"))
+    if price > 0:
+        return price
+    for key in ("gmv", "pay_amount"):
+        v = _num(order.get(key))
+        if v > 0:
+            return v
+    return 0.0
+
+
 # ---------------------------------------------------------------- 指标计算
 
-def compute_works_metrics(works: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """作品维度指标：零推流压流率 / 2s 跳出 / 完播 / 五维互动率。"""
+def compute_works_metrics(works: List[Dict[str, Any]],
+                          account_summary: Dict[str, Any] = None) -> Dict[str, Any]:
+    """作品维度指标：零推流压流率 / 2s 跳出 / 完播 / 五维互动率。
+
+    `account_summary` 可选（实盘 schema 提供的账号 7 日均值）：
+      · 各比率字段只对**显式提供**该字段的作品求均值，避免缺失被当 0 稀释；
+      · 逐作品均未提供时回退读取 `account_summary` 的 `*_7d` 字段；
+      · 逐作品互动率合计全 0 时保留 `account_engagement_rate` 参考字段。
+    """
+    summary = account_summary or {}
     n = len(works)
     plays_list = [_num(w.get("plays")) for w in works]
     zero_push = [w for w, p in zip(works, plays_list) if p < ZERO_PUSH_PLAYS]
     total_plays = sum(plays_list)
 
-    bounce = [_num(w.get("bounce_2s_rate")) for w in works]
-    comp5 = [_num(w.get("completion_5s_rate")) for w in works]
-    comp = [_num(w.get("completion_rate")) for w in works]
-    watch = [_num(w.get("avg_watch_sec")) for w in works]
+    def _avg(field: str, summary_key: str) -> float:
+        vals, has = _present_mean(works, field)
+        if has:
+            return _mean(vals)
+        return _num(summary.get(summary_key)) if summary else 0.0
+
+    bounce_avg = _avg("bounce_2s_rate", "bounce_2s_rate_7d")
+    comp5_avg = _avg("completion_5s_rate", "completion_5s_rate_7d")
+    comp_avg = _avg("completion_rate", "completion_rate_7d")
+    watch_avg = _avg("avg_watch_sec", "avg_watch_sec_7d")
 
     engagement: Dict[str, float] = {}
     engagement_totals: Dict[str, float] = {}
@@ -118,19 +181,24 @@ def compute_works_metrics(works: List[Dict[str, Any]]) -> Dict[str, Any]:
         engagement_totals[key] = total
         engagement[key] = _rate(total, total_plays)
 
-    return {
+    out: Dict[str, Any] = {
         "works_count": n,
         "total_plays": total_plays,
         "zero_push_count": len(zero_push),
         "zero_push_rate": _rate(len(zero_push), n),
         "zero_push_titles": [str(w.get("title") or "") for w in zero_push][:10],
-        "bounce_2s_rate_avg": _mean(bounce),
-        "completion_5s_rate_avg": _mean(comp5),
-        "completion_rate_avg": _mean(comp),
-        "avg_watch_sec_avg": _mean(watch),
+        "bounce_2s_rate_avg": bounce_avg,
+        "completion_5s_rate_avg": comp5_avg,
+        "completion_rate_avg": comp_avg,
+        "avg_watch_sec_avg": watch_avg,
         "engagement_rates": engagement,
         "engagement_totals": engagement_totals,
     }
+    if summary and not any(v > 0 for v in engagement.values()):
+        acct_eng = summary.get("engagement_rate_7d")
+        if acct_eng is not None:
+            out["account_engagement_rate"] = _num(acct_eng)
+    return out
 
 
 def compute_order_metrics(orders: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -148,7 +216,7 @@ def compute_order_metrics(orders: List[Dict[str, Any]]) -> Dict[str, Any]:
             continue
         sku = str(o.get("sku") or "").strip()
         cat = str(o.get("category") or "未分类")
-        price = _num(o.get("price"))
+        price = _order_price(o)
         band = _price_band(price) if price > 0 else "未知"
         status = str(o.get("status") or "paid").lower()
         gmv = _num(o.get("gmv"))
@@ -234,7 +302,7 @@ def compute_gpm(works: List[Dict[str, Any]],
             continue
         gmv = _num(o.get("gmv"))
         cat = str(o.get("category") or "未分类")
-        price = _num(o.get("price"))
+        price = _order_price(o)
         gmv_by_cat[cat] = gmv_by_cat.get(cat, 0.0) + gmv
         band = _price_band(price) if price > 0 else "未知"
         gmv_by_band[band] = gmv_by_band.get(band, 0.0) + gmv
@@ -493,20 +561,25 @@ def build_next_batch_guidance(metrics: Dict[str, Any],
 def diagnose_account_performance(payload: Dict[str, Any]) -> Dict[str, Any]:
     """短视频账号表现诊断主入口。
 
-    payload 支持键：works / fan_profile / orders（均容错缺失）。
+    payload 支持键：works / fan_profile / orders（均容错缺失），并兼容实盘
+    schema 别名：works ← videos | douyin_videos；orders ← jiuyifang_orders；
+    fan_profile ← audience_profile；可选 account_summary（账号 7 日均值兜底）。
     返回：metrics + diagnoses（P0/P1/P2）+ next_batch_guidance。
     """
     payload = payload or {}
-    works = payload.get("works") or []
-    orders = payload.get("orders") or []
-    fan_profile = payload.get("fan_profile") or {}
+    works = _pick(payload, WORKS_KEY_ALIASES) or []
+    orders = _pick(payload, ORDERS_KEY_ALIASES) or []
+    fan_profile = _pick(payload, FAN_KEY_ALIASES) or {}
+    account_summary = payload.get("account_summary") or {}
 
     metrics = {
-        "works": compute_works_metrics(works),
+        "works": compute_works_metrics(works, account_summary),
         "orders": compute_order_metrics(orders),
         "gpm": compute_gpm(works, orders),
         "fan": compute_fan_mismatch(fan_profile),
     }
+    if account_summary:
+        metrics["account_summary"] = account_summary
     diagnoses = build_diagnoses(metrics)
     guidance = build_next_batch_guidance(metrics, diagnoses)
     return {

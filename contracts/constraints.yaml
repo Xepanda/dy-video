@@ -88,7 +88,7 @@ cover:
     white_sat_max: 20             # 近白判定：饱和度上限（max-min < 此值）
     edge_band_ratio: 0.05         # 全封面左右边缘条带宽度占比
     sticker_band_ratio: 0.08      # 贴图卡片内部左右条带宽度占比
-    max_sticker_white_ratio: 0.65 # 贴图条带近白占比上限（超出即 BLOCK）
+    max_sticker_white_ratio: 0.35 # 贴图条带近白占比上限（超出即 BLOCK；实盘羽化稀释漏检后收紧）
     max_edge_white_ratio: 0.90    # 全图左右柱状白边近白占比上限（超出即 BLOCK）
     natural_white_ratio: 0.90     # 卡片整体近白占比 ≥ 此值视为纯白自然背景例外
   sharpness_min: 100              # C1 归一化放大后清晰度门禁（兼容浅景深直播间虚化背景，仍拦截运动糊脸）

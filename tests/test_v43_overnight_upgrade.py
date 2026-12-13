@@ -367,6 +367,93 @@ def test_qc_audit_cover_enables_white_border_gate():
         assert a.report["all_passed"] is False
 
 
+# ---- 实盘收口：阈值收紧 + BGR 亮度权重 + 外缘羽化内移条带 ----
+
+def test_white_border_threshold_tightened_to_035():
+    """实盘漏检后 max_sticker_white_ratio 由 0.65 收紧为 0.35（yaml 与代码同口径）。"""
+    from src.qc.qc_auditor import COVER_WHITE_BORDER_DEFAULTS
+    assert float(_cons()["cover"]["white_border"]["max_sticker_white_ratio"]) == 0.35
+    assert float(COVER_WHITE_BORDER_DEFAULTS["max_sticker_white_ratio"]) == 0.35
+
+
+def test_white_mask_uses_bgr_channel_weights():
+    """cv2_imread 返回 BGR：亮度权重必须是 0.0722*B + 0.7152*G + 0.2126*R。
+
+    判据用一对**权重敏感**的近白像素（sat = max-min = 19 < 20）：
+      · 暖白 RGB=(249,237,230) → 正确 luma≈239.1（>238，近白成立）；
+      · 冷白 RGB=(230,237,249) → 正确 luma≈236.4（<238，近白不成立）。
+    若把 B 当 R（旧 RGB 权重），两者结论会**完全互换**。
+    """
+    from src.qc.qc_auditor import inspect_cover_white_borders
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = _cons()["cover"]["white_border"]
+        x0, y0, cw = 800, 400, 240
+        meta = {"elements": {"sticker_1": {"box": [x0, y0, x0 + cw, y0 + cw]}}}
+
+        def _card_ratio(rgb, name):
+            arr = np.random.default_rng(41).integers(
+                40, 160, size=(1440, 1080, 3), dtype=np.uint8)
+            # PIL 按 RGB 写盘；cv2_imread 读回时通道顺序为 BGR
+            arr[y0:y0 + cw, x0:x0 + cw] = np.array(rgb, dtype=np.uint8)
+            p = os.path.join(tmp, name)
+            Image.fromarray(arr).save(p)      # PNG：无 JPEG 色偏
+            res = inspect_cover_white_borders(p, meta, cfg)
+            return res["stickers"][0]["card_white_ratio"]
+
+        warm = _card_ratio((249, 237, 230), "warm.png")
+        cool = _card_ratio((230, 237, 249), "cool.png")
+        assert warm > 0.9, f"暖白应判为近白（BGR 权重正确）: {warm}"
+        assert cool < 0.1, f"冷白不应判为近白（BGR 权重错误时会误判）: {cool}"
+
+
+def test_feathered_sticker_side_bars_are_blocked():
+    """带外缘羽化的白柱边卡片必须被 BLOCK（内移条带兜底，防羽化稀释漏检）。"""
+    from src.qc.qc_auditor import inspect_cover_white_borders
+    with tempfile.TemporaryDirectory() as tmp:
+        arr = np.random.default_rng(21).integers(40, 160, size=(1440, 1080, 3),
+                                                 dtype=np.uint8)
+        # 卡片 240x240：外缘 10px 羽化（半透明灰，非近白），其内 20px 纯白柱边
+        x0, y0, cw = 800, 400, 240
+        card = arr[y0:y0 + cw, x0:x0 + cw]
+        card[:, :] = np.random.default_rng(22).integers(
+            40, 160, size=(cw, cw, 3), dtype=np.uint8)
+        feather = 10
+        card[:, :feather] = 150           # 羽化带：灰阶，非近白
+        card[:, cw - feather:] = 150
+        card[:, feather:feather + 20] = 255
+        card[:, cw - feather - 20:cw - feather] = 255
+        arr[y0:y0 + cw, x0:x0 + cw] = card
+        p = os.path.join(tmp, "feathered.jpg")
+        Image.fromarray(arr).save(p)
+        meta = {"elements": {"sticker_1": {"box": [x0, y0, x0 + cw, y0 + cw]}}}
+        res = inspect_cover_white_borders(p, meta, _cons()["cover"]["white_border"])
+        assert res["passed"] is False, f"羽化白柱边漏检: {res}"
+        assert any("白柱边" in v for v in res["violations"])
+        st = res["stickers"][0]
+        assert st["pad_px"] >= 2, "宽卡片必须启用内移条带"
+        assert st["left_inner_white_ratio"] > st["left_outer_white_ratio"], \
+            f"内移条带应高于被羽化稀释的外侧条带: {st}"
+
+
+def test_full_bleed_trimmed_sticker_card_passes():
+    """V4.3 裁白边后的全幅铺满卡片必须 PASS（无白柱边）。"""
+    from src.qc.qc_auditor import inspect_cover_white_borders
+    with tempfile.TemporaryDirectory() as tmp:
+        arr = np.random.default_rng(31).integers(40, 160, size=(1440, 1080, 3),
+                                                 dtype=np.uint8)
+        x0, y0, cw = 800, 400, 240
+        arr[y0:y0 + cw, x0:x0 + cw] = np.random.default_rng(32).integers(
+            40, 160, size=(cw, cw, 3), dtype=np.uint8)
+        p = os.path.join(tmp, "fullbleed.jpg")
+        Image.fromarray(arr).save(p)
+        meta = {"elements": {"sticker_1": {"box": [x0, y0, x0 + cw, y0 + cw]}}}
+        res = inspect_cover_white_borders(p, meta, _cons()["cover"]["white_border"])
+        assert res["passed"] is True, f"全幅裁切卡片不应被误拦: {res}"
+        st = res["stickers"][0]
+        assert st["left_white_ratio"] <= 0.35
+        assert st["right_white_ratio"] <= 0.35
+
+
 # ================================================================ 模块 C
 
 def test_scorer_ranks_seasonal_low_ticket_first():
@@ -490,6 +577,34 @@ def test_pinned_comment_compliance_assert_raises():
         _assert_pinned_comment_compliant("加微信领福利")
     with pytest.raises(AssertionError):
         _assert_pinned_comment_compliant("私信我送运费险")
+
+
+def test_pinned_comment_display_cleaning():
+    """实盘收口：置顶话术去机械前缀，读起来像真人口语。"""
+    from scripts.douyin_scheduled_publisher import (
+        PINNED_COMMENT_FORBIDDEN_TOKENS,
+        _clean_display_category, _clean_display_title, generate_pinned_comment)
+
+    # a) 品类层级串取末级
+    assert _clean_display_category("女鞋/雪地靴") == "雪地靴"
+    assert _clean_display_category("女装>鹅绒服") == "鹅绒服"
+    assert _clean_display_category("女装") == "女装"
+    assert _clean_display_category("") == ""
+
+    # b) 标题去前导英文品牌码 / 括号前缀 / 前导 SKU 码
+    assert _clean_display_title("CONCISETXM【唐小木】雪地靴 YR26199") == "雪地靴 YR26199"
+    assert _clean_display_title("[唐小木] B0807 羊毛毛衣") == "羊毛毛衣"
+    assert _clean_display_title("雪地靴") == "雪地靴"
+
+    # c) 端到端：话术不含分隔符与机械前缀
+    text = generate_pinned_comment("CONCISETXM【唐小木】雪地靴 YR26199",
+                                   "女鞋/雪地靴", ["米白"])
+    assert "/" not in text, f"层级分隔符未清洗: {text}"
+    assert "CONCISETXM" not in text, f"英文品牌码未清洗: {text}"
+    assert "【唐小木】" not in text, f"括号前缀未清洗: {text}"
+    assert text.startswith("姐妹们挑雪地靴别纠结～"), f"开场白不自然: {text}"
+    for tok in PINNED_COMMENT_FORBIDDEN_TOKENS:
+        assert tok not in text, f"清洗后命中违禁词: {tok}"
 
 
 def test_five_dim_audit_vertical_consistent():
@@ -669,3 +784,112 @@ def test_diagnose_handles_empty_payload():
     assert r["metrics"]["works"]["works_count"] == 0
     assert r["metrics"]["orders"]["orders_count"] == 0
     assert isinstance(r["diagnoses"], list)
+
+
+# ---- 实盘收口：真实 schema 键名别名 + account_summary 兜底 + 订单价格回退 ----
+
+def _real_world_payload() -> dict:
+    """实盘 `2026-12-13_tangxiaomu_input.json` 风格：videos / jiuyifang_orders /
+    audience_profile / account_summary，订单行无 `price` 字段。"""
+    return {
+        "videos": [
+            {"title": "白鸭绒短款羽绒服", "sku": "S1", "category": "羽绒服",
+             "plays": 12, "likes": 1, "comments": 0, "shares": 0,
+             "saves": 0, "net_fans": 0},
+            {"title": "羊毛针织毛衣", "sku": "S2", "category": "毛衣",
+             "plays": 5000, "likes": 100, "comments": 20, "shares": 10,
+             "saves": 30, "net_fans": 5},
+        ],
+        "jiuyifang_orders": [
+            {"sku": "S1", "category": "羽绒服", "gmv": 199,
+             "commission": 40, "status": "paid"},
+            {"sku": "S3", "category": "女鞋", "pay_amount": 259,
+             "commission": 0, "status": "refunded"},
+            {"sku": "S3", "category": "女鞋", "pay_amount": 259,
+             "commission": 0, "status": "refunded"},
+        ],
+        "audience_profile": {"age_over_50_ratio": 0.5, "female_ratio": 0.55,
+                             "target_interest_ratio": 0.3,
+                             "active_heavy_ratio": 0.3},
+        "account_summary": {"bounce_2s_rate_7d": 0.55,
+                            "completion_5s_rate_7d": 0.30,
+                            "completion_rate_7d": 0.18,
+                            "avg_watch_sec_7d": 7.5,
+                            "engagement_rate_7d": 0.032},
+    }
+
+
+def test_diagnose_accepts_real_world_key_aliases():
+    """实盘 schema 别名：videos / jiuyifang_orders / audience_profile 均被消费。"""
+    from src.tools.account_analytics_diagnostician import diagnose_account_performance
+    r = diagnose_account_performance(_real_world_payload())
+    wm = r["metrics"]["works"]
+    om = r["metrics"]["orders"]
+    assert wm["works_count"] == 2
+    assert wm["zero_push_rate"] == pytest.approx(0.5)
+    assert om["orders_count"] == 3
+    assert om["refund_rate"] == pytest.approx(2 / 3, abs=1e-3)
+    assert r["metrics"]["gpm"]["overall_gpm"] > 0
+    assert r["metrics"]["fan"]["index"] > 0
+
+
+def test_diagnose_account_summary_fallback_without_dilution():
+    """逐作品缺失比率字段时回退 account_summary；部分提供时不被 0 稀释。"""
+    from src.tools.account_analytics_diagnostician import (
+        compute_works_metrics, diagnose_account_performance)
+
+    # 全部缺失 → 回退 7 日均值
+    r = diagnose_account_performance(_real_world_payload())
+    wm = r["metrics"]["works"]
+    assert wm["bounce_2s_rate_avg"] == pytest.approx(0.55)
+    assert wm["completion_5s_rate_avg"] == pytest.approx(0.30)
+    assert wm["completion_rate_avg"] == pytest.approx(0.18)
+    assert wm["avg_watch_sec_avg"] == pytest.approx(7.5)
+
+    # 部分作品提供 → 只对显式提供的求均值（不被缺失的 0 稀释）
+    works = [{"plays": 100, "bounce_2s_rate": 0.6},
+             {"plays": 100}]
+    out = compute_works_metrics(works, {"bounce_2s_rate_7d": 0.2})
+    assert out["bounce_2s_rate_avg"] == pytest.approx(0.6), \
+        f"缺失字段不得被当 0 稀释: {out}"
+
+    # 逐作品互动率合计全 0 → 保留账号级参考字段（不得覆盖已有结构）
+    no_eng = [{"plays": 100}, {"plays": 200}]
+    out2 = compute_works_metrics(no_eng, {"engagement_rate_7d": 0.032})
+    assert all(v == 0 for v in out2["engagement_rates"].values())
+    assert out2["account_engagement_rate"] == pytest.approx(0.032)
+    # 逐作品互动率非 0 时不写参考字段（避免误导）
+    with_eng = [{"plays": 100, "likes": 5}]
+    assert "account_engagement_rate" not in compute_works_metrics(
+        with_eng, {"engagement_rate_7d": 0.032})
+
+
+def test_order_price_fallback_gmv_and_pay_amount():
+    """订单无 `price` 时回退 gmv / pay_amount，价格带统计准确。"""
+    from src.tools.account_analytics_diagnostician import (
+        compute_gpm, compute_order_metrics)
+
+    orders = _real_world_payload()["jiuyifang_orders"]
+    om = compute_order_metrics(orders)
+    assert "未知" not in om["by_price_band"], f"价格带不得全落未知: {om['by_price_band']}"
+    assert "¥80-299" in om["by_price_band"]
+    assert om["by_price_band"]["¥80-299"]["orders"] == 3
+
+    gpm = compute_gpm(_real_world_payload()["videos"], orders)
+    assert gpm["overall_gpm"] > 0
+    # 订单侧价格带来自回退单价（作品侧无 price → 其播放量落「未知」带）
+    assert "¥80-299" in gpm["by_price_band"], \
+        f"订单侧价格带未按回退单价归类: {gpm['by_price_band']}"
+
+
+def test_real_world_payload_guidance_closed_loop():
+    """实盘 schema 产出的 guidance 字段正确（加码品类 / 高退款 SKU / 自然帧封面）。"""
+    from src.tools.account_analytics_diagnostician import diagnose_account_performance
+    g = diagnose_account_performance(_real_world_payload())["next_batch_guidance"]
+    assert "羽绒服" in g["boost_categories"], f"高 GPM 品类应被加码: {g}"
+    assert "S3" in g["high_refund_skus"], f"高退款 SKU 应被标记: {g}"
+    assert g["recommended_cover_style"] == "clean_natural", \
+        f"零推流命中应推荐自然帧封面: {g['recommended_cover_style']}"
+    assert g["recommended_price_band"]["label"] == "¥80-299"
+    assert g["hook_directives"] and g["tagging_directives"]
+

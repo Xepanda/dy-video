@@ -209,7 +209,7 @@ COVER_WHITE_BORDER_DEFAULTS: Dict[str, Any] = {
     "white_sat_max": 20,
     "edge_band_ratio": 0.05,
     "sticker_band_ratio": 0.08,
-    "max_sticker_white_ratio": 0.65,
+    "max_sticker_white_ratio": 0.35,
     "max_edge_white_ratio": 0.90,
     "natural_white_ratio": 0.90,
 }
@@ -278,9 +278,13 @@ def inspect_cover_white_borders(cover_path: str,
         return result
 
     def _white_mask(bgr) -> Any:
-        rgb = bgr[..., :3].astype(np.int32)
-        lum = (0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2])
-        sat = rgb.max(axis=2) - rgb.min(axis=2)
+        # cv2_imread 返回 **BGR**：亮度权重必须按 B/G/R 通道取值
+        # （0.0722*B + 0.7152*G + 0.2126*R），否则红蓝通道被互换，
+        # 暖色/冷色商品的近白判定会系统性偏移。
+        bgr_i = bgr[..., :3].astype(np.int32)
+        lum = (0.0722 * bgr_i[..., 0] + 0.7152 * bgr_i[..., 1]
+               + 0.2126 * bgr_i[..., 2])
+        sat = bgr_i.max(axis=2) - bgr_i.min(axis=2)
         return (lum > white_luma_min) & (sat < white_sat_max)
 
     h, w = img.shape[:2]
@@ -318,20 +322,37 @@ def inspect_cover_white_borders(cover_path: str,
         cb = max(2, int(cw * sticker_band_ratio))
         l_ratio = float(card_white[:, :cb].mean())
         r_ratio = float(card_white[:, cw - cb:].mean())
+        # 贴纸外缘有约 10px 羽化，会稀释最外侧条带的近白占比、漏检真实白柱边。
+        # 卡片足够宽（cw >= 40）时额外检测跳过外缘 4% 羽化后的**内移条带**，
+        # 取外/内两条带的 max 判定。
+        l_inner = r_inner = 0.0
+        pad = 0
+        if cw >= 40:
+            pad = max(2, int(cw * 0.04))
+            if cw - 2 * pad >= cb:
+                l_inner = float(card_white[:, pad:pad + cb].mean())
+                r_inner = float(card_white[:, cw - pad - cb:cw - pad].mean())
+        l_final = max(l_ratio, l_inner)
+        r_final = max(r_ratio, r_inner)
         whole = float(card_white.mean())
         natural_bg = whole >= natural_white_ratio
         entry = {
             "key": key,
             "band_px": cb,
-            "left_white_ratio": round(l_ratio, 4),
-            "right_white_ratio": round(r_ratio, 4),
+            "pad_px": pad,
+            "left_white_ratio": round(l_final, 4),
+            "right_white_ratio": round(r_final, 4),
+            "left_outer_white_ratio": round(l_ratio, 4),
+            "right_outer_white_ratio": round(r_ratio, 4),
+            "left_inner_white_ratio": round(l_inner, 4),
+            "right_inner_white_ratio": round(r_inner, 4),
             "card_white_ratio": round(whole, 4),
             "natural_white_background": natural_bg,
         }
         result["stickers"].append(entry)
         if natural_bg:
             continue    # 纯白自然背景例外
-        for side, ratio in (("左", l_ratio), ("右", r_ratio)):
+        for side, ratio in (("左", l_final), ("右", r_final)):
             if ratio > max_sticker_white_ratio:
                 result["violations"].append(
                     f"{key} 卡片{side}侧 {sticker_band_ratio:.0%} 条带近白占比 "

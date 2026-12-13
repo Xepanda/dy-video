@@ -842,6 +842,44 @@ def _assert_pinned_comment_compliant(text: str) -> None:
     assert not price_hits, f"置顶评论命中价格/极限词: {price_hits}"
 
 
+#: 前导括号前缀（【唐小木】/ [唐小木] /（…））与前导英文品牌码/SKU 码（CONCISETXM / YR26199 / B0807）
+_LEADING_BRACKET_PREFIX_RE = re.compile(r"^\s*[\[【(（]\s*[^\]】)）]{0,24}\s*[\]】)）]\s*")
+_LEADING_ASCII_CODE_RE = re.compile(
+    r"^\s*[A-Za-z][A-Za-z0-9_\-]{1,23}(?=[\s\[\【(（\u4e00-\u9fff])")
+#: 品类层级分隔符（`女鞋/雪地靴`、`女装>鹅绒服` 取末级）
+_CATEGORY_SEPARATORS: Tuple[str, ...] = (">", "＞", "/", "／")
+
+
+def _clean_display_category(category: str) -> str:
+    """取末级品类词，避免把 `女鞋/雪地靴` 这类层级串直接拼进话术。"""
+    s = str(category or "").strip()
+    if not s:
+        return ""
+    for sep in _CATEGORY_SEPARATORS:
+        if sep in s:
+            parts = [p.strip() for p in s.split(sep) if p.strip()]
+            if parts:
+                s = parts[-1]
+    return s
+
+
+def _clean_display_title(product_title: str) -> str:
+    """去除前导英文品牌码 / 括号前缀 / 前导 SKU 码，让置顶话术读起来像真人。
+
+    `CONCISETXM【唐小木】雪地靴 YR26199` → `雪地靴 YR26199`；
+    清洗后为空则返回空串（调用方不再拼接标题）。
+    """
+    s = str(product_title or "").strip()
+    prev = None
+    while s and s != prev:
+        prev = s
+        s = _LEADING_BRACKET_PREFIX_RE.sub("", s, count=1).strip()
+        m = _LEADING_ASCII_CODE_RE.match(s)
+        if m:
+            s = s[m.end():].strip()
+    return s
+
+
 def generate_pinned_comment(
     product_title: str,
     category: str = "",
@@ -854,8 +892,8 @@ def generate_pinned_comment(
     强制合规底线：绝不包含微信/小程序/加V/私信领福利/加急发货/送运费险/
     7天无理由等站外导流或官方明令禁止的利益诱导词，并内置断言校验。
     """
-    title = str(product_title or "").strip()
-    cat = str(category or "").strip()
+    title = _clean_display_title(product_title)
+    cat = _clean_display_category(category)
     color_list = [str(c).strip() for c in (colors or []) if str(c).strip()]
 
     parts: List[str] = []
