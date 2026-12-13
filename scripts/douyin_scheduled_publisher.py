@@ -115,6 +115,38 @@ PROHIBITED_COPY_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (r"(?:全网最|史上最|第一名|顶级|极致|绝对|100%|百分百|秒杀全网|包治|永久)", "含广告法极限/绝对化用语"),
 )
 
+def _wireless_cache_paths() -> Tuple[str, ...]:
+    """返回无线 ADB 端点缓存文件的标准探测顺序。"""
+    return (
+        DEFAULT_WIRELESS_CACHE_PATH,
+        str(PROJECT_ROOT / "output" / "collector_debug" / "adb_wireless.json"),
+        "output/collector_debug/adb_wireless.json",
+        str(Path.home() / ".dy-video-state" / "adb_wireless.json"),
+    )
+
+
+def resolve_default_wireless_serial(explicit_serial: str = "") -> str:
+    """按显式参数、ADB_WIRELESS_TARGET 环境变量、无线缓存 JSON 顺序解析目标设备序列号。"""
+    direct = str(explicit_serial or "").strip()
+    if direct:
+        return direct
+    env_target = (os.environ.get("ADB_WIRELESS_TARGET") or "").strip()
+    if env_target:
+        return env_target
+    for cfg_path in (
+        DEFAULT_WIRELESS_CACHE_PATH,
+        str(PROJECT_ROOT / "output" / "collector_debug" / "adb_wireless.json"),
+        "output/collector_debug/adb_wireless.json",
+    ):
+        try:
+            saved = json.loads(Path(cfg_path).read_text(encoding="utf-8")).get("serial")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(saved, str) and saved.strip():
+            return saved.strip()
+    return ""
+
+
 def _default_adb_candidates() -> Tuple[str, ...]:
     """按环境变量、PATH、无线缓存与本机 platform-tools 常见位置探测 adb 可执行文件。"""
     env_adb = (os.environ.get("ADB_PATH") or "").strip()
@@ -124,10 +156,7 @@ def _default_adb_candidates() -> Tuple[str, ...]:
     which_adb = shutil.which("adb")
     if which_adb:
         cands.append(which_adb)
-    for cfg_path in (
-        DEFAULT_WIRELESS_CACHE_PATH,
-        str(Path.home() / ".dy-video-state" / "adb_wireless.json"),
-    ):
+    for cfg_path in _wireless_cache_paths():
         try:
             saved = json.loads(Path(cfg_path).read_text(encoding="utf-8")).get("adb_path")
         except (OSError, ValueError, AttributeError):
@@ -468,6 +497,106 @@ def is_schedule_picker_open(ocr_texts: Sequence[str], xml_text: str = "") -> boo
     return ("北京时区" in joined) or ("发布时间" in joined and "确定" in joined)
 
 
+def _extract_xml_tokens(xml_text: str) -> List[str]:
+    """提取 uiautomator XML 树中所有非空 text / content-desc。"""
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    tokens: List[str] = []
+    for node in root.iter("node"):
+        for attr in ("text", "content-desc"):
+            val = (node.attrib.get(attr) or "").strip()
+            if val:
+                tokens.append(val)
+    return tokens
+
+
+def detect_douyin_publish_screen(xml_text: str) -> str:
+    """依据真实 Mi 10S 分身抖音 XML 节点特征精准判定当前页面状态。"""
+    tokens = _extract_xml_tokens(xml_text)
+    if not tokens:
+        return "UNKNOWN"
+    joined = "\n".join(tokens)
+
+    def has_any(*kws: str) -> bool:
+        return any(kw in joined for kw in kws)
+
+    # 1. 添加标签底部弹窗（含「添加标签」与「商品 / 添加作品同款商品 / 小程序」）
+    if has_any("添加标签") and has_any("添加作品同款商品", "小程序", "影视演艺", "标签使用要求"):
+        return "TAG_SHEET"
+
+    # 2. 商品搜索 / 选品车 / 橱窗页
+    if has_any("选品车", "我的橱窗", "专属高佣", "商品橱窗", "搜索商品"):
+        return "PRODUCT_SEARCH"
+
+    # 3. 封面编辑页（含「保存」+「智能封面 / 隐藏元素 / 文字样式 / 相册」）
+    if has_any("保存") and has_any("智能封面", "隐藏元素", "文字样式", "点击输入文字", "相册"):
+        return "COVER_EDITOR"
+
+    # 4. 发布页（含「编辑封面 / 修改封面」或「发作品」+「添加标签 / 添加作品描述」）
+    if has_any("编辑封面", "修改封面") or (
+        has_any("发作品") and has_any("添加标签", "添加作品描述", "限时日常", "添加标题")
+    ):
+        return "PUBLISH_PAGE"
+
+    # 5. 相册选片页（含「所有照片 / 往日回忆」或「全部 + 视频 + 图片」）
+    if has_any("所有照片", "往日回忆") or (has_any("全部") and has_any("视频") and has_any("图片")):
+        return "ALBUM_PICKER"
+
+    # 6. 视频预览 / 剪辑页（含「下一步」及编辑工具）
+    if has_any("下一步") and has_any("剪辑", "音乐", "贴纸", "文字", "特效", "配音", "自动字幕", "封面", "选音乐"):
+        return "VIDEO_EDITOR"
+
+    # 7. 拍摄页（含「相册」+「分段拍 / 选择音乐 / 创作灵感 / 特效 / 翻转」）
+    if has_any("相册") and has_any("分段拍", "选择音乐", "创作灵感", "开直播", "特效", "翻转"):
+        return "CAMERA_SHOOT"
+
+    # 8. 首页 Feed（含底栏「拍摄，按钮」或「首页，按钮 / 推荐 / 我，按钮」）
+    if has_any("拍摄，按钮") or (has_any("首页") and has_any("推荐", "关注", "我，按钮", "消息，按钮")):
+        return "HOME_FEED"
+
+    return "UNKNOWN"
+
+
+def find_album_first_media_node(xml_text: str) -> Optional[Dict[str, Any]]:
+    """在抖音相册页 XML 中定位首个媒体缩略图卡片中心坐标（优先 root_view 容器）。"""
+    if not xml_text:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    preferred: List[Tuple[int, int, List[int]]] = []
+    fallback: List[Tuple[int, int, List[int]]] = []
+    for node in root.iter("node"):
+        if node.attrib.get("clickable") != "true":
+            continue
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if not b:
+            continue
+        x1, y1, x2, y2 = b
+        w, h = x2 - x1, y2 - y1
+        if y1 < 300 or y2 > 2150 or w < 200 or h < 200:
+            continue
+        rid = (node.attrib.get("resource-id") or "").strip()
+        if rid.endswith("root_view"):
+            preferred.append((y1, x1, [x1, y1, x2, y2]))
+        elif not rid.endswith("jqg"):
+            fallback.append((y1, x1, [x1, y1, x2, y2]))
+    pool = preferred or fallback
+    if not pool:
+        return None
+    pool.sort(key=lambda item: (item[0], item[1]))
+    _, _, bounds = pool[0]
+    return {
+        "bounds": bounds,
+        "center_xy": [(bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2],
+    }
+
+
 # ── V3.9 跨日结转待排期队列（publish_queue.json，带文件锁与原子 fsync 写盘）──────
 @contextlib.contextmanager
 def _queue_file_lock(queue_path: Path, timeout_sec: float = 5.0):
@@ -665,6 +794,53 @@ def plan_daily_quota_allocation(
         "new_production_needed": len(new_slots),
         "new_production_slots": new_slots,
         "missing_queue_files": missing_files,
+    }
+
+
+def _resolve_target_date_iso(schedule_date: str, now: Optional[_dt.datetime] = None) -> str:
+    """将 today / tomorrow / YYYY-MM-DD / M月D日 解析为标准 YYYY-MM-DD 日期字符串。"""
+    bj_now = resolve_beijing_now(now)
+    date_s = (schedule_date or "today").strip().lower()
+    if date_s in ("today", "今天"):
+        return bj_now.date().isoformat()
+    if date_s in ("tomorrow", "next_day", "next", "明天", "次日"):
+        return (bj_now + _dt.timedelta(days=1)).date().isoformat()
+    m_ymd = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", date_s)
+    if m_ymd:
+        return _dt.date(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))).isoformat()
+    m_md = re.fullmatch(r"(\d{1,2})[月/-](\d{1,2})日?", date_s)
+    if m_md:
+        return _dt.date(bj_now.year, int(m_md.group(1)), int(m_md.group(2))).isoformat()
+    raise ValueError(f"无法解析目标日期: {schedule_date!r}（支持 today / tomorrow / YYYY-MM-DD）")
+
+
+def check_local_daily_quota(
+    queue_path: Path,
+    *,
+    daily_quota: int = 2,
+    schedule_date: str = "today",
+    now: Optional[_dt.datetime] = None,
+) -> Dict[str, Any]:
+    """纯本地 0 秒限额预检：统计 publish_queue.json 中目标日期已 SCHEDULED 条目数。"""
+    quota = max(0, int(daily_quota))
+    target_date_iso = _resolve_target_date_iso(schedule_date, now=now)
+    q = load_publish_queue(queue_path, strict=False)
+    scheduled_skus: List[str] = []
+    for it in q.get("items", []):
+        if str(it.get("status") or "").upper() != "SCHEDULED":
+            continue
+        sdt = str(it.get("scheduled_datetime") or "").strip()
+        if sdt.startswith(target_date_iso):
+            scheduled_skus.append(str(it.get("sku_id") or "").strip())
+    scheduled_count = len(scheduled_skus)
+    remaining = max(0, quota - scheduled_count)
+    return {
+        "target_date": target_date_iso,
+        "daily_quota": quota,
+        "scheduled_count": scheduled_count,
+        "remaining": remaining,
+        "quota_full": scheduled_count >= quota,
+        "scheduled_skus": scheduled_skus,
     }
 
 
@@ -1296,6 +1472,276 @@ class DouyinScheduledPublisher:
         self.adb("shell", "am", "start", "--user", str(self.user_id), "-n", DEFAULT_DOUYIN_ACTIVITY)
         time.sleep(2.5)
 
+    @staticmethod
+    def _human_pause(pause_range: Tuple[float, float]) -> None:
+        lo = max(0.0, float(pause_range[0]))
+        hi = max(lo, float(pause_range[1]))
+        if hi > 0:
+            time.sleep(random.uniform(lo, hi))
+
+    def _find_node_with_ocr_fallback(
+        self,
+        xml_text: str,
+        keywords: Sequence[str],
+        *,
+        shot_name: str,
+        y_range: Optional[Tuple[int, int]] = None,
+        exact: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """优先从 XML 节点查找目标控件；未命中时使用常驻 RapidOCR 识别屏幕坐标兜底。"""
+        node = find_ui_node_by_text(xml_text, keywords, y_range=y_range, exact=exact)
+        if node:
+            return node
+        try:
+            shot = self.screencap(shot_name)
+            res, _ = self._get_ocr()(str(shot))
+        except Exception:
+            return None
+        for item in res or []:
+            if len(item) < 2:
+                continue
+            txt = str(item[1] or "").strip()
+            if not txt:
+                continue
+            matched = any((txt == kw if exact else kw in txt) for kw in keywords)
+            if not matched:
+                continue
+            box = item[0]
+            cx = int(sum(float(p[0]) for p in box) / 4.0)
+            cy = int(sum(float(p[1]) for p in box) / 4.0)
+            if y_range and not (y_range[0] <= cy <= y_range[1]):
+                continue
+            return {"text": txt, "center_xy": [cx, cy], "source": "ocr"}
+        return None
+
+    def navigate_to_publish_page(
+        self,
+        *,
+        step_timeout_sec: float = 12.0,
+        pause_range: Tuple[float, float] = (1.2, 2.2),
+    ) -> Dict[str, Any]:
+        """从分身抖音首页/拍摄页拟人自动导航至发布页（拍摄 → 相册 → 视频 → 首片 → 下一步 → 发布页）。"""
+        t0 = time.monotonic()
+        steps: List[str] = []
+        video_tab_clicked = False
+        thumbnail_clicked = False
+        budget_sec = max(float(step_timeout_sec) * 4.0, 30.0)
+
+        for idx in range(16):
+            if time.monotonic() - t0 > budget_sec:
+                break
+            xml = self.dump_xml(f"_nav_{idx}.xml")
+            screen = detect_douyin_publish_screen(xml)
+            if screen == "PUBLISH_PAGE":
+                return {
+                    "screen": "PUBLISH_PAGE",
+                    "steps": steps,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if screen == "HOME_FEED":
+                btn = self._find_node_with_ocr_fallback(
+                    xml, ("拍摄，按钮", "拍摄"), shot_name=f"_nav_{idx}.png", y_range=(1900, 2400)
+                )
+                if not btn:
+                    raise RuntimeError("首页未找到「拍摄」按钮")
+                self.tap(btn["center_xy"][0], btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_HOME_SHOOT")
+                self._human_pause(pause_range)
+                continue
+            if screen == "CAMERA_SHOOT":
+                btn = self._find_node_with_ocr_fallback(
+                    xml, ("相册",), shot_name=f"_nav_{idx}.png", y_range=(1600, 2200), exact=True
+                ) or self._find_node_with_ocr_fallback(xml, ("相册",), shot_name=f"_nav_{idx}.png")
+                if not btn:
+                    raise RuntimeError("拍摄页未找到「相册」入口")
+                self.tap(btn["center_xy"][0], btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_CAMERA_ALBUM")
+                self._human_pause(pause_range)
+                continue
+            if screen == "ALBUM_PICKER":
+                if not video_tab_clicked:
+                    vtab = self._find_node_with_ocr_fallback(
+                        xml, ("视频",), shot_name=f"_nav_{idx}.png", y_range=(200, 420), exact=True
+                    )
+                    video_tab_clicked = True
+                    if vtab:
+                        self.tap(vtab["center_xy"][0], vtab["center_xy"][1], wait=0.0)
+                        steps.append("TAP_ALBUM_VIDEO_TAB")
+                        self._human_pause(pause_range)
+                        continue
+                if thumbnail_clicked:
+                    nxt = self._find_node_with_ocr_fallback(
+                        xml, ("下一步",), shot_name=f"_nav_{idx}.png", y_range=(1800, 2400)
+                    )
+                    if nxt:
+                        self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
+                        steps.append("TAP_ALBUM_NEXT")
+                        self._human_pause(pause_range)
+                        continue
+                thumb = find_album_first_media_node(xml)
+                if not thumb:
+                    raise RuntimeError("相册页未找到可点击的首位视频缩略图")
+                self.tap(thumb["center_xy"][0], thumb["center_xy"][1], wait=0.0)
+                thumbnail_clicked = True
+                steps.append("TAP_ALBUM_FIRST_VIDEO")
+                self._human_pause(pause_range)
+                continue
+            if screen == "VIDEO_EDITOR":
+                nxt = self._find_node_with_ocr_fallback(
+                    xml, ("下一步",), shot_name=f"_nav_{idx}.png", y_range=(1800, 2400)
+                ) or self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
+                if not nxt:
+                    raise RuntimeError("视频编辑页未找到「下一步」按钮")
+                self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
+                steps.append("TAP_EDITOR_NEXT")
+                self._human_pause(pause_range)
+                continue
+            nxt = self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
+            if nxt:
+                self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
+                steps.append("TAP_UNKNOWN_NEXT")
+                self._human_pause(pause_range)
+            elif pause_range[1] > 0:
+                time.sleep(0.4)
+
+        raise RuntimeError(f"前段导航超时未能落地发布页，已执行步骤={steps}")
+
+    def apply_custom_cover_from_album(
+        self,
+        *,
+        step_timeout_sec: float = 12.0,
+        pause_range: Tuple[float, float] = (1.2, 2.2),
+    ) -> Dict[str, Any]:
+        """在发布页自动进入「编辑封面 → 相册 → 首位 3:4 封面图 → 保存」并返回发布页。"""
+        t0 = time.monotonic()
+        steps: List[str] = []
+        album_cover_picked = False
+        budget_sec = max(float(step_timeout_sec) * 3.0, 25.0)
+
+        for idx in range(12):
+            if time.monotonic() - t0 > budget_sec:
+                break
+            xml = self.dump_xml(f"_cover_{idx}.xml")
+            screen = detect_douyin_publish_screen(xml)
+            if screen == "PUBLISH_PAGE":
+                if album_cover_picked:
+                    return {
+                        "cover_applied": True,
+                        "screen": "PUBLISH_PAGE",
+                        "steps": steps,
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    }
+                btn = self._find_node_with_ocr_fallback(
+                    xml, ("编辑封面", "修改封面"), shot_name=f"_cover_{idx}.png"
+                )
+                if not btn:
+                    raise RuntimeError("发布页未找到「编辑封面/修改封面」按钮")
+                self.tap(btn["center_xy"][0], btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_EDIT_COVER")
+                self._human_pause(pause_range)
+                continue
+            if screen == "COVER_EDITOR":
+                if album_cover_picked:
+                    save_btn = self._find_node_with_ocr_fallback(
+                        xml, ("保存", "完成", "确定"), shot_name=f"_cover_{idx}.png", y_range=(80, 350), exact=True
+                    ) or self._find_node_with_ocr_fallback(
+                        xml, ("保存", "完成", "确定"), shot_name=f"_cover_{idx}.png"
+                    )
+                    if not save_btn:
+                        raise RuntimeError("封面编辑页未找到「保存」按钮")
+                    self.tap(save_btn["center_xy"][0], save_btn["center_xy"][1], wait=0.0)
+                    steps.append("TAP_COVER_SAVE")
+                    self._human_pause(pause_range)
+                    continue
+                alb_btn = self._find_node_with_ocr_fallback(
+                    xml, ("相册",), shot_name=f"_cover_{idx}.png", exact=True
+                )
+                if not alb_btn:
+                    raise RuntimeError("封面编辑页未找到「相册」入口")
+                self.tap(alb_btn["center_xy"][0], alb_btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_COVER_ALBUM")
+                self._human_pause(pause_range)
+                continue
+            if screen == "ALBUM_PICKER":
+                thumb = find_album_first_media_node(xml)
+                if not thumb:
+                    raise RuntimeError("封面相册页未找到首位 3:4 封面图")
+                self.tap(thumb["center_xy"][0], thumb["center_xy"][1], wait=0.0)
+                album_cover_picked = True
+                steps.append("TAP_COVER_FIRST_IMAGE")
+                self._human_pause(pause_range)
+                continue
+            confirm_btn = self._find_node_with_ocr_fallback(
+                xml, ("完成", "确定", "保存"), shot_name=f"_cover_{idx}.png"
+            )
+            if confirm_btn:
+                self.tap(confirm_btn["center_xy"][0], confirm_btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_COVER_CONFIRM")
+                self._human_pause(pause_range)
+            elif pause_range[1] > 0:
+                time.sleep(0.4)
+
+        raise RuntimeError(f"自定义封面设置超时，已执行步骤={steps}")
+
+    def open_product_tag_and_check_quota(
+        self,
+        *,
+        step_timeout_sec: float = 10.0,
+        pause_range: Tuple[float, float] = (1.2, 2.2),
+    ) -> Dict[str, Any]:
+        """在发布页点击「添加标签 → 商品/添加作品同款商品」，并立即执行挂车限额检测（命中即抛 QuotaLimitExceededError）。"""
+        t0 = time.monotonic()
+        steps: List[str] = []
+        budget_sec = max(float(step_timeout_sec) * 2.5, 20.0)
+
+        for idx in range(8):
+            if time.monotonic() - t0 > budget_sec:
+                break
+            xml = self.dump_xml(f"_tag_{idx}.xml")
+            hit = detect_quota_limit_prompt(xml)
+            if hit:
+                raise QuotaLimitExceededError(hit)
+            screen = detect_douyin_publish_screen(xml)
+            if screen == "PUBLISH_PAGE":
+                tag_btn = self._find_node_with_ocr_fallback(
+                    xml, ("添加标签",), shot_name=f"_tag_{idx}.png"
+                )
+                if not tag_btn:
+                    raise RuntimeError("发布页未找到「添加标签」入口")
+                self.tap(tag_btn["center_xy"][0], tag_btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_ADD_TAG")
+                self._human_pause(pause_range)
+                continue
+            if screen == "TAG_SHEET":
+                prod_btn = self._find_node_with_ocr_fallback(
+                    xml, ("添加作品同款商品", "商品"), shot_name=f"_tag_{idx}.png"
+                )
+                if not prod_btn:
+                    raise RuntimeError("添加标签弹窗未找到「商品 / 添加作品同款商品」")
+                self.tap(prod_btn["center_xy"][0], prod_btn["center_xy"][1], wait=0.0)
+                steps.append("TAP_TAG_PRODUCT")
+                self._human_pause(pause_range)
+                self.check_quota_limit_on_screen("_assist_quota.xml")
+                after_xml = self.dump_xml("_after_tag_product.xml")
+                return {
+                    "quota_ok": True,
+                    "screen": detect_douyin_publish_screen(after_xml),
+                    "steps": steps,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if screen == "PRODUCT_SEARCH":
+                self.check_quota_limit_on_screen("_assist_quota.xml")
+                return {
+                    "quota_ok": True,
+                    "screen": "PRODUCT_SEARCH",
+                    "steps": steps,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if pause_range[1] > 0:
+                time.sleep(0.4)
+
+        raise RuntimeError(f"打开商品标签页超时，已执行步骤={steps}")
+
     def open_and_dial_schedule_picker(
         self,
         target_dt: _dt.datetime,
@@ -1450,24 +1896,31 @@ class DouyinScheduledPublisher:
         hashtag_count: int = 4,
         out_png: str = "publish_assist.png",
         step_timeout_sec: float = 12.0,
+        auto_navigate: bool = True,
+        ignore_local_quota: bool = False,
+        queue_path: str = DEFAULT_PUBLISH_QUEUE_PATH,
+        daily_quota: int = 2,
+        pause_range: Tuple[float, float] = (1.2, 2.2),
     ) -> Dict[str, Any]:
         """单进程复用长连接与常驻 OCR 的发布辅助状态机（Fail-Closed，绝不自动点击最终「发布」）。
 
-        按 `wait_until` 事件轮询串联推片 → 拉起分身抖音 → 限额检查 → SKU 卡片筛选与状态上报；
-        命中 `QUOTA_EXCEEDED` / `NO_IN_STOCK_SKU` / `AMBIGUOUS_SKU` / 未知弹窗时停机并输出结构化 JSON。
+        支持本地 0 秒限额预检、`navigate_to_publish_page` → `apply_custom_cover_from_album` →
+        `open_product_tag_and_check_quota` 全链路拟人串联，并在 `finally` 中自动关闭 `uiautomator2`。
         """
         states: List[Dict[str, Any]] = []
+        step_timings_ms: Dict[str, int] = {}
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
 
-        def fail_closed(code: str, detail: str, **extra: Any) -> Dict[str, Any]:
+        def fail_closed(code: str, detail: str, *, take_shot: bool = True, **extra: Any) -> Dict[str, Any]:
             record(code, detail=detail)
             shot = ""
-            try:
-                shot = str(self.screencap(out_png))
-            except Exception:
-                shot = ""
+            if take_shot:
+                try:
+                    shot = str(self.screencap(out_png))
+                except Exception:
+                    shot = ""
             return {
                 "status": code,
                 "detail": detail,
@@ -1475,104 +1928,185 @@ class DouyinScheduledPublisher:
                 "backend": self.backend,
                 "screenshot": shot,
                 "states": states,
+                "step_timings_ms": step_timings_ms,
                 "final_publish_clicked": False,
                 **extra,
             }
 
-        record("START", publish_mode=publish_mode, backend=self.backend)
-
-        if video and cover:
-            batch_id, remote_video, remote_cover = self.push_and_scan_media(
-                Path(video), Path(cover), tag=tag
-            )
-            record("MEDIA_PUSHED", batch_id=batch_id, remote_video=remote_video, remote_cover=remote_cover)
-        else:
-            batch_id = ""
-            record("MEDIA_PUSH_SKIPPED", reason="未提供 --video/--cover")
-
-        self.launch_cloned_douyin()
-        record("CLONED_APP_LAUNCHED", user_id=self.user_id)
-
         try:
-            self.check_quota_limit_on_screen("_assist_quota.xml")
-        except QuotaLimitExceededError as q_err:
-            return fail_closed("QUOTA_EXCEEDED", str(q_err), batch_id=batch_id)
-        record("QUOTA_OK")
+            record("START", publish_mode=publish_mode, backend=self.backend, auto_navigate=auto_navigate)
 
-        if sku_id:
-            sku_xml = self.dump_xml("_assist_sku.xml")
-            matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
-            in_stock = [m for m in matches if m["in_stock"]]
-            if not matches:
-                tab_target = find_sku_tab_switch_target(sku_xml)
-                if tab_target:
-                    record("SKU_TAB_SWITCH_AVAILABLE", label=tab_target["label"])
-                return fail_closed(
-                    "NO_IN_STOCK_SKU",
-                    f"未在选品车中找到精确 SKU={sku_id}（含无库存项 {len(matches)} 条）",
-                    batch_id=batch_id,
+            if not ignore_local_quota:
+                t_step = time.monotonic()
+                local_date = publish_mode if publish_mode in ("today", "tomorrow") else "today"
+                local_quota = check_local_daily_quota(
+                    Path(queue_path), daily_quota=daily_quota, schedule_date=local_date
                 )
-            if not in_stock:
-                return fail_closed(
-                    "NO_IN_STOCK_SKU",
-                    f"精确 SKU={sku_id} 全部无库存/已下架（{len(matches)} 条）",
-                    batch_id=batch_id,
+                step_timings_ms["precheck_quota"] = int((time.monotonic() - t_step) * 1000)
+                if local_quota["quota_full"]:
+                    return fail_closed(
+                        "LOCAL_QUOTA_FULL",
+                        f"本地队列显示 {local_quota['target_date']} 已排满 {local_quota['scheduled_count']}/{local_quota['daily_quota']} 条挂车视频",
+                        take_shot=False,
+                        local_quota=local_quota,
+                    )
+                record("LOCAL_QUOTA_OK", **local_quota)
+
+            if video and cover:
+                t_step = time.monotonic()
+                batch_id, remote_video, remote_cover = self.push_and_scan_media(
+                    Path(video), Path(cover), tag=tag
                 )
-            if len(in_stock) > 1:
-                return fail_closed(
-                    "AMBIGUOUS_SKU",
-                    f"精确 SKU={sku_id} 命中 {len(in_stock)} 条有库存卡片，拒绝盲选",
-                    batch_id=batch_id,
-                    candidates=[{"title": m["title"], "bounds": m["bounds"]} for m in in_stock],
+                step_timings_ms["push_media"] = int((time.monotonic() - t_step) * 1000)
+                record("MEDIA_PUSHED", batch_id=batch_id, remote_video=remote_video, remote_cover=remote_cover)
+            else:
+                batch_id = ""
+                record("MEDIA_PUSH_SKIPPED", reason="未提供 --video/--cover")
+
+            t_step = time.monotonic()
+            self.launch_cloned_douyin()
+            step_timings_ms["launch"] = int((time.monotonic() - t_step) * 1000)
+            record("CLONED_APP_LAUNCHED", user_id=self.user_id)
+
+            if auto_navigate:
+                t_step = time.monotonic()
+                nav_res = self.navigate_to_publish_page(
+                    step_timeout_sec=step_timeout_sec, pause_range=pause_range
                 )
-            record("SKU_MATCHED", title=in_stock[0]["title"], bounds=in_stock[0]["bounds"])
-        else:
-            record("SKU_SKIPPED", reason="未提供 --sku-id")
+                step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
+                record("NAVIGATED_TO_PUBLISH_PAGE", steps=nav_res.get("steps", []))
 
-        if short_title:
-            title_result = self.set_short_title(short_title)
-            if not title_result.get("accepted"):
+                if cover:
+                    t_step = time.monotonic()
+                    cov_res = self.apply_custom_cover_from_album(
+                        step_timeout_sec=step_timeout_sec, pause_range=pause_range
+                    )
+                    step_timings_ms["apply_custom_cover"] = int((time.monotonic() - t_step) * 1000)
+                    record("CUSTOM_COVER_APPLIED", steps=cov_res.get("steps", []))
+
+                t_step = time.monotonic()
+                try:
+                    tag_res = self.open_product_tag_and_check_quota(
+                        step_timeout_sec=step_timeout_sec, pause_range=pause_range
+                    )
+                except QuotaLimitExceededError as q_err:
+                    step_timings_ms["open_product_tag_and_check_quota"] = int((time.monotonic() - t_step) * 1000)
+                    return fail_closed("QUOTA_EXCEEDED", str(q_err), batch_id=batch_id)
+                step_timings_ms["open_product_tag_and_check_quota"] = int((time.monotonic() - t_step) * 1000)
+                record("QUOTA_OK", steps=tag_res.get("steps", []))
+            else:
+                t_step = time.monotonic()
+                try:
+                    self.check_quota_limit_on_screen("_assist_quota.xml")
+                except QuotaLimitExceededError as q_err:
+                    step_timings_ms["check_quota"] = int((time.monotonic() - t_step) * 1000)
+                    return fail_closed("QUOTA_EXCEEDED", str(q_err), batch_id=batch_id)
+                step_timings_ms["check_quota"] = int((time.monotonic() - t_step) * 1000)
+                record("QUOTA_OK")
+
+            if sku_id:
+                t_step = time.monotonic()
+                sku_xml = self.dump_xml("_assist_sku.xml")
+                matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
+                if not matches:
+                    tab_target = find_sku_tab_switch_target(sku_xml)
+                    if tab_target:
+                        record("SKU_TAB_SWITCHED", label=tab_target["label"])
+                        if auto_navigate:
+                            self.tap(tab_target["center_xy"][0], tab_target["center_xy"][1], wait=0.0)
+                            self._human_pause(pause_range)
+                            sku_xml = self.dump_xml("_assist_sku_tab.xml")
+                            matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
+                in_stock = [m for m in matches if m["in_stock"]]
+                step_timings_ms["sku_match"] = int((time.monotonic() - t_step) * 1000)
+                if not matches:
+                    return fail_closed(
+                        "NO_IN_STOCK_SKU",
+                        f"未在选品车中找到精确 SKU={sku_id}（含无库存项 {len(matches)} 条）",
+                        batch_id=batch_id,
+                    )
+                if not in_stock:
+                    return fail_closed(
+                        "NO_IN_STOCK_SKU",
+                        f"精确 SKU={sku_id} 全部无库存/已下架（{len(matches)} 条）",
+                        batch_id=batch_id,
+                    )
+                if len(in_stock) > 1:
+                    return fail_closed(
+                        "AMBIGUOUS_SKU",
+                        f"精确 SKU={sku_id} 命中 {len(in_stock)} 条有库存卡片，拒绝盲选",
+                        batch_id=batch_id,
+                        candidates=[{"title": m["title"], "bounds": m["bounds"]} for m in in_stock],
+                    )
+                record("SKU_MATCHED", title=in_stock[0]["title"], bounds=in_stock[0]["bounds"])
+                if auto_navigate and in_stock[0].get("checkbox_xy"):
+                    cxy = in_stock[0]["checkbox_xy"]
+                    self.tap(cxy[0], cxy[1], wait=0.0)
+                    self._human_pause(pause_range)
+            else:
+                record("SKU_SKIPPED", reason="未提供 --sku-id")
+
+            if short_title:
+                t_step = time.monotonic()
+                title_result = self.set_short_title(short_title)
+                step_timings_ms["short_title"] = int((time.monotonic() - t_step) * 1000)
+                if not title_result.get("accepted"):
+                    return fail_closed(
+                        "SHORT_TITLE_REJECTED",
+                        "短标题未通过合规审计",
+                        batch_id=batch_id,
+                        violations=title_result.get("violations", []),
+                    )
+                record("SHORT_TITLE_FILLED", short_title=short_title)
+
+            if hashtag_count > 0:
+                cur_xml = self.dump_xml("_assist_before_hashtags.xml")
+                if detect_douyin_publish_screen(cur_xml) == "PUBLISH_PAGE":
+                    t_step = time.monotonic()
+                    tag_append = self.append_hashtag_chips(count=hashtag_count)
+                    step_timings_ms["append_hashtags"] = int((time.monotonic() - t_step) * 1000)
+                    record("HASHTAGS_APPENDED", **tag_append)
+
+            t_step = time.monotonic()
+            copy_report = self.verify_publish_copy_on_screen(min_hashtags=hashtag_count)
+            step_timings_ms["verify_copy"] = int((time.monotonic() - t_step) * 1000)
+            if copy_report.get("screen_text_found") and not copy_report.get("passed"):
                 return fail_closed(
-                    "SHORT_TITLE_REJECTED",
-                    "短标题未通过合规审计",
+                    "COPY_VERIFY_FAILED",
+                    "正文 #话题 数量或合规审计未达标",
                     batch_id=batch_id,
-                    violations=title_result.get("violations", []),
+                    problems=copy_report.get("problems", []),
                 )
-            record("SHORT_TITLE_FILLED", short_title=short_title)
+            record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"), passed=copy_report.get("passed"))
 
-        copy_report = self.verify_publish_copy_on_screen(min_hashtags=hashtag_count)
-        if copy_report.get("screen_text_found") and not copy_report.get("passed"):
-            return fail_closed(
-                "COPY_VERIFY_FAILED",
-                "正文 #话题 数量或合规审计未达标",
-                batch_id=batch_id,
-                problems=copy_report.get("problems", []),
-            )
-        record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"), passed=copy_report.get("passed"))
+            if publish_mode in ("today", "tomorrow"):
+                t_step = time.monotonic()
+                target_dt = resolve_schedule_datetime(publish_mode, schedule_time or "11:45")
+                picker_result = self.open_and_dial_schedule_picker(target_dt, out_png=out_png)
+                step_timings_ms["schedule_picker"] = int((time.monotonic() - t_step) * 1000)
+                record("SCHEDULE_DIALED", target_datetime=picker_result.get("target_datetime"))
+            else:
+                picker_result = {}
+                record("SCHEDULE_SKIPPED", publish_mode=publish_mode)
 
-        if publish_mode in ("today", "tomorrow"):
-            target_dt = resolve_schedule_datetime(publish_mode, schedule_time or "11:45")
-            picker_result = self.open_and_dial_schedule_picker(target_dt, out_png=out_png)
-            record("SCHEDULE_DIALED", target_datetime=picker_result.get("target_datetime"))
-        else:
-            picker_result = {}
-            record("SCHEDULE_SKIPPED", publish_mode=publish_mode)
-
-        shot = str(self.screencap(out_png))
-        record("AWAITING_FINAL_CONFIRM")
-        return {
-            "status": "AWAITING_FINAL_CONFIRM",
-            "detail": "已就绪，最终「发布」按钮需人工终审确认（严禁自动点击）",
-            "serial": self.serial,
-            "backend": self.backend,
-            "batch_id": batch_id,
-            "publish_mode": publish_mode,
-            "schedule": picker_result,
-            "copy_report": copy_report,
-            "screenshot": shot,
-            "states": states,
-            "final_publish_clicked": False,
-        }
+            shot = str(self.screencap(out_png))
+            record("AWAITING_FINAL_CONFIRM")
+            return {
+                "status": "AWAITING_FINAL_CONFIRM",
+                "detail": "已就绪，最终「发布」按钮需人工终审确认（严禁自动点击）",
+                "serial": self.serial,
+                "backend": self.backend,
+                "batch_id": batch_id,
+                "publish_mode": publish_mode,
+                "schedule": picker_result,
+                "copy_report": copy_report,
+                "screenshot": shot,
+                "states": states,
+                "step_timings_ms": step_timings_ms,
+                "final_publish_clicked": False,
+            }
+        finally:
+            self._backend.close()
 
 
 def resolve_adb_binary(explicit: str = "") -> str:
@@ -1601,6 +2135,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--action",
         choices=(
             "plan",
+            "precheck-quota",
             "queue-plan",
             "queue-defer",
             "queue-mark-scheduled",
@@ -1624,7 +2159,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cover", type=str, default="", help="本地 3:4 封面 .jpg 路径")
     p.add_argument("--tag", type=str, default="video", help="手机中转文件 ASCII 前缀")
     p.add_argument("--batch-id", default="", help="cleanup-media 必填：本次 push-media 返回的 batch_id")
-    p.add_argument("--schedule-date", type=str, default="tomorrow", help="定时日期（tomorrow / YYYY-MM-DD / M月D日）")
+    p.add_argument("--schedule-date", type=str, default=None, help="目标日期（precheck-quota 默认 today；dial-picker 默认 tomorrow；支持 YYYY-MM-DD / M月D日）")
     p.add_argument("--schedule-time", type=str, default="11:45", help="定时时间（HH:MM 北京时间）")
     p.add_argument("--swipe-settle-sec", type=float, default=1.8, help="open-and-dial-picker 滑到底部弹窗后的惯性稳定等待秒数")
     p.add_argument("--hashtag-count", type=int, default=4, help="append-hashtags 追加推荐 #话题 数量（默认 4）")
@@ -1645,12 +2180,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="immediate",
         help="发布模式：immediate=跳过定时拨轮，today/tomorrow=复用 resolve_schedule_datetime",
     )
+    p.add_argument(
+        "--auto-navigate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="publish-assist 是否自动串联前段拟人导航（默认开启，可用 --no-auto-navigate 关闭）",
+    )
+    p.add_argument(
+        "--ignore-local-quota",
+        action="store_true",
+        default=False,
+        help="publish-assist 跳过本地 publish_queue.json 0 秒限额预检",
+    )
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     custom_slots = [s.strip() for s in args.slots.split(",") if s.strip()] if args.slots else None
+
+    if args.action == "precheck-quota":
+        report = check_local_daily_quota(
+            Path(args.queue_path),
+            daily_quota=args.daily_quota,
+            schedule_date=args.schedule_date or "today",
+        )
+        print(
+            json.dumps(
+                {"status": "QUOTA_EXCEEDED" if report["quota_full"] else "OK", **report},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 3 if report["quota_full"] else 0
 
     if args.action == "queue-plan":
         alloc = plan_daily_quota_allocation(
@@ -1692,8 +2254,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"status": "OK", "timezone": "Asia/Shanghai", "slots": slots}, ensure_ascii=False, indent=2))
         return 0
 
-    if not args.serial:
-        print(json.dumps({"status": "ERROR", "message": "实机操作必须提供 --serial（避免多 ADB 端点冲突）"}, ensure_ascii=False))
+    resolved_serial = resolve_default_wireless_serial(args.serial)
+    if not resolved_serial:
+        print(
+            json.dumps(
+                {"status": "ERROR", "message": "实机操作必须提供 --serial 或配置 ADB_WIRELESS_TARGET / adb_wireless.json"},
+                ensure_ascii=False,
+            )
+        )
         return 2
 
     if args.action == "cleanup-media" and not BATCH_ID_PATTERN.fullmatch(args.batch_id):
@@ -1702,7 +2270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     pub = DouyinScheduledPublisher(
         adb_path=resolve_adb_binary(args.adb),
-        serial=args.serial,
+        serial=resolved_serial,
         user_id=args.user,
         debug_dir=args.debug_dir,
         backend=args.backend,
@@ -1775,6 +2343,10 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             schedule_time=args.schedule_time,
             hashtag_count=args.hashtag_count,
             out_png=args.out_png,
+            auto_navigate=args.auto_navigate,
+            ignore_local_quota=args.ignore_local_quota,
+            queue_path=args.queue_path,
+            daily_quota=args.daily_quota,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") == "AWAITING_FINAL_CONFIRM" else 3
@@ -1790,13 +2362,13 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
         return 0
 
     if args.action == "dial-picker":
-        dt = resolve_schedule_datetime(args.schedule_date, args.schedule_time)
+        dt = resolve_schedule_datetime(args.schedule_date or "tomorrow", args.schedule_time)
         res = pub.dial_schedule_picker(dt, out_png=args.out_png)
         print(json.dumps({"status": "OK", **res}, ensure_ascii=False, indent=2))
         return 0
 
     if args.action == "open-and-dial-picker":
-        dt = resolve_schedule_datetime(args.schedule_date, args.schedule_time)
+        dt = resolve_schedule_datetime(args.schedule_date or "tomorrow", args.schedule_time)
         res = pub.open_and_dial_schedule_picker(dt, out_png=args.out_png, swipe_settle_sec=args.swipe_settle_sec)
         print(json.dumps({"status": "OK", **res}, ensure_ascii=False, indent=2))
         return 0

@@ -3,6 +3,7 @@
 
 import base64
 import datetime as dt
+import json
 import os
 import subprocess
 import sys
@@ -331,7 +332,9 @@ class TestV4FastPhoneControl(unittest.TestCase):
             '<node text="无库存" bounds="[900,600][1050,640]" /></hierarchy>'
         )
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(sku_id="DY26651", publish_mode="immediate")
+        result = pub.publish_assist(
+            sku_id="DY26651", publish_mode="immediate", auto_navigate=False, ignore_local_quota=True
+        )
         self.assertEqual(result["status"], "NO_IN_STOCK_SKU")
         self.assertFalse(result["final_publish_clicked"])
         self.assertTrue(any(s["state"] == "NO_IN_STOCK_SKU" for s in result["states"]))
@@ -347,7 +350,7 @@ class TestV4FastPhoneControl(unittest.TestCase):
             '<node text="CONCISETXM【唐小木】大衣 DY26651 尺码M" bounds="[396,841][1058,896]" /></hierarchy>'
         )
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(sku_id="DY26651")
+        result = pub.publish_assist(sku_id="DY26651", auto_navigate=False, ignore_local_quota=True)
         self.assertEqual(result["status"], "AMBIGUOUS_SKU")
         self.assertEqual(len(result["candidates"]), 2)
 
@@ -361,7 +364,7 @@ class TestV4FastPhoneControl(unittest.TestCase):
 
         pub.check_quota_limit_on_screen = raise_quota
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(publish_mode="immediate")
+        result = pub.publish_assist(publish_mode="immediate", auto_navigate=False, ignore_local_quota=True)
         self.assertEqual(result["status"], "QUOTA_EXCEEDED")
         self.assertFalse(result["final_publish_clicked"])
 
@@ -478,6 +481,303 @@ class TestV4FastPhoneControl(unittest.TestCase):
         dev2.stop_uiautomator.side_effect = RuntimeError("device offline")
         backend._device = dev2
         backend.close()
+
+
+class TestV41NavigationAndPrecheck(unittest.TestCase):
+    """V4.1 本地限额预检、无线端点自动读取、前段拟人导航状态机与 finally 释放测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tz_bj = dt.timezone(dt.timedelta(hours=8))
+        self.now = dt.datetime(2026, 12, 13, 18, 0, tzinfo=self.tz_bj)
+
+    def test_detect_douyin_publish_screen_from_real_mi10s_xml_patterns(self):
+        home_xml = (
+            '<hierarchy><node content-desc="首页，按钮" bounds="[57,2192][149,2255]" />'
+            '<node content-desc="拍摄，按钮" bounds="[427,2161][642,2291]" /></hierarchy>'
+        )
+        cam_xml = (
+            '<hierarchy><node content-desc="拍摄，按钮" bounds="[402,1781][677,2056]" />'
+            '<node text="分段拍" bounds="[268,1677][463,1801]" />'
+            '<node text="相册" bounds="[762,1986][955,2035]" /></hierarchy>'
+        )
+        album_xml = (
+            '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" />'
+            '<node text="全部" bounds="[67,266][149,321]" />'
+            '<node text="视频" bounds="[283,266][365,321]" />'
+            '<node text="图片" bounds="[499,266][581,321]" /></hierarchy>'
+        )
+        editor_xml = (
+            '<hierarchy><node text="选音乐" bounds="[400,100][600,160]" />'
+            '<node text="剪辑" bounds="[900,400][1000,460]" />'
+            '<node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>'
+        )
+        pub_xml = (
+            '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="添加标题" bounds="[44,781][1058,867]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        pub_modified_xml = (
+            '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" /></hierarchy>'
+        )
+        cover_xml = (
+            '<hierarchy><node text="取消" bounds="[44,112][220,189]" />'
+            '<node text="保存" bounds="[860,112][1036,189]" />'
+            '<node text="相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        tag_xml = (
+            '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" />'
+            '<node text="商品" bounds="[138,1185][220,1240]" />'
+            '<node text="添加作品同款商品" bounds="[708,1185][1036,1240]" />'
+            '<node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>'
+        )
+        prod_xml = (
+            '<hierarchy><node text="选品车" bounds="[40,300][300,360]" />'
+            '<node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>'
+        )
+
+        self.assertEqual(dsp.detect_douyin_publish_screen(home_xml), "HOME_FEED")
+        self.assertEqual(dsp.detect_douyin_publish_screen(cam_xml), "CAMERA_SHOOT")
+        self.assertEqual(dsp.detect_douyin_publish_screen(album_xml), "ALBUM_PICKER")
+        self.assertEqual(dsp.detect_douyin_publish_screen(editor_xml), "VIDEO_EDITOR")
+        self.assertEqual(dsp.detect_douyin_publish_screen(pub_xml), "PUBLISH_PAGE")
+        self.assertEqual(dsp.detect_douyin_publish_screen(pub_modified_xml), "PUBLISH_PAGE")
+        self.assertEqual(dsp.detect_douyin_publish_screen(cover_xml), "COVER_EDITOR")
+        self.assertEqual(dsp.detect_douyin_publish_screen(tag_xml), "TAG_SHEET")
+        self.assertEqual(dsp.detect_douyin_publish_screen(prod_xml), "PRODUCT_SEARCH")
+        self.assertEqual(dsp.detect_douyin_publish_screen("<hierarchy><node text='其他' /></hierarchy>"), "UNKNOWN")
+
+    def test_find_album_first_media_node_picks_top_left_root_view(self):
+        xml = """
+        <hierarchy>
+          <node class="android.widget.RelativeLayout" resource-id="com.ss.android.ugc.aweme:id/x3u" clickable="true" bounds="[0,239][216,349]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[361,349][718,706]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" />
+          <node class="android.widget.FrameLayout" resource-id="com.ss.android.ugc.aweme:id/jqg" clickable="true" bounds="[179,349][357,527]" />
+        </hierarchy>
+        """
+        node = dsp.find_album_first_media_node(xml)
+        self.assertIsNotNone(node)
+        self.assertEqual(node["bounds"], [0, 349, 357, 706])
+        self.assertEqual(node["center_xy"], [178, 527])
+
+    def test_check_local_daily_quota_and_cli_precheck_quota(self):
+        qpath = Path(self.tmp.name) / "publish_queue.json"
+        qpath.write_text(
+            json.dumps(
+                {
+                    "schema_version": "3.9",
+                    "items": [
+                        {"sku_id": "DY26651", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 11:45"},
+                        {"sku_id": "S26576", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 20:20"},
+                        {"sku_id": "S26776", "status": "QUOTA_DEFERRED", "deferred_date": "2026-12-13"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res_today = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="today", now=self.now)
+        self.assertEqual(res_today["target_date"], "2026-12-13")
+        self.assertEqual(res_today["scheduled_count"], 2)
+        self.assertEqual(res_today["remaining"], 0)
+        self.assertTrue(res_today["quota_full"])
+        self.assertEqual(res_today["scheduled_skus"], ["DY26651", "S26576"])
+
+        res_tmr = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="tomorrow", now=self.now)
+        self.assertEqual(res_tmr["target_date"], "2026-12-14")
+        self.assertFalse(res_tmr["quota_full"])
+        self.assertEqual(res_tmr["remaining"], 2)
+
+        rc_full = dsp.main(
+            ["--action", "precheck-quota", "--queue-path", str(qpath), "--daily-quota", "2", "--schedule-date", "2026-12-13"]
+        )
+        self.assertEqual(rc_full, 3)
+
+        rc_ok = dsp.main(
+            ["--action", "precheck-quota", "--queue-path", str(qpath), "--daily-quota", "2", "--schedule-date", "2026-12-14"]
+        )
+        self.assertEqual(rc_ok, 0)
+
+    def test_resolve_default_wireless_serial_precedence(self):
+        cache1 = Path(self.tmp.name) / "cache1.json"
+        cache1.write_text(json.dumps({"serial": "10.0.0.1:5555"}), encoding="utf-8")
+        with mock.patch.object(dsp, "DEFAULT_WIRELESS_CACHE_PATH", str(cache1)):
+            with mock.patch.dict(os.environ, {"ADB_WIRELESS_TARGET": "10.0.0.2:5555"}, clear=False):
+                self.assertEqual(dsp.resolve_default_wireless_serial("10.0.0.9:5555"), "10.0.0.9:5555")
+                self.assertEqual(dsp.resolve_default_wireless_serial(""), "10.0.0.2:5555")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADB_WIRELESS_TARGET", None)
+                self.assertEqual(dsp.resolve_default_wireless_serial(""), "10.0.0.1:5555")
+
+    def test_navigate_to_publish_page_full_sequence(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node content-desc="首页，按钮" bounds="[57,2192][149,2255]" /><node content-desc="拍摄，按钮" bounds="[427,2161][642,2291]" /></hierarchy>',
+                '<hierarchy><node text="分段拍" bounds="[268,1677][463,1801]" /><node text="相册" bounds="[762,1986][955,2035]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="全部" bounds="[67,266][149,321]" /><node text="视频" bounds="[283,266][365,321]" /><node text="图片" bounds="[499,266][581,321]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>',
+                '<hierarchy><node text="剪辑" bounds="[900,400][1000,460]" /><node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>',
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.navigate_to_publish_page(pause_range=(0.0, 0.0))
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(
+            res["steps"],
+            [
+                "TAP_HOME_SHOOT",
+                "TAP_CAMERA_ALBUM",
+                "TAP_ALBUM_VIDEO_TAB",
+                "TAP_ALBUM_FIRST_VIDEO",
+                "TAP_ALBUM_NEXT",
+                "TAP_EDITOR_NEXT",
+            ],
+        )
+        self.assertEqual(len(taps), 6)
+
+    def test_apply_custom_cover_from_album_sequence(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.apply_custom_cover_from_album(pause_range=(0.0, 0.0))
+        self.assertTrue(res["cover_applied"])
+        self.assertEqual(
+            res["steps"],
+            ["TAP_EDIT_COVER", "TAP_COVER_ALBUM", "TAP_COVER_FIRST_IMAGE", "TAP_COVER_SAVE"],
+        )
+        self.assertEqual(len(taps), 4)
+
+    def test_open_product_tag_and_check_quota_normal_and_fail_closed(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.check_quota_limit_on_screen = lambda *a, **kw: None
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="添加标签" bounds="[132,1781][296,1834]" /></hierarchy>',
+                '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" /><node text="添加作品同款商品" bounds="[708,1185][1036,1240]" /><node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>',
+                '<hierarchy><node text="选品车" bounds="[40,300][300,360]" /><node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.open_product_tag_and_check_quota(pause_range=(0.0, 0.0))
+        self.assertTrue(res["quota_ok"])
+        self.assertEqual(res["screen"], "PRODUCT_SEARCH")
+
+        # 命中限额弹窗时必须原样抛出 QuotaLimitExceededError
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub2.tap = lambda x, y, wait=0.0, **kw: None
+        pub2.check_quota_limit_on_screen = mock.Mock(
+            side_effect=dsp.QuotaLimitExceededError("购物车视频数量已经达到限额")
+        )
+        xml_seq2 = iter(
+            [
+                '<hierarchy><node text="添加标签" bounds="[458,1036][622,1091]" /><node text="添加作品同款商品" bounds="[708,1185][1036,1240]" /><node text="小程序" bounds="[138,1340][261,1395]" /></hierarchy>',
+            ]
+        )
+        pub2.dump_xml = lambda name: next(xml_seq2)
+        with self.assertRaises(dsp.QuotaLimitExceededError):
+            pub2.open_product_tag_and_check_quota(pause_range=(0.0, 0.0))
+
+    def test_publish_assist_local_quota_full_early_exit_and_finally_closes_backend(self):
+        qpath = Path(self.tmp.name) / "publish_queue.json"
+        today_str = dsp.resolve_beijing_now().strftime("%Y-%m-%d")
+        qpath.write_text(
+            json.dumps(
+                {
+                    "schema_version": "3.9",
+                    "items": [
+                        {"sku_id": "A1", "status": "SCHEDULED", "scheduled_datetime": f"{today_str} 11:45"},
+                        {"sku_id": "A2", "status": "SCHEDULED", "scheduled_datetime": f"{today_str} 20:20"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._backend.close = mock.Mock()
+        pub.launch_cloned_douyin = mock.Mock()
+        res = pub.publish_assist(
+            queue_path=str(qpath),
+            daily_quota=2,
+            publish_mode="immediate",
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(res["status"], "LOCAL_QUOTA_FULL")
+        self.assertFalse(res["final_publish_clicked"])
+        self.assertIn("precheck_quota", res["step_timings_ms"])
+        pub.launch_cloned_douyin.assert_not_called()
+        pub._backend.close.assert_called_once()
+
+    def test_publish_assist_full_auto_navigate_happy_path_and_finally_closes_backend(self):
+        qpath = Path(self.tmp.name) / "empty_queue.json"
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._backend.close = mock.Mock()
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.push_and_scan_media = lambda v, c, tag="": ("DY26651-00000000000000000000000000000000", "/r/v.mp4", "/r/c.jpg")
+        pub.launch_cloned_douyin = lambda: None
+        pub.navigate_to_publish_page = lambda **kw: {"screen": "PUBLISH_PAGE", "steps": ["TAP_HOME_SHOOT"]}
+        pub.apply_custom_cover_from_album = lambda **kw: {"cover_applied": True, "steps": ["TAP_EDIT_COVER"]}
+        pub.open_product_tag_and_check_quota = lambda **kw: {"quota_ok": True, "steps": ["TAP_ADD_TAG"]}
+        pub.set_short_title = lambda t: {"accepted": True, "short_title": t, "violations": []}
+        pub.append_hashtag_chips = lambda count=4: {"added_hashtags": ["#a", "#b", "#c", "#d"], "count": 4}
+        pub.verify_publish_copy_on_screen = lambda min_hashtags=4: {
+            "passed": True,
+            "hashtag_count": 4,
+            "screen_text_found": True,
+            "problems": [],
+        }
+        pub.screencap = lambda name: Path(self.tmp.name) / "ready.png"
+
+        xml_seq = iter(
+            [
+                # 首次选品车无结果，存在「我的橱窗」Tab
+                '<hierarchy><node text="选品车" bounds="[40,300][300,360]" /><node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>',
+                # 切换「我的橱窗」后命中唯一有库存 SKU
+                '<hierarchy><node text="CONCISETXM【唐小木】立领腰带中长大衣 DY26651" bounds="[396,519][1058,574]" /></hierarchy>',
+                # 发布页（触发 append_hashtag_chips）
+                '<hierarchy><node text="修改封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+
+        res = pub.publish_assist(
+            video="v.mp4",
+            cover="c.jpg",
+            sku_id="DY26651",
+            short_title="立领腰带中长大衣",
+            publish_mode="immediate",
+            queue_path=str(qpath),
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(res["status"], "AWAITING_FINAL_CONFIRM")
+        self.assertFalse(res["final_publish_clicked"])
+        self.assertIn("navigate_to_publish_page", res["step_timings_ms"])
+        self.assertIn("apply_custom_cover", res["step_timings_ms"])
+        self.assertIn("open_product_tag_and_check_quota", res["step_timings_ms"])
+        self.assertIn("sku_match", res["step_timings_ms"])
+        self.assertTrue(any(s["state"] == "SKU_TAB_SWITCHED" for s in res["states"]))
+        self.assertTrue(any(s["state"] == "SKU_MATCHED" for s in res["states"]))
+        pub._backend.close.assert_called_once()
 
 
 if __name__ == "__main__":

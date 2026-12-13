@@ -23,10 +23,12 @@ Every script and CLI command in this repository is strictly an **atomic tool tha
 ## Universal V3.9 Agent-First Execution Pipeline
 
 ### 0. Phase A: Pre-Flight Quota/Queue Check, Ledger Dedup & Wireless Phone Intake (When Pulling from Phone)
-1. **Check Daily Quota & Carry-Over Queue FIRST** (V3.9 — prevents exceeding Douyin's per-account daily cart-video limit and prioritizes previously deferred ready-to-publish videos):
+1. **Check Daily Quota & Carry-Over Queue FIRST** (V3.9 / V4.1 — 0-second local quota precheck prevents running 7-minute selection/cover flows when today's cart-video quota is full):
    ```bash
+   python scripts/douyin_scheduled_publisher.py --action precheck-quota --daily-quota 2 --schedule-date today
    python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2
    ```
+   - `precheck-quota` exits with code `3` (`QUOTA_EXCEEDED`) immediately when `publish_queue.json` already has `daily_quota` `SCHEDULED` entries for the target date.
    - Inspect `carryover_assigned` vs `new_production_needed`: always schedule verified carry-over videos in `workspace/publish_queue.json` first, and only collect/produce `new_production_needed` fresh SKUs!
 2. **Check Historical Excel Ledger** (deduplicate daily product choices):
    ```bash
@@ -159,36 +161,32 @@ python -m src.cli log-excel --run "<work_dir>" \
 - Copy verified `final.mp4`, `cover.jpg`, and `copywriting.md` into `workspace/YYYY-MM-DD/03_publish/` so the user only picks publish-ready files from one flat folder.
 - Append the delivered record into `workspace/daily_production_ledger.xlsx` via `log-excel`.
 
-### 9. Phase `schedule-publish`: Cloned Douyin (`User 999`) Next-Day Staggered Scheduled Publishing (V3.9)
+### 9. Phase `schedule-publish`: Cloned Douyin (`User 999`) Next-Day Staggered Scheduled Publishing (V3.9 / V4.1)
 When daily production targets **next-day scheduled publishing** in MIUI Dual App cloned Douyin (`--user 999`):
-- **Respect Daily Cart-Video Quota**: Before scheduling, run `--action queue-plan --daily-quota <2|3>` (for 2/day quota accounts, default slots are **`11:45`** + **`20:20`** Beijing time; for 3/day accounts, **`11:45`**, **`17:35`**, **`20:20`**).
-- **Wireless ADB Keep-Alive & Safe Screenshots**: All `douyin_scheduled_publisher.py` actions auto-reconnect wireless ADB (`adb connect` + mDNS rediscovery). **NEVER use Windows PowerShell `adb exec-out screencap -p > out.png`** (PowerShell writes UTF-16LE and corrupts PNGs) — always use `--action screencap --out-png <path>` or `--action dump-xml --out-xml <path>`.
-1. **Plan quota & carry-over slots** (verifies Douyin's `>= +2h` and `<= 14d` window):
+- **Respect Daily Cart-Video Quota & Zero-Second Precheck**: Before pushing media or launching Douyin, run `--action precheck-quota --daily-quota <2|3>` (exits `3` if already full in `publish_queue.json`) and `--action queue-plan --daily-quota <2|3>` (for 2/day quota accounts, default slots are **`11:45`** + **`20:20`** Beijing time; for 3/day accounts, **`11:45`**, **`17:35`**, **`20:20`**).
+- **Auto-Resolved Wireless ADB & Fast-Read/Slow-Hand Anti-Risk Discipline (V4.1)**:
+  - `--serial` and `--adb` are optional when `ADB_WIRELESS_TARGET`, `D:\tmp\dy-video-state\adb_wireless.json`, or `output/collector_debug/adb_wireless.json` is populated (`resolve_default_wireless_serial` + `_default_adb_candidates`).
+  - Default `--backend auto` uses `uiautomator2` long-connection + persistent RapidOCR for fast screen reading (`<1s`) while enforcing **human-paced random intervals (`1.2–2.2s`), ±4–7px tap/swipe coordinate jitter, and `slow_type=True` chunked Chinese input**; `publish-assist` always calls `stop_uiautomator()` in `finally` on exit.
+  - **NEVER use Windows PowerShell `adb exec-out screencap -p > out.png`** (PowerShell writes UTF-16LE and corrupts PNGs) — always use `--action screencap --out-png <path>` or `--action dump-xml --out-xml <path>`.
+1. **Single-Process Front-Stage State Machine (`publish-assist`, V4.1 Preferred)**:
    ```bash
-   python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2
+   python scripts/douyin_scheduled_publisher.py --backend auto --user 999 \
+     --action publish-assist --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" \
+     --tag <SKU> --sku-id <SKU> --short-title "<合规短标题>" \
+     --publish-mode tomorrow --schedule-time <11:45|17:35|20:20> --hashtag-count 4 \
+     --out-png workspace/YYYY-MM-DD/04_logs/douyin_schedule/<sku>_scheduled_ready.png
    ```
-2. **Push delivered video & 3:4 cover to phone** (Android 13 MediaStore `scan_file` immediate refresh):
-   ```bash
-   python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 \
-     --action push-media --video "<03_publish/...mp4>" --cover "<03_publish/..._cover.jpg>" --tag <SKU>
-   ```
-3. **Configure Post in Cloned Douyin (`--user 999`)**:
-   - Launch cloned Douyin (`--action launch`), select the pushed `.mp4`, and apply the custom `3:4` cover (`编辑封面 → + 相册 → 保存`, visually verify zero crop).
-   - **Exact SKU Small-Yellow-Cart Anchor + Quota Fail-Closed**: Open `添加标签 → 商品`. Immediately check for Douyin's daily cart-video quota modal (`--action check-quota` -> exit code `3` / `QUOTA_EXCEEDED`). If hit, **NEVER publish without the cart anchor** — abort and defer the video into `workspace/publish_queue.json` via `--action queue-defer --sku-id <SKU> --video <mp4> --cover <jpg>` for next-day priority scheduling! Otherwise match the exact SKU via `find_exact_sku_node_in_xml` (strict boundary matching).
-   - **Zero-Typo Short Title (`AI小应帮写标题`)**: On the product short-title page, prefer `--action ai-short-title` (invokes Douyin's built-in `AI小应帮写标题`, waits for streaming completion, runs `audit_publish_copy_compliance`, and taps `采纳`) instead of blind Sogou pinyin input.
-   - **Douyin Native `AI 润色` + End-Anchored `#话题` + Safe Back**: Enter a factual seed title + `>= 10`-character seed description, tap `AI 润色`, then use `--action append-hashtags --hashtag-count 4` (sends `KEYCODE_MOVE_END (123)` before every chip tap so hashtags always append at the end, and dismisses the keyboard with `KEYCODE_BACK (4)` instead of top-left coordinates). Audit via `audit_publish_copy_compliance` + visual screenshot check.
-4. **Lock Staggered Schedule Time (Scroll-Inertia-Safe) & Submit**:
-   - After scrolling to the bottom of `高级设置`, use `--action open-and-dial-picker` (waits `1.8s` for bottom-sheet scroll inertia to settle, taps `定时发布`, verifies `发布时间（北京时区）` appears, then runs RapidOCR triple-row closed-loop wheel dialing):
+   - Automatically runs `precheck-quota` → `push-media` → `launch` → `navigate_to_publish_page` (`拍摄 → 相册 → 视频 → 首片 → 下一步`) → `apply_custom_cover_from_album` (`编辑封面 → 相册 → 保存`) → `open_product_tag_and_check_quota` (`添加标签 → 商品 → 限额检测`) → exact in-stock SKU matching (auto-switching `我的橱窗 / 专属高佣`, failing closed on `NO_IN_STOCK_SKU` / `AMBIGUOUS_SKU` / `QUOTA_EXCEEDED`) → `set-short-title` slow input → `append-hashtags` + `verify-copy` → `open-and-dial-picker`, outputting `step_timings_ms` and a final confirmation screenshot (**NEVER clicks final `发作品`/`发布`**). Pass `--no-auto-navigate` to disable front-stage auto-navigation or `--ignore-local-quota` to bypass local queue precheck.
+2. **Atomic Sub-Actions (Manual / Stepwise Fallback)**:
+   - **Plan quota & carry-over slots**: `--action queue-plan --daily-quota 2`
+   - **Push delivered video & 3:4 cover**: `--action push-media --video <mp4> --cover <jpg> --tag <SKU>`
+   - **Zero-Typo Short Title (`set-short-title` / `ai-short-title`)**: Use `--action set-short-title --short-title "<合规短标题>"` for compliance-audited `slow_type=True` direct input (zero AI wait), or `--action ai-short-title` to invoke Douyin's built-in `AI小应帮写标题`.
+   - **Pre-Publish Copy & Hashtag Audit (`append-hashtags` + `verify-copy`)**: Use `--action append-hashtags --hashtag-count 4` (`KEYCODE_MOVE_END (123)` + `KEYCODE_BACK (4)`), then `--action verify-copy --min-hashtags 4` to verify zero price/extreme-word violations and sufficient `#话题` count before scheduling.
+   - **Lock Staggered Schedule Time & Submit**: `--action open-and-dial-picker --schedule-date tomorrow --schedule-time <11:45|17:35|20:20> --out-png <path>`. **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before manual/final submit. If the video came from `publish_queue.json`, run `--action queue-mark-scheduled --sku-id <SKU> --scheduled-datetime "<YYYY-MM-DD HH:MM>"`; if `QUOTA_EXCEEDED` is hit, defer via `--action queue-defer`.
+3. **Post-Upload Verification & Isolated Batch Phone Cleanup**:
+   - Record the unique `batch_id` returned by `push-media` / `publish-assist`. After confirming that video has finished uploading to cloned Douyin, clean **only** its staged video and cover (never `rm -rf` the folder):
      ```bash
-     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> \
-       --action open-and-dial-picker --schedule-date tomorrow --schedule-time <11:45|17:35|20:20> \
-       --out-png workspace/YYYY-MM-DD/04_logs/douyin_schedule/<sku>_scheduled_ready.png
-     ```
-   - **Visually verify** the confirmation screenshot (`read_file`) shows the custom 3:4 cover, compliant copy + hashtags, exact SKU anchor, and bottom-right **`定时发布`** button before tapping submit. If the video came from `publish_queue.json`, run `--action queue-mark-scheduled --sku-id <SKU> --scheduled-datetime "<YYYY-MM-DD HH:MM>"`.
-5. **Post-Upload Verification & Isolated Batch Phone Cleanup**:
-   - Record the unique `batch_id` returned by each `push-media` call. After confirming that video has finished uploading to cloned Douyin, clean **only** its staged video and cover (never `rm -rf` the folder):
-     ```bash
-     python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cleanup-media --batch-id <BATCH_ID>
+     python scripts/douyin_scheduled_publisher.py --action cleanup-media --batch-id <BATCH_ID>
      ```
    - Capture the `我 → 作品` profile screenshot via `--action screencap` confirming all scheduled videos show `定时发布中`.
 
