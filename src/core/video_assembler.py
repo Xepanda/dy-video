@@ -355,6 +355,63 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
     return fc, cur_v, cur_a
 
 
+def resolve_dedup_profile(constraints: Dict[str, Any]) -> Dict[str, Any]:
+    """解析 dedup_profile 配置（V4.2 低损视听轻去重滤镜链）。
+
+    缺省即启用（默认开启），只需 `enabled: false` 即可一键关闭做对比测试。
+    """
+    c = constraints.get("dedup_profile", {}) or {}
+    rng = c.get("micro_zoom_range") or [1.03, 1.05]
+    try:
+        z_min = float(rng[0])
+        z_max = float(rng[1])
+    except (TypeError, ValueError, IndexError):
+        z_min, z_max = 1.03, 1.05
+    if z_min > z_max:
+        z_min, z_max = z_max, z_min
+    return {
+        "enabled": bool(c.get("enabled", True)),
+        "strip_metadata": bool(c.get("strip_metadata", True)),
+        "micro_zoom_min": z_min,
+        "micro_zoom_max": z_max,
+        "eq_perturb": bool(c.get("eq_perturb", True)),
+        "eq_brightness": float(c.get("eq_brightness", 0.01) or 0.01),
+        "eq_contrast": float(c.get("eq_contrast", 1.02) or 1.02),
+        "eq_saturation": float(c.get("eq_saturation", 1.03) or 1.03),
+    }
+
+
+def pick_micro_zoom(profile: Dict[str, Any], seed: str = "") -> float:
+    """按稳定种子在 [min, max] 区间内取确定性微缩放倍率（同输入 → 同倍率）。"""
+    import hashlib
+    z_min = float(profile.get("micro_zoom_min", 1.03) or 1.03)
+    z_max = float(profile.get("micro_zoom_max", 1.05) or 1.05)
+    if z_max <= z_min:
+        return round(z_min, 4)
+    digest = hashlib.sha256(str(seed or "").encode("utf-8")).hexdigest()
+    frac = int(digest[:8], 16) / 0xFFFFFFFF
+    return round(z_min + (z_max - z_min) * frac, 4)
+
+
+def build_dedup_filter(profile: Dict[str, Any], seed: str = "") -> str:
+    """构建轻去重视频滤镜链（微缩放居中裁切回精确画幅 + 极轻 eq 微扰）。
+
+    输出恒定回到 OUT_W×OUT_H，因此画幅安全区、后续叠加层与 QC 几何断言全部不受影响。
+    """
+    zoom = pick_micro_zoom(profile, seed)
+    chain = [
+        f"scale=trunc(iw*{zoom}/2)*2:trunc(ih*{zoom}/2)*2",
+        f"crop={OUT_W}:{OUT_H}",
+    ]
+    if profile.get("eq_perturb", True):
+        chain.append(
+            f"eq=brightness={profile.get('eq_brightness', 0.01)}"
+            f":contrast={profile.get('eq_contrast', 1.02)}"
+            f":saturation={profile.get('eq_saturation', 1.03)}"
+        )
+    return ",".join(chain)
+
+
 class VideoAssembler:
     def __init__(self, work_dir: str, constraints: Dict[str, Any] = None, cancel_token: Any = None):
         self.work_dir = os.path.abspath(work_dir)
@@ -648,12 +705,16 @@ class VideoAssembler:
         """两遍 loudnorm 的第一遍：测量混合音频的 EBU R128 参数。
 
         返回 loudnorm print_format=json 的测量字典；失败返回 {}（调用方降级单遍）。
+        响度目标与真峰值一律取自 constraints.audio（V4.2 起不再硬编码 -14）。
         """
         import json as _json
         import re as _re
+        audio_c = self.constraints.get("audio", {}) or {}
+        target_i = float(audio_c.get("loudness_lufs", -10.5) or -10.5)
+        tp_max = float(audio_c.get("true_peak_max_dbtp", -0.5) or -0.5)
         fc_m = (
             "[0:a][1:a]amix=inputs=2:duration=first:weights='1.0 1.0'[amix];"
-            "[amix]loudnorm=I=-14:TP=-0.5:LRA=11:print_format=json[aout]"
+            f"[amix]loudnorm=I={target_i}:TP={tp_max}:LRA=11:print_format=json[aout]"
         )
         try:
             cmd = [
@@ -1259,15 +1320,17 @@ class VideoAssembler:
         measured = self._measure_loudness(concat_txt, boom_wav, total_dur)
 
         # 5. FFmpeg 输入与滤镜网络编排
-        loudnorm_params = "I=-14:TP=-0.5:LRA=11"
+        # V4.2：响度目标与真峰值一律读 constraints.audio（不再硬编码 -14 / -0.5）。
         audio_c = self.constraints.get("audio", {}) or {}
-        tp_max = float(audio_c.get("true_peak_max_dbtp", -0.5))
+        target_lufs = float(audio_c.get("loudness_lufs", -10.5) or -10.5)
+        tp_max = float(audio_c.get("true_peak_max_dbtp", -0.5) or -0.5)
+        loudnorm_params = f"I={target_lufs}:TP={tp_max}:LRA=11"
         limiter_limit = round(10 ** ((tp_max - 0.9) / 20.0), 3)
         if measured:
             try:
-                gain_needed = -14.0 - float(measured["input_i"])
+                gain_needed = target_lufs - float(measured["input_i"])
                 tp_after_gain = float(measured["input_tp"]) + gain_needed
-                linear_safe = tp_after_gain <= -0.5
+                linear_safe = tp_after_gain <= tp_max
             except (KeyError, ValueError):
                 linear_safe = False
             loudnorm_params += (
@@ -1389,6 +1452,30 @@ class VideoAssembler:
             fc.append(f"[{cur_v}]{','.join(fades)}[vfinal]")
             cur_v = "vfinal"
 
+        # —— 5.4b 低损视听轻去重滤镜链（V4.2，默认开启、可一键关闭）——
+        # 在最终输出前注入：微缩放后居中裁切回精确 1080×1920 + 极轻 eq 微扰，
+        # 分辨率/画幅安全区不变，叠加层与 QC 几何断言不受影响。
+        dedup = resolve_dedup_profile(self.constraints)
+        dedup_meta: Dict[str, Any] = {"enabled": dedup["enabled"], "applied": False}
+        if dedup["enabled"]:
+            _seed = "|".join(
+                [str(c.get("id", "")) for c in plan.get("clips", [])]
+                + [f"{total_dur:.2f}"]
+            )
+            dedup_filter = build_dedup_filter(dedup, seed=_seed)
+            fc.append(f"[{cur_v}]{dedup_filter}[vdedup]")
+            cur_v = "vdedup"
+            dedup_meta.update({
+                "applied": True,
+                "micro_zoom": pick_micro_zoom(dedup, seed=_seed),
+                "eq_perturb": bool(dedup["eq_perturb"]),
+                "strip_metadata": bool(dedup["strip_metadata"]),
+                "filter": dedup_filter,
+            })
+            print(f"[ASSEMBLER] 轻去重滤镜链: {dedup_filter}")
+        else:
+            print("[ASSEMBLER] 轻去重滤镜链: 已关闭（dedup_profile.enabled=false）")
+
         # —— 5.5 音频混流 + 响度归一化 -—
         if boom_enabled:
             fc += [
@@ -1410,6 +1497,7 @@ class VideoAssembler:
         ] + inputs + [
             "-filter_complex", ";".join(fc),
             "-map", f"[{cur_v}]", "-map", "[aout]",
+        ] + (["-map_metadata", "-1"] if dedup["strip_metadata"] else []) + [
             "-t", f"{total_dur:.2f}",
             "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -1523,6 +1611,7 @@ class VideoAssembler:
                 "fade_in_sec": round(fade_in, 3),
                 "fade_out_sec": round(fade_out, 3),
             },
+            "dedup_profile": dedup_meta,
             "violation_handling": {
                 "subtitle_masked_words": sorted(set(masked_words)),
                 "n_subtitle_masked": len(masked_words),

@@ -135,8 +135,12 @@ def resolve_audio_style(constraints: Dict[str, Any]) -> Dict[str, Any]:
     sec = _sec(constraints, "audio_style")
     return {
         "bgm_enabled": bool(sec.get("bgm_enabled", False)),
+        "allow_subtle_bgm": bool(sec.get("allow_subtle_bgm", False)),
+        "bgm_subtle_max_level_db": float(sec.get("bgm_subtle_max_level_db", -30.0) or -30.0),
+        "bgm_subtle_low_mid_ratio_db": float(
+            sec.get("bgm_subtle_low_mid_ratio_db", -18.0) or -18.0),
         "boom_sfx_enabled": bool(sec.get("boom_sfx_enabled", False)),
-        "target_lufs": float(sec.get("target_lufs", -14.0) or -14.0),
+        "target_lufs": float(sec.get("target_lufs", -10.5) or -10.5),
         "lufs_tolerance": float(sec.get("lufs_tolerance", 1.5) or 1.5),
         "max_lra": float(sec.get("max_lra", 6.0) or 6.0),
         "min_speech_ratio": float(sec.get("min_speech_ratio", 0.80) or 0.80),
@@ -145,13 +149,30 @@ def resolve_audio_style(constraints: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_subtle_bgm(measured: Dict[str, Any], st: Dict[str, Any]) -> bool:
+    """判断实测 BGM 是否为"极轻氛围 BGM"（电平与低频占比均在阈值内）。
+
+    仅在显式给出电平/低频比证据时成立；无证据时按未放行处理（保守）。
+    """
+    level = measured.get("bgm_level_db")
+    ratio = measured.get("low_mid_ratio_db")
+    if level is None and ratio is None:
+        return False
+    if level is not None and float(level) > st["bgm_subtle_max_level_db"]:
+        return False
+    if ratio is not None and float(ratio) > st["bgm_subtle_low_mid_ratio_db"]:
+        return False
+    return True
+
+
 def check_audio_style(constraints: Dict[str, Any],
                       measured: Dict[str, Any]) -> Dict[str, Any]:
     """校验成片音频风格。
 
     measured: {"integrated_lufs": float, "lra": float, "true_peak": float,
                "speech_ratio": float, "boom_present": bool,
-               "bgm_present": bool, "low_mid_ratio_db": float}
+               "bgm_present": bool, "low_mid_ratio_db": float,
+               "bgm_level_db": float}
     """
     if not _enabled(constraints, "audio_style"):
         return {"id": "R8_audio_style", "passed": True,
@@ -164,8 +185,11 @@ def check_audio_style(constraints: Dict[str, Any],
         ok = False
         issues.append("检测到 Boom/转场音效，但规则要求无音效（参考片实测纯人声）")
     if not st["bgm_enabled"] and measured.get("bgm_present"):
-        ok = False
-        issues.append("检测到背景音乐，但规则要求无 BGM（参考片实测无音乐床）")
+        if st["allow_subtle_bgm"] and _is_subtle_bgm(measured, st):
+            issues.append("检出极轻氛围 BGM（电平/低频比均在软阈值内，不判 FAIL）")
+        else:
+            ok = False
+            issues.append("检测到背景音乐，但规则要求无 BGM（参考片实测无音乐床）")
 
     lufs = measured.get("integrated_lufs")
     if lufs is not None:

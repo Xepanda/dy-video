@@ -50,6 +50,14 @@ DEFAULTS = {
     "cover": {
         "resolution": [OUT_W, OUT_H],
         "aspect_ratio": "3:4",
+        "cover_style": "gold_template",
+        "clean_natural": {
+            "max_title_chars": 6,
+            "title_anchor": "bottom",
+            "title_font_size": 56,
+            "scrim_top_ratio": 0.0,
+            "scrim_bottom_ratio": 0.0,
+        },
     },
     "text": {
         "wrap_width_ratio": 0.92,
@@ -269,10 +277,22 @@ class MixCityCoverRenderer:
         product_info: Dict[str, Any],
         output_path: str,
         meta_output_path: str = None,
+        cover_style: str = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """生成抖音标准 3:4（1080x1440）MIXCITY 封面，并返回渲染几何 meta（供 QC 复测）。"""
+        """生成抖音标准 3:4（1080x1440）封面，并返回渲染几何 meta（供 QC 复测）。
+
+        cover_style（V4.2 封面 A/B）：
+          · gold_template（默认）——烫金大字模板封面（既有行为，不变）；
+          · clean_natural ——纯净高质感自然上身定格帧（零大字或极简 4~6 字，不遮主体）。
+        """
         if not os.path.exists(base_frame_path):
             raise FileNotFoundError(f"底图文件未找到: {base_frame_path}")
+
+        style = str(cover_style or self.cover_c.get("cover_style") or "gold_template")
+        if style == "clean_natural":
+            return self._render_clean_natural(
+                base_frame_path, brand_info, product_info,
+                output_path, meta_output_path)
 
         out_w, out_h = self.out_w, self.out_h
         base = Image.open(base_frame_path).convert("RGBA")
@@ -606,17 +626,115 @@ class MixCityCoverRenderer:
         print(f"[COVER v2] MIXCITY 风格封面已生成（金色渐变商品名）: {output_path}")
         return output_path, meta
 
+    # ------------------------------------------------------------ V4.2 自然帧模式
+
+    def _render_clean_natural(
+        self,
+        base_frame_path: str,
+        brand_info: Dict[str, str],
+        product_info: Dict[str, Any],
+        output_path: str,
+        meta_output_path: str = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """纯净自然高清帧封面（`cover_style: clean_natural`）。
+
+        输出抖音 3:4 1080×1440 自然上身定格帧：不叠品牌大字、不贴商品图、
+        不压渐变遮罩；仅允许底部极简 4~6 字标题（可配 0 字完全不叠）。
+        与默认 `gold_template` 形成 A/B 对照，不改动既有默认路径的任何行为。
+        """
+        cfg = {**DEFAULTS["cover"]["clean_natural"],
+               **(self.cover_c.get("clean_natural", {}) or {})}
+        out_w, out_h = self.out_w, self.out_h
+        base = Image.open(base_frame_path).convert("RGBA")
+        if base.size != (out_w, out_h):
+            base = ImageOps.fit(base, (out_w, out_h), method=Image.LANCZOS,
+                                centering=(0.5, 0.28))
+
+        max_chars = max(0, int(cfg.get("max_title_chars", 6) or 0))
+        scrim_top = float(cfg.get("scrim_top_ratio", 0.0) or 0.0)
+        scrim_bottom = float(cfg.get("scrim_bottom_ratio", 0.0) or 0.0)
+        title = str(product_info.get("title_line1")
+                    or product_info.get("title") or "").strip()
+        if max_chars > 0 and title:
+            title = title[:max_chars]
+        else:
+            title = ""
+
+        meta: Dict[str, Any] = {
+            "canvas": [out_w, out_h],
+            "aspect_ratio": self.aspect_ratio,
+            "cover_style": "clean_natural",
+            "elements": {
+                "brand_en": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+                "brand_cn": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+            },
+        }
+
+        final = base
+        if title and str(cfg.get("title_anchor", "bottom")) != "none":
+            font_size = int(cfg.get("title_font_size", 56) or 56)
+            font = ImageFont.truetype(FONT_BOLD, font_size)
+            overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+            strip, strip_size = render_gradient_sheared_text(
+                title, font, self.gradient_top, self.gradient_bottom,
+                COLOR_PRODUCT_STROKE, stroke_width=3, shear=0.0)
+            # 贴画幅下缘上方（保留 >=80px 底部留白，不压主体）
+            pos_y = max(0, out_h - strip.height - 96)
+            pos_x = (out_w - strip.width) // 2
+            overlay.alpha_composite(strip, (pos_x, pos_y))
+            final = Image.alpha_composite(base, overlay)
+            meta["elements"]["product_name"] = {
+                "line1": title, "line2": "",
+                "top_y": pos_y, "bottom_y": pos_y + strip.height,
+                "line_spacing": strip.height, "minimal": True,
+                "font_size": font_size,
+                "strip_size": list(strip_size),
+                "gradient": ["#%02X%02X%02X" % self.gradient_top[:3],
+                             "#%02X%02X%02X" % self.gradient_bottom[:3]],
+            }
+        else:
+            # 零大字模式：以画幅下 1/6 区域为"留白区"，meta 仍给出合法几何
+            top_y = int(out_h * 0.86)
+            meta["elements"]["product_name"] = {
+                "line1": "", "line2": "",
+                "top_y": top_y, "bottom_y": top_y,
+                "line_spacing": 0, "minimal": True, "no_text": True,
+            }
+
+        if scrim_top > 0.0 or scrim_bottom > 0.0:
+            # 可选可读性遮罩（自然帧默认 0 = 不加，保持纯净）
+            final = apply_readability_scrims(
+                final, top_h=int(out_h * scrim_top),
+                bottom_start_ratio=(1.0 - scrim_bottom) if scrim_bottom > 0 else 1.0)
+            meta["scrim"] = {"top_ratio": scrim_top, "bottom_ratio": scrim_bottom}
+
+        final_img = final.convert("RGB")
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        final_img.save(output_path, "JPEG", quality=96)
+
+        if meta_output_path:
+            os.makedirs(os.path.dirname(os.path.abspath(meta_output_path)), exist_ok=True)
+            with open(meta_output_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        print(f"[COVER v2] 自然帧封面已生成（clean_natural，标题 {len(title)} 字）: {output_path}")
+        return output_path, meta
+
     def render_cover(
         self,
         base_frame_path: str,
         brand_info: Dict[str, str],
         product_info: Dict[str, Any],
-        output_path: str
+        output_path: str,
+        cover_style: str = None,
     ) -> str:
         """兼容入口：仅返回路径。"""
         path, _ = self.render_cover_with_meta(
             base_frame_path, brand_info, product_info, output_path,
-            meta_output_path=os.path.splitext(output_path)[0] + "_render_meta.json")
+            meta_output_path=os.path.splitext(output_path)[0] + "_render_meta.json",
+            cover_style=cover_style)
         return path
 
 

@@ -647,7 +647,7 @@ class QcAuditor:
 
     def _audit_loudness(self, video_path: str, audio_c: Dict[str, Any]) -> None:
         """ebur128 响度与真峰值测量。"""
-        target = audio_c.get("loudness_lufs", -14)
+        target = audio_c.get("loudness_lufs", -10.5)
         tol = audio_c.get("loudness_tolerance", 1.5)
         tp_max = audio_c.get("true_peak_max_dbtp", -0.5)
         try:
@@ -1197,6 +1197,11 @@ class QcAuditor:
         """封面商品名区域金色色相复测（决策 2）。"""
         with open(cover_meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
+        if str(meta.get("cover_style") or "") == "clean_natural":
+            self._skip("封面商品名金色色相",
+                       "clean_natural 自然帧封面（A/B 模式）不叠烫金大字，本项无检查对象",
+                       metric_key="text.product_name_hue_range")
+            return
         prod = meta.get("elements", {}).get("product_name", {})
         if not prod:
             self._assert(False, "封面商品名金色色相", "缺少商品名 meta")

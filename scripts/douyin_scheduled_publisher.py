@@ -296,8 +296,8 @@ OUT_OF_STOCK_KEYWORDS: Tuple[str, ...] = (
 )
 # 商品卡片区域判定：同一 SKU 标题与库存文本的纵向邻近容差（px）
 SKU_CARD_Y_TOLERANCE = 160
-# 「选品车」空态时需切换的 Tab 名称
-SKU_TAB_SWITCH_LABELS: Tuple[str, ...] = ("我的橱窗", "专属高佣")
+# 「选品车」空态时需切换的 Tab 名称（V4.2：优先「专属高佣」高佣池，回退我的橱窗）
+SKU_TAB_SWITCH_LABELS: Tuple[str, ...] = ("专属高佣", "我的橱窗")
 
 
 def _node_center_y(bounds: Optional[Tuple[int, int, int, int]]) -> Optional[int]:
@@ -381,13 +381,18 @@ def find_exact_sku_node_in_xml(xml_text: str, sku_id: str) -> Optional[Dict[str,
 
 
 def find_sku_tab_switch_target(xml_text: str) -> Optional[Dict[str, Any]]:
-    """「选品车」无商品时，定位需切换的「我的橱窗 / 专属高佣」Tab 中心坐标（纯函数便于离线测试）。"""
+    """「选品车」无商品时，定位需切换的「专属高佣 / 我的橱窗」Tab 中心坐标（纯函数便于离线测试）。
+
+    V4.2：按 `SKU_TAB_SWITCH_LABELS` 的**顺序优先**选取（专属高佣 > 我的橱窗），
+    同屏多 Tab 时不再按 XML 节点顺序碰运气。
+    """
     if not xml_text:
         return None
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return None
+    candidates: List[Dict[str, Any]] = []
     for node in root.iter("node"):
         txt = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
         if not txt:
@@ -398,13 +403,16 @@ def find_sku_tab_switch_target(xml_text: str) -> Optional[Dict[str, Any]]:
         b = parse_bounds(node.attrib.get("bounds", ""))
         if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
             continue
-        return {
+        candidates.append({
             "label": label,
             "text": txt,
             "bounds": list(b),
             "center_xy": [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2],
-        }
-    return None
+        })
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: SKU_TAB_SWITCH_LABELS.index(c["label"]))
+    return candidates[0]
 
 
 def audit_publish_copy_compliance(title: str, desc: str) -> List[str]:
@@ -439,6 +447,153 @@ def resolve_picker_delta(cur: int, tgt: int, wrap: int = 0) -> int:
 def count_hashtags(text: str) -> int:
     """统计正文中的独立 `#话题` 数量（按 `#` 前缀词计，忽略单独的 `#` 字符）。"""
     return len(re.findall(r"#\s*[^\s#]+", str(text or "")))
+
+
+# ============ V4.2 发布文案话题治理（纯函数，便于单测）============
+# 目标：① 严格去重；② 过滤与商品明显跑偏的无关话题；③ 为唐小木女装/女鞋
+# 作品提供核心检索词兜底；④ 总话题数收敛到 4~5 个。
+TOPIC_MIN_COUNT = 4
+TOPIC_MAX_COUNT = 5
+
+# 核心检索词兜底（按品类命中顺序回退；`#唐小木` 为品牌锚点，恒定保留）
+BRAND_ANCHOR_TOPIC = "#唐小木"
+CORE_TOPIC_BY_CATEGORY: Dict[str, Tuple[str, ...]] = {
+    "down": ("#鹅绒服", "#秋冬女生的年度风格穿搭"),
+    "shoe": ("#雪地靴", "#秋冬女生的年度风格穿搭"),
+    "apparel": ("#秋冬女生的年度风格穿搭",),
+}
+
+# 通用补充话题（核心词不足 4 个时按顺序补齐，避免话题过少触发平台冷启动）
+GENERIC_TOPIC_POOL: Tuple[str, ...] = (
+    "#秋冬穿搭",
+    "#女装分享",
+    "#显瘦穿搭",
+    "#高性价比好物",
+)
+
+# 品类关键词（用于识别商品属于哪一类，顺序即优先级）
+CATEGORY_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("shoe", ("雪地靴", "短靴", "长靴", "马丁靴", "女鞋", "鞋")),
+    ("down", ("鹅绒服", "羽绒服", "羽绒", "鸭绒", "鹅绒")),
+    ("apparel", ("女装", "大衣", "针织", "毛衣", "连衣裙", "半身裙", "外套", "裤")),
+)
+
+# 明显跑偏的无关话题（商品为鹅绒服/女装/女鞋时，旅游类话题会把流量带偏）
+OFF_TOPIC_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (r"旅游穿搭攻略", "旅游类话题与带货品类无关"),
+    (r"出游穿什么", "旅游类话题与带货品类无关"),
+    (r"旅行穿搭", "旅游类话题与带货品类无关"),
+    (r"自驾游", "旅游类话题与带货品类无关"),
+    (r"露营", "露营类话题与带货品类无关"),
+)
+
+
+def _topic_key(topic: str) -> str:
+    """话题去重键：去掉 `#`、空格与英文大小写差异（保留中文原样）。"""
+    return re.sub(r"[\s#]+", "", str(topic or "")).lower()
+
+
+def extract_topics(text: str) -> List[str]:
+    """按出现顺序提取 `#话题`（保留原始写法）。"""
+    return re.findall(r"#\s*[^\s#]+", str(text or ""))
+
+
+def strip_topics(text: str) -> str:
+    """去掉正文中的全部 `#话题`，返回主体文案。"""
+    return re.sub(r"\s*#\s*[^\s#]+", "", str(text or "")).strip()
+
+
+def detect_product_category(*texts: str) -> str:
+    """按关键词识别商品品类（shoe / down / apparel），识别不出返回空串。"""
+    blob = " ".join(str(t or "") for t in texts)
+    for cat, kws in CATEGORY_KEYWORDS:
+        if any(kw in blob for kw in kws):
+            return cat
+    return ""
+
+
+def filter_off_topic(topics: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """过滤明显跑偏的无关话题，返回 (保留, 被剔除)。"""
+    kept: List[str] = []
+    dropped: List[str] = []
+    for t in topics:
+        body = re.sub(r"[\s#]+", "", str(t or ""))
+        if any(re.search(p, body) for p, _ in OFF_TOPIC_PATTERNS):
+            dropped.append(t)
+        else:
+            kept.append(t)
+    return kept, dropped
+
+
+def normalize_publish_topics(
+    text: str,
+    *,
+    product_hint: str = "",
+    min_count: int = TOPIC_MIN_COUNT,
+    max_count: int = TOPIC_MAX_COUNT,
+) -> Dict[str, Any]:
+    """规范化发布正文的 `#话题`：去重 + 过滤跑偏 + 核心词兜底 + 数量收敛到 4~5。
+
+    返回 {"text", "topics", "dropped", "added", "category"}，`text` 为已重排话题
+    （主体文案在前，话题按顺序追加）的可直接粘贴正文。
+    """
+    raw = extract_topics(text)
+    body = strip_topics(text)
+
+    kept: List[str] = []
+    seen = set()
+    dropped: List[str] = []
+    for t in raw:
+        key = _topic_key(t)
+        if not key:
+            continue
+        if key in seen:
+            dropped.append(t)
+            continue
+        seen.add(key)
+        kept.append(t)
+
+    kept, off_topic = filter_off_topic(kept)
+    dropped.extend(off_topic)
+
+    category = detect_product_category(product_hint, body, " ".join(raw))
+    fallbacks = [BRAND_ANCHOR_TOPIC]
+    if category:
+        fallbacks.extend(CORE_TOPIC_BY_CATEGORY.get(category, ()))
+
+    added: List[str] = []
+    for fb in fallbacks:
+        if len(kept) >= max(1, int(max_count)):
+            break
+        key = _topic_key(fb)
+        if key and key not in seen:
+            seen.add(key)
+            kept.append(fb)
+            added.append(fb)
+
+    limit = max(1, int(max_count))
+    if len(kept) > limit:
+        kept = kept[:limit]
+
+    floor = max(1, int(min_count))
+    for pool in (fallbacks, GENERIC_TOPIC_POOL):
+        for fb in pool:
+            if len(kept) >= floor or len(kept) >= limit:
+                break
+            key = _topic_key(fb)
+            if key and key not in seen:
+                seen.add(key)
+                kept.append(fb)
+                added.append(fb)
+
+    new_text = body + (" " + " ".join(kept) if kept else "")
+    return {
+        "text": new_text.strip(),
+        "topics": kept,
+        "dropped": dropped,
+        "added": added,
+        "category": category,
+    }
 
 
 def verify_publish_copy_text(text: str, min_hashtags: int = 4) -> Dict[str, Any]:
@@ -1372,10 +1527,15 @@ class DouyinScheduledPublisher:
                 texts.append(txt)
         return "\n".join(texts)
 
-    def verify_publish_copy_on_screen(self, min_hashtags: int = 4) -> Dict[str, Any]:
-        """读取当前 EditText 正文，校验 #话题 数量达标且合规零违规，返回明细供 CLI 直出。"""
+    def verify_publish_copy_on_screen(self, min_hashtags: int = 4,
+                                      product_hint: str = "") -> Dict[str, Any]:
+        """读取当前 EditText 正文，校验 #话题 数量达标且合规零违规，返回明细供 CLI 直出。
+
+        V4.2：同时给出 `normalized` 建议（去重 + 过滤跑偏 + 核心词兜底），供人工/后续步骤复用。
+        """
         body = self.read_edittext_text()
         report = verify_publish_copy_text(body, min_hashtags=min_hashtags)
+        report["normalized"] = normalize_publish_topics(body, product_hint=product_hint)
         report["screen_text_found"] = bool(body)
         return report
 
@@ -1398,6 +1558,11 @@ class DouyinScheduledPublisher:
                     if not (2 <= len(t) <= 20):
                         continue
                     if audit_publish_copy_compliance(t, ""):
+                        continue
+                    # V4.2：推荐胶囊也不得引入重复或明显跑偏的话题
+                    if _topic_key(t) in {_topic_key(x) for x in added}:
+                        continue
+                    if filter_off_topic([t])[1]:
                         continue
                     b = parse_bounds(node.attrib.get("bounds", ""))
                     if b and 700 <= (b[1] + b[3]) // 2 <= 1650:

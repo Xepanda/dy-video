@@ -44,7 +44,8 @@ def case_rules_resolve():
     au = resolve_audio_style(c)
     assert au["boom_sfx_enabled"] is False, "参考片实测无音效，应关闭 Boom"
     assert au["bgm_enabled"] is False, "参考片实测无 BGM"
-    assert au["target_lufs"] == -15.0, "参考片实测 -15.3 LUFS"
+    assert au["allow_subtle_bgm"] is True, "V4.2 允许极轻氛围 BGM（软校验）"
+    assert au["target_lufs"] == -10.5, "V4.2 统一 -10.5 LUFS（解除 -14 硬编码）"
     assert au["max_lra"] == 4.0, "参考片实测 LRA 1.5 LU"
     print("[PASS] 用例1 R7/R8 参数解析与配置一致")
 
@@ -75,19 +76,19 @@ def case_r7_transition_style():
 def case_r8_audio_style():
     """用例3：R8 音频风格判定。"""
     c = _cons()
-    good = {"integrated_lufs": -15.3, "lra": 1.5, "true_peak": -1.5,
+    good = {"integrated_lufs": -10.4, "lra": 1.5, "true_peak": -1.5,
             "speech_ratio": 0.964, "boom_present": False, "bgm_present": False}
     r = check_audio_style(c, good)
-    assert r["passed"], f"参考片实测参数应通过：{r}"
+    assert r["passed"], f"目标响度 -10.5 LUFS 下的实测参数应通过：{r}"
 
     # 毒化1：出现 Boom
     bad1 = dict(good, boom_present=True)
     assert not check_audio_style(c, bad1)["passed"], "Boom 必须被拦截"
-    # 毒化2：出现 BGM
+    # 毒化2：出现 BGM（无"极轻"证据 → 必须拦截）
     bad2 = dict(good, bgm_present=True)
     assert not check_audio_style(c, bad2)["passed"], "BGM 必须被拦截"
     # 毒化3：响度偏离
-    bad3 = dict(good, integrated_lufs=-9.0)
+    bad3 = dict(good, integrated_lufs=-6.0)
     assert not check_audio_style(c, bad3)["passed"], "响度偏离必须被拦截"
     # 毒化4：LRA 超限
     bad4 = dict(good, lra=9.0)
@@ -95,7 +96,18 @@ def case_r8_audio_style():
     # 毒化5：语音占比过低
     bad5 = dict(good, speech_ratio=0.5)
     assert not check_audio_style(c, bad5)["passed"], "语音占比过低必须被拦截"
-    print("[PASS] 用例3 R8 音频风格判定（含 5 项毒化反向验证）")
+
+    # V4.2：极轻氛围 BGM（电平与低频比均在软阈值内）→ 放行
+    subtle = dict(good, bgm_present=True,
+                  bgm_level_db=-34.0, low_mid_ratio_db=-22.0)
+    r_subtle = check_audio_style(c, subtle)
+    assert r_subtle["passed"], f"极轻氛围 BGM 应放行：{r_subtle}"
+    assert "极轻" in r_subtle["detail"], f"放行时需披露软校验依据：{r_subtle['detail']}"
+    # 但电平超标 → 仍拦截（软校验不是万能豁免）
+    loud_bgm = dict(good, bgm_present=True,
+                    bgm_level_db=-18.0, low_mid_ratio_db=-22.0)
+    assert not check_audio_style(c, loud_bgm)["passed"], "BGM 电平超标必须被拦截"
+    print("[PASS] 用例3 R8 音频风格判定（含 5 项毒化 + 极轻 BGM 软校验）")
 
 
 def case_r9_color_consistency():
@@ -179,7 +191,7 @@ def case_evaluate_style_plan():
     c = _cons()
     measured = {
         "transition": {"cut_count": 9, "dissolve_count": 0},
-        "audio": {"integrated_lufs": -15.3, "lra": 1.5,
+        "audio": {"integrated_lufs": -10.4, "lra": 1.5,
                   "speech_ratio": 0.964, "boom_present": False},
         "color": {"cv": {"white_balance_r": 0.9, "saturation": 4.6,
                          "brightness": 3.7, "contrast": 8.2}},

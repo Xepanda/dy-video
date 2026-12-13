@@ -186,8 +186,17 @@ class TestV4FastPhoneControl(unittest.TestCase):
         """
         target = dsp.find_sku_tab_switch_target(xml)
         self.assertIsNotNone(target)
-        self.assertEqual(target["label"], "我的橱窗")
-        self.assertEqual(target["center_xy"], [540, 330])
+        # V4.2：同屏多 Tab 时按 SKU_TAB_SWITCH_LABELS 顺序优先「专属高佣」
+        self.assertEqual(dsp.SKU_TAB_SWITCH_LABELS, ("专属高佣", "我的橱窗"))
+        self.assertEqual(target["label"], "专属高佣")
+        self.assertEqual(target["center_xy"], [900, 330])
+
+        # 仅有「我的橱窗」时回退到它
+        xml_only_shop = '<hierarchy><node text="我的橱窗" bounds="[380,300][700,360]" /></hierarchy>'
+        fallback = dsp.find_sku_tab_switch_target(xml_only_shop)
+        self.assertIsNotNone(fallback)
+        self.assertEqual(fallback["label"], "我的橱窗")
+        self.assertEqual(fallback["center_xy"], [540, 330])
         self.assertIsNone(dsp.find_sku_tab_switch_target("<hierarchy><node text='选品车' /></hierarchy>"))
 
     def test_verify_publish_copy_text_hashtag_and_compliance(self):
@@ -778,6 +787,59 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         self.assertTrue(any(s["state"] == "SKU_TAB_SWITCHED" for s in res["states"]))
         self.assertTrue(any(s["state"] == "SKU_MATCHED" for s in res["states"]))
         pub._backend.close.assert_called_once()
+
+
+class TestV42TopicNormalization(unittest.TestCase):
+    """V4.2 发布链路：话题严格去重 / 过滤跑偏 / 核心检索词兜底 / 数量收敛。"""
+
+    def test_dedupe_repeated_topic(self):
+        text = "这件短款羽绒服真的显瘦 #时尚短款羽绒服 #鹅绒服 #时尚短款羽绒服 #显瘦"
+        res = dsp.normalize_publish_topics(text, product_hint="鹅绒服")
+        topics = res["topics"]
+        self.assertEqual(len(topics), len({dsp._topic_key(t) for t in topics}),
+                         f"话题必须严格去重: {topics}")
+        self.assertEqual(topics.count("#时尚短款羽绒服"), 1, f"重复话题未去重: {topics}")
+        self.assertTrue(any("#时尚短款羽绒服" in d for d in res["dropped"]))
+
+    def test_filter_off_topic_travel_tags(self):
+        text = "鹅绒服保暖又轻 #鹅绒服 #旅游穿搭攻略 #出游穿什么 #显瘦"
+        res = dsp.normalize_publish_topics(text, product_hint="鹅绒服女装")
+        joined = " ".join(res["topics"])
+        self.assertNotIn("旅游穿搭攻略", joined, f"跑偏话题未过滤: {res['topics']}")
+        self.assertNotIn("出游穿什么", joined, f"跑偏话题未过滤: {res['topics']}")
+        self.assertIn("#鹅绒服", joined)
+
+    def test_core_keyword_fallback_apparel(self):
+        res = dsp.normalize_publish_topics(
+            "这件短款羽绒服超显瘦", product_hint="唐小木女装 鹅绒服")
+        topics = res["topics"]
+        self.assertIn("#唐小木", topics, f"必须兜底品牌词: {topics}")
+        self.assertIn("#鹅绒服", topics, f"鹅绒服品类必须兜底 #鹅绒服: {topics}")
+        self.assertIn("#秋冬女生的年度风格穿搭", topics, f"需兜底官方热榜词: {topics}")
+        self.assertGreaterEqual(len(topics), 4, f"总话题数应 >= 4: {topics}")
+        self.assertLessEqual(len(topics), 5, f"总话题数应 <= 5: {topics}")
+
+    def test_core_keyword_fallback_shoes(self):
+        res = dsp.normalize_publish_topics(
+            "加绒雪地靴真的不冷", product_hint="唐小木女鞋 雪地靴")
+        topics = res["topics"]
+        self.assertIn("#唐小木", topics)
+        self.assertIn("#雪地靴", topics, f"女鞋品类必须兜底 #雪地靴: {topics}")
+        self.assertTrue(4 <= len(topics) <= 5, f"总话题数应 4~5: {topics}")
+
+    def test_topic_count_capped_and_text_rebuilt(self):
+        text = "正文 #a1 #a2 #a3 #a4 #a5 #a6 #a7"
+        res = dsp.normalize_publish_topics(text, product_hint="女装")
+        self.assertLessEqual(len(res["topics"]), 5, f"话题数必须收敛到 <=5: {res['topics']}")
+        self.assertEqual(dsp.count_hashtags(res["text"]), len(res["topics"]),
+                         f"重建正文的话题数应与 topics 一致: {res['text']}")
+        self.assertTrue(res["text"].startswith("正文"), f"主体文案应保留在前: {res['text']}")
+        self.assertTrue(dsp.verify_publish_copy_text(res["text"], min_hashtags=4)["passed"])
+
+    def test_clean_text_unchanged_semantics(self):
+        res = dsp.normalize_publish_topics("干净文案 #唐小木 #鹅绒服", product_hint="鹅绒服")
+        self.assertEqual(res["topics"][:2], ["#唐小木", "#鹅绒服"])
+        self.assertEqual(res["dropped"], [])
 
 
 if __name__ == "__main__":
