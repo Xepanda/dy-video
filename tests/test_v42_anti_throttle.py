@@ -15,14 +15,12 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import sys
 import tempfile
 
 import numpy as np
-import pytest
 import yaml
 from PIL import Image
 
