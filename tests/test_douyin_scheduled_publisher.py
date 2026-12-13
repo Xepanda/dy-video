@@ -3,6 +3,7 @@
 
 import base64
 import datetime as dt
+import os
 import subprocess
 import sys
 import tempfile
@@ -351,17 +352,76 @@ class TestV4FastPhoneControl(unittest.TestCase):
         self.assertEqual(result["status"], "QUOTA_EXCEEDED")
         self.assertFalse(result["final_publish_clicked"])
 
-    def test_resolve_picker_delta_is_monotonic_across_zero_boundary(self):
-        # 23 -> 0 必须正向短跨 +1，绝不反向长卷 23 格
-        self.assertEqual(dsp.resolve_picker_delta(23, 0, wrap=24), 1)
-        self.assertEqual(dsp.resolve_picker_delta(0, 23, wrap=24), -1)
-        self.assertEqual(dsp.resolve_picker_delta(58, 2, wrap=60), 4)
-        self.assertEqual(dsp.resolve_picker_delta(2, 58, wrap=60), -4)
+    def test_resolve_picker_delta_is_strictly_linear_no_wrap(self):
+        # 抖音时间滚轮是有界线性滚轮：恒返回 tgt - cur，绝不跨 00/59 回卷
+        self.assertEqual(dsp.resolve_picker_delta(0, 55, wrap=60), 55)
+        self.assertEqual(dsp.resolve_picker_delta(55, 5, wrap=60), -50)
+        self.assertEqual(dsp.resolve_picker_delta(0, 23, wrap=24), 23)
+        self.assertEqual(dsp.resolve_picker_delta(23, 0, wrap=24), -23)
         self.assertEqual(dsp.resolve_picker_delta(10, 17, wrap=60), 7)
+        self.assertEqual(dsp.resolve_picker_delta(17, 10, wrap=60), -7)
         self.assertEqual(dsp.resolve_picker_delta(17, 17, wrap=60), 0)
-        # 非循环量（日期）直接取差值
+        self.assertEqual(dsp.resolve_picker_delta(0, 0), 0)
+        # wrap 仅为签名兼容保留，传入与否结果一致
+        self.assertEqual(
+            dsp.resolve_picker_delta(0, 55, wrap=60), dsp.resolve_picker_delta(0, 55)
+        )
         self.assertEqual(dsp.resolve_picker_delta(2, 5), 3)
         self.assertEqual(dsp.resolve_picker_delta(5, 2), -3)
+
+    def test_backend_ensure_injects_adb_path_env(self):
+        adb_exe = Path(self.tmp.name) / "platform-tools" / "adb.exe"
+        adb_exe.parent.mkdir(parents=True, exist_ok=True)
+        adb_exe.write_bytes(b"fake-adb")
+
+        class FakeDevice:
+            def window_size(self):
+                return (1080, 2400)
+
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = FakeDevice()
+        backend = dsp.FastPhoneBackend(str(adb_exe), "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": "/usr/bin"}, clear=False
+        ):
+            os.environ.pop("ADBUTILS_ADB_PATH", None)
+            self.assertTrue(backend.ensure())
+            self.assertEqual(os.environ["ADBUTILS_ADB_PATH"], str(adb_exe))
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(adb_exe.parent))
+
+    def test_backend_ensure_skips_env_injection_when_adb_missing(self):
+        backend = dsp.FastPhoneBackend(
+            str(Path(self.tmp.name) / "nope" / "adb.exe"), "mock", requested="auto"
+        )
+        fake_u2 = mock.Mock()
+        fake_u2.connect.side_effect = OSError("no adb")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": "/usr/bin"}, clear=False
+        ):
+            os.environ.pop("ADBUTILS_ADB_PATH", None)
+            self.assertFalse(backend.ensure())
+            self.assertNotIn("ADBUTILS_ADB_PATH", os.environ)
+            self.assertEqual(os.environ["PATH"], "/usr/bin")
+
+    def test_backend_ensure_does_not_duplicate_path_entry(self):
+        adb_exe = Path(self.tmp.name) / "pt" / "adb.exe"
+        adb_exe.parent.mkdir(parents=True, exist_ok=True)
+        adb_exe.write_bytes(b"fake-adb")
+
+        class FakeDevice:
+            def window_size(self):
+                return (1080, 2400)
+
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = FakeDevice()
+        backend = dsp.FastPhoneBackend(str(adb_exe), "mock", requested="u2")
+        existing = os.pathsep.join([str(adb_exe.parent), "/usr/bin"])
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}), mock.patch.dict(
+            os.environ, {"PATH": existing}, clear=False
+        ):
+            self.assertTrue(backend.ensure())
+            self.assertEqual(os.environ["PATH"], existing)
+            self.assertEqual(os.environ["PATH"].count(str(adb_exe.parent)), 1)
 
 
 if __name__ == "__main__":

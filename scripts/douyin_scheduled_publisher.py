@@ -399,12 +399,11 @@ def detect_quota_limit_prompt(text_or_xml: str) -> Optional[str]:
 
 
 def resolve_picker_delta(cur: int, tgt: int, wrap: int = 0) -> int:
-    """计算滚轮滑动格数：`wrap` 为循环量（小时 24 / 分钟 60）时取最短单调方向，绝不跨 00/59 反卷。"""
-    diff = tgt - cur
-    if diff == 0 or not wrap:
-        return diff
-    fwd = (tgt - cur) % wrap
-    return fwd if fwd <= wrap - fwd else fwd - wrap
+    """计算滚轮滑动格数：抖音时间滚轮是有界线性滚轮，恒返回单调差值 `tgt - cur`，绝不跨 00/59 回卷。
+
+    `wrap` 参数保留仅为兼容既有调用签名，不参与计算（0 与 24/60 行为一致）。
+    """
+    return tgt - cur
 
 
 def count_hashtags(text: str) -> int:
@@ -744,11 +743,27 @@ class FastPhoneBackend:
             self._ocr = RapidOCR()
         return self._ocr
 
+    def _inject_adb_env(self) -> None:
+        """把本机 adb.exe 注入 ADBUTILS_ADB_PATH 与 PATH，避免冷启动时 adbutils 找不到 adb。"""
+        candidate = str(self.adb_path or "").strip()
+        if not candidate:
+            return
+        resolved = Path(candidate)
+        if not resolved.is_file():
+            return
+        os.environ["ADBUTILS_ADB_PATH"] = str(resolved)
+        adb_dir = str(resolved.parent)
+        parts = [p for p in (os.environ.get("PATH") or "").split(os.pathsep) if p]
+        target = os.path.normcase(os.path.normpath(adb_dir))
+        if not any(os.path.normcase(os.path.normpath(p)) == target for p in parts):
+            os.environ["PATH"] = os.pathsep.join([adb_dir, *parts])
+
     def ensure(self) -> bool:
         """惰性建立 u2 长连接；`auto` 失败时静默降级 adb，显式 `u2` 失败则抛错。"""
         if self._resolved:
             return self.is_u2
         self._resolved = True
+        self._inject_adb_env()
         try:
             import uiautomator2 as u2
 
@@ -1264,8 +1279,8 @@ class DouyinScheduledPublisher:
         # 单调区间约束：绝不跨 00/59 方向反卷；连续两轮读数不变时自动放大滑动步长防卡死
         stuck_state: Dict[str, Any] = {"key": None, "repeat": 0, "boost": 1.0}
 
-        def nudge(x: int, cur: int, tgt: int, *, slot: str = "", wrap: int = 0) -> None:
-            diff = resolve_picker_delta(cur, tgt, wrap)
+        def nudge(x: int, cur: int, tgt: int, *, slot: str = "") -> None:
+            diff = resolve_picker_delta(cur, tgt)
             if diff == 0:
                 return
             step_key = f"{slot}:{cur}->{tgt}"
@@ -1312,9 +1327,9 @@ class DouyinScheduledPublisher:
                     nudge(240, int(m_day.group(1)), target_day, slot="day")
                     continue
                 if h != target_h:
-                    nudge(540, h, target_h, slot="hour", wrap=24)
+                    nudge(540, h, target_h, slot="hour")
                 if m != target_m:
-                    nudge(840, m, target_m, slot="minute", wrap=60)
+                    nudge(840, m, target_m, slot="minute")
             else:
                 time.sleep(0.5)
 
