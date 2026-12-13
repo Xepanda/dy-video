@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime as _dt
 import json
@@ -51,7 +52,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.tools.adb_transport import run_adb_with_reconnect
+from src.tools.adb_transport import adb_screencap_bytes, run_adb_with_reconnect
 
 try:
     from zoneinfo import ZoneInfo
@@ -83,6 +84,11 @@ RECOMMENDED_STAGGERED_SLOTS: Tuple[str, ...] = ("11:45", "17:35", "20:20")
 # 账号处于每日 2 条挂车视频限额时，优先取午休 + 晚间成交双主峰
 RECOMMENDED_STAGGERED_SLOTS_2: Tuple[str, ...] = ("11:45", "20:20")
 DEFAULT_PUBLISH_QUEUE_PATH = "workspace/publish_queue.json"
+# 无线 ADB 端点缓存（由久一坊采集器与发布器共享），用于补全 adb.exe 候选路径
+DEFAULT_WIRELESS_CACHE_PATH = r"D:\tmp\dy-video-state\adb_wireless.json"
+# 中文直输可用的系统输入法（ADBKeyboard 广播注入，免 root、免 u2 IME 依赖）
+ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
+ADB_INPUT_B64_ACTION = "ADB_INPUT_B64"
 
 # 抖音购物车视频每日数量限额弹窗特征词（命中立即 Fail-Closed 中止挂车发布，禁止裸发）
 QUOTA_LIMIT_KEYWORDS: Tuple[str, ...] = (
@@ -109,6 +115,7 @@ PROHIBITED_COPY_PATTERNS: Tuple[Tuple[str, str], ...] = (
 )
 
 def _default_adb_candidates() -> Tuple[str, ...]:
+    """按环境变量、PATH、无线缓存与本机 platform-tools 常见位置探测 adb 可执行文件。"""
     env_adb = (os.environ.get("ADB_PATH") or "").strip()
     cands: List[str] = []
     if env_adb:
@@ -116,11 +123,29 @@ def _default_adb_candidates() -> Tuple[str, ...]:
     which_adb = shutil.which("adb")
     if which_adb:
         cands.append(which_adb)
+    for cfg_path in (
+        DEFAULT_WIRELESS_CACHE_PATH,
+        str(Path.home() / ".dy-video-state" / "adb_wireless.json"),
+    ):
+        try:
+            saved = json.loads(Path(cfg_path).read_text(encoding="utf-8")).get("adb_path")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(saved, str) and saved.strip():
+            cands.append(saved.strip())
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = (os.environ.get(env_key) or "").strip()
+        if root:
+            cands.append(str(Path(root) / "platform-tools" / "adb.exe"))
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        cands.append(str(Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe"))
     home = Path.home()
     cands.extend(
         [
             str(home / "Downloads" / "Mobile Devices" / "one-sku-study" / "one-sku-study" / "platform-tools" / "adb.exe"),
             str(home / "AppData" / "Local" / "Android" / "Sdk" / "platform-tools" / "adb.exe"),
+            r"D:\tools\platform-tools-latest-windows\platform-tools\adb.exe",
             "adb",
         ]
     )
@@ -231,32 +256,124 @@ def normalize_sku_token(text: str) -> str:
     return re.sub(r"\s+", "", (text or "").upper())
 
 
-def find_exact_sku_node_in_xml(xml_text: str, sku_id: str) -> Optional[Dict[str, object]]:
-    """在抖音「我的橱窗 / 选品车」UI 树中严格匹配精确 SKU（拒绝模糊错挂）。
+OUT_OF_STOCK_KEYWORDS: Tuple[str, ...] = (
+    "无库存",
+    "已售罄",
+    "库存0",
+    "库存 0",
+    "已下架",
+    "失效",
+)
+# 商品卡片区域判定：同一 SKU 标题与库存文本的纵向邻近容差（px）
+SKU_CARD_Y_TOLERANCE = 160
+# 「选品车」空态时需切换的 Tab 名称
+SKU_TAB_SWITCH_LABELS: Tuple[str, ...] = ("我的橱窗", "专属高佣")
 
-    返回匹配到的商品节点信息（含标题、bounds 及左侧复选框点击坐标），未命中返回 None。
-    """
-    target_sku = normalize_sku_token(sku_id)
-    if not target_sku:
+
+def _node_center_y(bounds: Optional[Tuple[int, int, int, int]]) -> Optional[int]:
+    if not bounds:
         return None
-    root = ET.fromstring(xml_text)
+    return (bounds[1] + bounds[3]) // 2
+
+
+def _is_out_of_stock_text(text: str) -> bool:
+    norm = re.sub(r"\s+", "", (text or ""))
+    for kw in OUT_OF_STOCK_KEYWORDS:
+        if re.sub(r"\s+", "", kw) in norm:
+            return True
+    return False
+
+
+def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str, Any]]:
+    """在抖音商品列表中找出全部精确命中 SKU 的卡片节点，并按邻近文本判定各卡片是否有库存。"""
+    target_sku = normalize_sku_token(sku_id)
+    if not target_sku or not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    texts: List[Tuple[str, Tuple[int, int, int, int]]] = []
     for node in root.iter("node"):
         txt = (node.attrib.get("text") or "").strip()
-        if not txt or len(txt) < 4:
+        if not txt:
             continue
         b = parse_bounds(node.attrib.get("bounds", ""))
         if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
             continue
-        norm_txt = normalize_sku_token(txt)
-        # 严格边界匹配：避免 S265 误匹配 S26576
-        if re.search(rf"(?<![A-Z0-9]){re.escape(target_sku)}(?![A-Z0-9])", norm_txt):
-            x1, y1, x2, y2 = b
-            # 商品卡片标题在右侧 [396..1058]，左侧单选圆圈中心位于 x≈70, y≈标题中心+100
-            return {
+        texts.append((txt, b))
+
+    pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(target_sku)}(?![A-Z0-9])")
+    matches: List[Dict[str, Any]] = []
+    for txt, b in texts:
+        if len(txt) < 4:
+            continue
+        if not pattern.search(normalize_sku_token(txt)):
+            continue
+        x1, y1, x2, y2 = b
+        cy = (y1 + y2) // 2
+        neighbours = [
+            (t, bb) for t, bb in texts
+            if t is not txt and bb != b
+            and abs((_node_center_y(bb) or 0) - cy) <= SKU_CARD_Y_TOLERANCE
+        ]
+        status_texts = [t for t, _ in neighbours if _is_out_of_stock_text(t)]
+        matches.append(
+            {
                 "title": txt,
                 "bounds": [x1, y1, x2, y2],
                 "checkbox_xy": [70, y1 + 125],
+                "in_stock": not status_texts,
+                "stock_texts": status_texts,
             }
+        )
+    return matches
+
+
+def find_exact_sku_node_in_xml(xml_text: str, sku_id: str) -> Optional[Dict[str, object]]:
+    """在抖音「我的橱窗 / 选品车」UI 树中严格匹配精确 SKU（拒绝模糊错挂），优先返回有库存的匹配项。
+
+    多条均有库存时仍返回首个匹配项，调用方应改用 `find_all_exact_sku_nodes_in_xml`
+    判定 `AMBIGUOUS_SKU`；全部无库存时返回 None。
+    """
+    matches = find_all_exact_sku_nodes_in_xml(xml_text, sku_id)
+    for item in matches:
+        if item["in_stock"]:
+            return {
+                "title": item["title"],
+                "bounds": item["bounds"],
+                "checkbox_xy": item["checkbox_xy"],
+                "in_stock": True,
+                "stock_texts": item["stock_texts"],
+            }
+    return None
+
+
+def find_sku_tab_switch_target(xml_text: str) -> Optional[Dict[str, Any]]:
+    """「选品车」无商品时，定位需切换的「我的橱窗 / 专属高佣」Tab 中心坐标（纯函数便于离线测试）。"""
+    if not xml_text:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or node.attrib.get("content-desc") or "").strip()
+        if not txt:
+            continue
+        label = next((lb for lb in SKU_TAB_SWITCH_LABELS if lb in txt), None)
+        if not label:
+            continue
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
+            continue
+        return {
+            "label": label,
+            "text": txt,
+            "bounds": list(b),
+            "center_xy": [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2],
+        }
     return None
 
 
@@ -279,6 +396,40 @@ def detect_quota_limit_prompt(text_or_xml: str) -> Optional[str]:
         if kw in s:
             return kw
     return None
+
+
+def resolve_picker_delta(cur: int, tgt: int, wrap: int = 0) -> int:
+    """计算滚轮滑动格数：`wrap` 为循环量（小时 24 / 分钟 60）时取最短单调方向，绝不跨 00/59 反卷。"""
+    diff = tgt - cur
+    if diff == 0 or not wrap:
+        return diff
+    fwd = (tgt - cur) % wrap
+    return fwd if fwd <= wrap - fwd else fwd - wrap
+
+
+def count_hashtags(text: str) -> int:
+    """统计正文中的独立 `#话题` 数量（按 `#` 前缀词计，忽略单独的 `#` 字符）。"""
+    return len(re.findall(r"#\s*[^\s#]+", str(text or "")))
+
+
+def verify_publish_copy_text(text: str, min_hashtags: int = 4) -> Dict[str, Any]:
+    """校验当前发布正文的话题数与合规性，返回可直出 JSON 的明细（不含价格/极限词且话题达标）。"""
+    body = str(text or "").strip()
+    hashtag_count = count_hashtags(body)
+    violations = audit_publish_copy_compliance("", body)
+    problems: List[str] = []
+    if hashtag_count < max(1, int(min_hashtags)):
+        problems.append(f"#话题 数量 {hashtag_count} < 要求 {int(min_hashtags)}")
+    problems.extend(violations)
+    return {
+        "passed": not problems,
+        "text": body,
+        "char_count": len(body),
+        "hashtag_count": hashtag_count,
+        "min_hashtags": int(min_hashtags),
+        "violations": violations,
+        "problems": problems,
+    }
 
 
 def find_ui_node_by_text(
@@ -564,6 +715,61 @@ def parse_picker_ocr_boxes(
     return date_s, (h_cands[0][1] if h_cands else None), (m_cands[0][1] if m_cands else None)
 
 
+# ── 极速后端适配（uiautomator2 长连接 / adb 兜底）──────────────────────────────
+class FastPhoneBackend:
+    """复用同一 uiautomator2 长连接与常驻 OCR 的极速手机控制后端，u2 不可用时自动降级 adb。
+
+    连接为惰性且只尝试一次：首次需要触控/截屏时才建立长连接，避免纯离线路径被
+    `u2.connect()` 的握手超时拖慢。
+    """
+
+    def __init__(self, adb_path: str, serial: str, *, requested: str = "auto") -> None:
+        self.adb_path = adb_path
+        self.serial = serial
+        self.requested = (requested or "auto").strip().lower()
+        self.active = "adb" if self.requested == "adb" else "pending"
+        self._device = None
+        self._ocr = None
+        self._resolved = self.requested == "adb"
+
+    @property
+    def is_u2(self) -> bool:
+        return self.active == "u2"
+
+    def get_ocr(self):
+        """常驻 RapidOCR 引擎（单进程内只初始化一次，避免每帧重复加载 ONNX 模型）。"""
+        if self._ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self._ocr = RapidOCR()
+        return self._ocr
+
+    def ensure(self) -> bool:
+        """惰性建立 u2 长连接；`auto` 失败时静默降级 adb，显式 `u2` 失败则抛错。"""
+        if self._resolved:
+            return self.is_u2
+        self._resolved = True
+        try:
+            import uiautomator2 as u2
+
+            device = u2.connect(self.serial)
+            device.window_size()
+        except Exception as exc:
+            if self.requested == "u2":
+                self.active = "adb"
+                raise RuntimeError(f"uiautomator2 连接 {self.serial} 失败: {exc}") from exc
+            self.active = "adb"
+            return False
+        self._device = device
+        self.active = "u2"
+        return True
+
+    def device(self):
+        if self._device is None:
+            raise RuntimeError("uiautomator2 后端未连接")
+        return self._device
+
+
 # ── ADB 实机控制器 ─────────────────────────────────────────────────────────────
 class DouyinScheduledPublisher:
     """通过无线 ADB 驱动分身抖音完成定时发布或存草稿。"""
@@ -574,6 +780,8 @@ class DouyinScheduledPublisher:
         serial: str,
         user_id: int = DEFAULT_DUAL_USER_ID,
         debug_dir: str = "output/douyin_schedule_debug",
+        *,
+        backend: str = "auto",
     ) -> None:
         self.adb_path = adb_path
         self.serial = serial
@@ -581,13 +789,19 @@ class DouyinScheduledPublisher:
         self.debug_dir = Path(debug_dir)
         self.debug_dir.mkdir(parents=True, exist_ok=True)
         self._ocr = None
+        self._backend = FastPhoneBackend(adb_path, serial, requested=backend)
+        self.backend = self._backend.requested
 
     def _get_ocr(self):
         if self._ocr is None:
-            from rapidocr_onnxruntime import RapidOCR
-
-            self._ocr = RapidOCR()
+            self._ocr = self._backend.get_ocr()
         return self._ocr
+
+    def _use_u2(self) -> bool:
+        """惰性确认后端可用性并回写实际后端名（u2 连接失败时自动降级 adb）。"""
+        self._backend.ensure()
+        self.backend = self._backend.active
+        return self._backend.is_u2
 
     def adb(
         self,
@@ -619,17 +833,28 @@ class DouyinScheduledPublisher:
         return local
 
     def tap(self, x: int, y: int, wait: float = 1.5) -> None:
-        self.adb("shell", "input", "tap", str(x), str(y))
+        if self._use_u2():
+            self._backend.device().click(int(x), int(y))
+        else:
+            self.adb("shell", "input", "tap", str(x), str(y))
         if wait > 0:
             time.sleep(wait)
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350, wait: float = 0.8) -> None:
-        self.adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration_ms))
+        if self._use_u2():
+            self._backend.device().swipe(
+                int(x1), int(y1), int(x2), int(y2), duration=max(0.05, duration_ms / 1000.0)
+            )
+        else:
+            self.adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration_ms))
         if wait > 0:
             time.sleep(wait)
 
     def keyevent(self, keycode: int, wait: float = 0.4) -> None:
-        self.adb("shell", "input", "keyevent", str(keycode))
+        if self._use_u2():
+            self._backend.device().press(int(keycode))
+        else:
+            self.adb("shell", "input", "keyevent", str(keycode))
         if wait > 0:
             time.sleep(wait)
 
@@ -638,12 +863,21 @@ class DouyinScheduledPublisher:
         self.keyevent(4, wait=wait)
 
     def move_cursor_to_end(self, wait: float = 0.3) -> None:
-        """发送 KEYCODE_MOVE_END (123) 将光标移至正文末尾，防止 #话题 插进句子中间。"""
+        """多次 DPAD_DOWN (20) 下压到末行后再 MOVE_END (123)，确保多行 EditText 光标落到全文末尾。"""
+        for _ in range(4):
+            self.keyevent(20, wait=0.05)
         self.keyevent(123, wait=wait)
 
     def screencap(self, filename: str) -> Path:
         local = self._resolve_local_path(filename)
-        # 写入 /data/local/tmp 而非 /sdcard，避免被 Android MediaStore 索引污染系统相册首位
+        if self._use_u2():
+            self._backend.device().screenshot(str(local))
+            return local
+        data = adb_screencap_bytes(self.adb_path, self.serial)
+        if data:
+            local.write_bytes(data)
+            return local
+        # 兜底落盘模式：写入 /data/local/tmp 而非 /sdcard，避免被 Android MediaStore 索引污染系统相册首位
         remote = "/data/local/tmp/_dy_pub_scr.png"
         self.adb("shell", "screencap", "-p", remote)
         self.adb("pull", remote, str(local))
@@ -651,6 +885,14 @@ class DouyinScheduledPublisher:
         return local
 
     def dump_xml(self, filename: str) -> str:
+        if self._use_u2():
+            try:
+                xml_text = self._backend.device().dump_hierarchy()
+            except Exception:
+                xml_text = ""
+            if xml_text:
+                self._resolve_local_path(filename).write_text(xml_text, encoding="utf-8")
+                return xml_text
         local = self._resolve_local_path(filename)
         remote = "/data/local/tmp/_dy_pub_ui.xml"
         self.adb("shell", "uiautomator", "dump", remote, check=False)
@@ -659,6 +901,40 @@ class DouyinScheduledPublisher:
         if res.returncode != 0 or not local.exists():
             return ""
         return local.read_text(encoding="utf-8", errors="replace")
+
+    def _current_ime_id(self) -> str:
+        try:
+            out = self.adb("shell", "settings", "get", "secure", "default_input_method", check=False).stdout or ""
+        except Exception:
+            return ""
+        return (out if isinstance(out, str) else out.decode("utf-8", errors="replace")).strip()
+
+    def input_chinese_text(self, text: str, *, clear_first: bool = False) -> Dict[str, Any]:
+        """中文直输：优先 u2 `send_keys`，否则经 ADBKeyboard 广播注入，完成后恢复原默认输入法。"""
+        payload = str(text or "")
+        if not payload.strip():
+            raise ValueError("待输入文本不能为空")
+        if self._use_u2():
+            device = self._backend.device()
+            try:
+                device.send_keys(payload, clear=bool(clear_first))
+                return {"input_method": "u2_send_keys", "text": payload}
+            except Exception:
+                pass
+        original_ime = self._current_ime_id()
+        self.adb("shell", "ime", "set", ADB_KEYBOARD_IME)
+        try:
+            if clear_first:
+                self.adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT")
+            encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+            self.adb(
+                "shell", "am", "broadcast", "-a", ADB_INPUT_B64_ACTION,
+                "--es", "msg", encoded,
+            )
+        finally:
+            if original_ime:
+                self.adb("shell", "ime", "set", original_ime, check=False)
+        return {"input_method": "adbkeyboard_b64", "text": payload, "restored_ime": original_ime}
 
     def check_quota_limit_on_screen(self, dump_name: str = "_quota_check.xml") -> Optional[str]:
         """核查当前屏幕是否弹出抖音每日购物车视频硬限额弹窗（XML 与 OCR 均不可读时 Fail-Closed 抛错）。"""
@@ -699,6 +975,8 @@ class DouyinScheduledPublisher:
             pass
 
         self.tap(ai_btn["center_xy"][0], ai_btn["center_xy"][1], wait=2.0)
+        # 输入法弹起会遮挡 WebView 内的「采纳/使用」按钮，先统一收起再开始轮询
+        self.dismiss_keyboard_safe(wait=0.6)
 
         deadline = time.time() + max(4.0, float(max_wait_sec))
         last_candidate = ""
@@ -707,6 +985,8 @@ class DouyinScheduledPublisher:
         while time.time() < deadline:
             cur_xml = self.dump_xml("_ai_title_poll.xml")
             accept_node = find_ui_node_by_text(cur_xml, ("采纳", "使用", "填入", "确认使用"), exact=True)
+            if not accept_node:
+                accept_node = self._locate_accept_button_via_ocr()
             cand_text = ""
             try:
                 root = ET.fromstring(cur_xml)
@@ -748,6 +1028,76 @@ class DouyinScheduledPublisher:
             "candidate_title": last_candidate,
             "violations": [],
         }
+
+    def _locate_accept_button_via_ocr(self) -> Optional[Dict[str, Any]]:
+        """XML 未暴露 WebView 按钮时，用常驻 RapidOCR 识别「采纳/使用/填入」坐标兜底。"""
+        try:
+            shot = self.screencap("_ai_title_ocr.png")
+            res, _ = self._get_ocr()(str(shot))
+        except Exception:
+            return None
+        for item in res or []:
+            if len(item) < 2:
+                continue
+            txt = str(item[1] or "").strip()
+            if not any(kw in txt for kw in ("采纳", "使用", "填入")):
+                continue
+            box = item[0]
+            cx = int(sum(float(p[0]) for p in box) / 4.0)
+            cy = int(sum(float(p[1]) for p in box) / 4.0)
+            return {"text": txt, "center_xy": [cx, cy], "source": "ocr"}
+        return None
+
+    def set_short_title(self, short_title: str) -> Dict[str, Any]:
+        """合规审计通过后直接填入短标题（零等待 AI 生成），审计不过则拒绝写入。"""
+        title = str(short_title or "").strip()
+        if not title:
+            raise ValueError("短标题不能为空")
+        violations = audit_publish_copy_compliance(title, "")
+        if violations:
+            return {"accepted": False, "short_title": title, "violations": violations}
+        edit_node = None
+        xml = self.dump_xml("_short_title_entry.xml")
+        try:
+            root = ET.fromstring(xml)
+            for node in root.iter("node"):
+                if "EditText" not in (node.attrib.get("class") or ""):
+                    continue
+                b = parse_bounds(node.attrib.get("bounds", ""))
+                if b and 300 <= (b[1] + b[3]) // 2 <= 2100:
+                    edit_node = {"bounds": list(b), "center_xy": [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2]}
+                    break
+        except ET.ParseError:
+            edit_node = None
+        if not edit_node:
+            raise RuntimeError("未检测到短标题 EditText 输入框，请确认已进入商品短标题编辑页")
+        self.tap(edit_node["center_xy"][0], edit_node["center_xy"][1], wait=0.8)
+        input_result = self.input_chinese_text(title, clear_first=True)
+        self.dismiss_keyboard_safe(wait=0.8)
+        return {"accepted": True, "short_title": title, "violations": [], **input_result}
+
+    def read_edittext_text(self) -> str:
+        """读取当前页面可见 EditText 的文本内容（用于发布前正文终审）。"""
+        xml = self.dump_xml("_verify_copy.xml")
+        try:
+            root = ET.fromstring(xml)
+        except ET.ParseError:
+            return ""
+        texts: List[str] = []
+        for node in root.iter("node"):
+            if "EditText" not in (node.attrib.get("class") or ""):
+                continue
+            txt = (node.attrib.get("text") or "").strip()
+            if txt:
+                texts.append(txt)
+        return "\n".join(texts)
+
+    def verify_publish_copy_on_screen(self, min_hashtags: int = 4) -> Dict[str, Any]:
+        """读取当前 EditText 正文，校验 #话题 数量达标且合规零违规，返回明细供 CLI 直出。"""
+        body = self.read_edittext_text()
+        report = verify_publish_copy_text(body, min_hashtags=min_hashtags)
+        report["screen_text_found"] = bool(body)
+        return report
 
     def append_hashtag_chips(self, count: int = 4) -> Dict[str, Any]:
         """点击推荐 #话题 胶囊前强制 KEYCODE_MOVE_END (123) 定位文末并合规预检，杜绝插进句中或误退页面。"""
@@ -911,16 +1261,30 @@ class DouyinScheduledPublisher:
             d, h, m = parse_picker_ocr_boxes(res or [], crop_y_offset=1320)
             return d, h, m, texts
 
-        def nudge(x: int, cur: int, tgt: int) -> None:
-            diff = tgt - cur
+        # 单调区间约束：绝不跨 00/59 方向反卷；连续两轮读数不变时自动放大滑动步长防卡死
+        stuck_state: Dict[str, Any] = {"key": None, "repeat": 0, "boost": 1.0}
+
+        def nudge(x: int, cur: int, tgt: int, *, slot: str = "", wrap: int = 0) -> None:
+            diff = resolve_picker_delta(cur, tgt, wrap)
             if diff == 0:
                 return
-            rows = min(abs(diff), 4)
-            dy = int(rows * 128)
-            if diff > 0:
-                self.swipe(x, 2050, x, 2050 - dy, duration_ms=650, wait=0.6)
+            step_key = f"{slot}:{cur}->{tgt}"
+            if stuck_state["key"] == step_key:
+                stuck_state["repeat"] += 1
             else:
-                self.swipe(x, 1630, x, 1630 + dy, duration_ms=650, wait=0.6)
+                stuck_state["key"] = step_key
+                stuck_state["repeat"] = 0
+                stuck_state["boost"] = 1.0
+            if stuck_state["repeat"] >= 2:
+                stuck_state["boost"] = min(2.0, stuck_state["boost"] * 1.25)
+            boost = stuck_state["boost"]
+            rows = min(abs(diff), 4)
+            dy = int(rows * 128 * boost)
+            duration = int(650 * (1.0 + (boost - 1.0) * 0.5))
+            if diff > 0:
+                self.swipe(x, 2050, x, 2050 - dy, duration_ms=duration, wait=0.6)
+            else:
+                self.swipe(x, 1630, x, 1630 + dy, duration_ms=duration, wait=0.6)
 
         matched = False
         last_seen: Tuple[str, Optional[int], Optional[int]] = ("", None, None)
@@ -945,12 +1309,12 @@ class DouyinScheduledPublisher:
                     break
                 m_day = re.search(r"(\d+)日", d)
                 if m_day and int(m_day.group(1)) != target_day:
-                    nudge(240, int(m_day.group(1)), target_day)
+                    nudge(240, int(m_day.group(1)), target_day, slot="day")
                     continue
                 if h != target_h:
-                    nudge(540, h, target_h)
+                    nudge(540, h, target_h, slot="hour", wrap=24)
                 if m != target_m:
-                    nudge(840, m, target_m)
+                    nudge(840, m, target_m, slot="minute", wrap=60)
             else:
                 time.sleep(0.5)
 
@@ -967,6 +1331,143 @@ class DouyinScheduledPublisher:
             "target_datetime": target_dt.strftime("%Y-%m-%d %H:%M"),
             "picker_date": target_date,
             "verify_screenshot": str(shot),
+        }
+
+    def publish_assist(
+        self,
+        *,
+        video: str = "",
+        cover: str = "",
+        tag: str = "video",
+        sku_id: str = "",
+        short_title: str = "",
+        publish_mode: str = "immediate",
+        schedule_time: str = "",
+        hashtag_count: int = 4,
+        out_png: str = "publish_assist.png",
+        step_timeout_sec: float = 12.0,
+    ) -> Dict[str, Any]:
+        """单进程复用长连接与常驻 OCR 的发布辅助状态机（Fail-Closed，绝不自动点击最终「发布」）。
+
+        按 `wait_until` 事件轮询串联推片 → 拉起分身抖音 → 限额检查 → SKU 卡片筛选与状态上报；
+        命中 `QUOTA_EXCEEDED` / `NO_IN_STOCK_SKU` / `AMBIGUOUS_SKU` / 未知弹窗时停机并输出结构化 JSON。
+        """
+        states: List[Dict[str, Any]] = []
+
+        def record(state: str, **extra: Any) -> None:
+            states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
+
+        def fail_closed(code: str, detail: str, **extra: Any) -> Dict[str, Any]:
+            record(code, detail=detail)
+            shot = ""
+            try:
+                shot = str(self.screencap(out_png))
+            except Exception:
+                shot = ""
+            return {
+                "status": code,
+                "detail": detail,
+                "serial": self.serial,
+                "backend": self.backend,
+                "screenshot": shot,
+                "states": states,
+                "final_publish_clicked": False,
+                **extra,
+            }
+
+        record("START", publish_mode=publish_mode, backend=self.backend)
+
+        if video and cover:
+            batch_id, remote_video, remote_cover = self.push_and_scan_media(
+                Path(video), Path(cover), tag=tag
+            )
+            record("MEDIA_PUSHED", batch_id=batch_id, remote_video=remote_video, remote_cover=remote_cover)
+        else:
+            batch_id = ""
+            record("MEDIA_PUSH_SKIPPED", reason="未提供 --video/--cover")
+
+        self.launch_cloned_douyin()
+        record("CLONED_APP_LAUNCHED", user_id=self.user_id)
+
+        try:
+            self.check_quota_limit_on_screen("_assist_quota.xml")
+        except QuotaLimitExceededError as q_err:
+            return fail_closed("QUOTA_EXCEEDED", str(q_err), batch_id=batch_id)
+        record("QUOTA_OK")
+
+        if sku_id:
+            sku_xml = self.dump_xml("_assist_sku.xml")
+            matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
+            in_stock = [m for m in matches if m["in_stock"]]
+            if not matches:
+                tab_target = find_sku_tab_switch_target(sku_xml)
+                if tab_target:
+                    record("SKU_TAB_SWITCH_AVAILABLE", label=tab_target["label"])
+                return fail_closed(
+                    "NO_IN_STOCK_SKU",
+                    f"未在选品车中找到精确 SKU={sku_id}（含无库存项 {len(matches)} 条）",
+                    batch_id=batch_id,
+                )
+            if not in_stock:
+                return fail_closed(
+                    "NO_IN_STOCK_SKU",
+                    f"精确 SKU={sku_id} 全部无库存/已下架（{len(matches)} 条）",
+                    batch_id=batch_id,
+                )
+            if len(in_stock) > 1:
+                return fail_closed(
+                    "AMBIGUOUS_SKU",
+                    f"精确 SKU={sku_id} 命中 {len(in_stock)} 条有库存卡片，拒绝盲选",
+                    batch_id=batch_id,
+                    candidates=[{"title": m["title"], "bounds": m["bounds"]} for m in in_stock],
+                )
+            record("SKU_MATCHED", title=in_stock[0]["title"], bounds=in_stock[0]["bounds"])
+        else:
+            record("SKU_SKIPPED", reason="未提供 --sku-id")
+
+        if short_title:
+            title_result = self.set_short_title(short_title)
+            if not title_result.get("accepted"):
+                return fail_closed(
+                    "SHORT_TITLE_REJECTED",
+                    "短标题未通过合规审计",
+                    batch_id=batch_id,
+                    violations=title_result.get("violations", []),
+                )
+            record("SHORT_TITLE_FILLED", short_title=short_title)
+
+        copy_report = self.verify_publish_copy_on_screen(min_hashtags=hashtag_count)
+        if copy_report.get("screen_text_found") and not copy_report.get("passed"):
+            return fail_closed(
+                "COPY_VERIFY_FAILED",
+                "正文 #话题 数量或合规审计未达标",
+                batch_id=batch_id,
+                problems=copy_report.get("problems", []),
+            )
+        record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"), passed=copy_report.get("passed"))
+
+        if publish_mode in ("today", "tomorrow"):
+            target_dt = resolve_schedule_datetime(publish_mode, schedule_time or "11:45")
+            picker_result = self.open_and_dial_schedule_picker(target_dt, out_png=out_png)
+            record("SCHEDULE_DIALED", target_datetime=picker_result.get("target_datetime"))
+        else:
+            picker_result = {}
+            record("SCHEDULE_SKIPPED", publish_mode=publish_mode)
+
+        shot = str(self.screencap(out_png))
+        record("AWAITING_FINAL_CONFIRM")
+        return {
+            "status": "AWAITING_FINAL_CONFIRM",
+            "detail": "已就绪，最终「发布」按钮需人工终审确认（严禁自动点击）",
+            "serial": self.serial,
+            "backend": self.backend,
+            "batch_id": batch_id,
+            "publish_mode": publish_mode,
+            "schedule": picker_result,
+            "copy_report": copy_report,
+            "screenshot": shot,
+            "states": states,
+            "final_publish_clicked": False,
         }
 
 
@@ -1008,7 +1509,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "dump-xml",
             "check-quota",
             "ai-short-title",
+            "set-short-title",
+            "verify-copy",
             "append-hashtags",
+            "publish-assist",
         ),
         default="plan",
     )
@@ -1023,6 +1527,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-png", type=str, default="scheduled_ready.png", help="截屏输出路径（支持纯文件名或带目录相对/绝对路径）")
     p.add_argument("--out-xml", type=str, default="screen_ui.xml", help="dump-xml 输出路径")
     p.add_argument("--debug-dir", type=str, default="output/douyin_schedule_debug", help="调试截屏输出目录")
+    p.add_argument(
+        "--backend",
+        choices=("auto", "u2", "adb"),
+        default="auto",
+        help="手机控制后端：auto=u2 优先自动降级 adb（默认），u2=强制 uiautomator2，adb=纯 adb",
+    )
+    p.add_argument("--short-title", type=str, default="", help="set-short-title / publish-assist 直填的短标题")
+    p.add_argument("--min-hashtags", type=int, default=4, help="verify-copy 要求的 #话题 最低数量")
+    p.add_argument(
+        "--publish-mode",
+        choices=("immediate", "today", "tomorrow"),
+        default="immediate",
+        help="发布模式：immediate=跳过定时拨轮，today/tomorrow=复用 resolve_schedule_datetime",
+    )
     return p
 
 
@@ -1083,6 +1601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         serial=args.serial,
         user_id=args.user,
         debug_dir=args.debug_dir,
+        backend=args.backend,
     )
 
     if args.action == "launch":
@@ -1114,6 +1633,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = pub.apply_ai_short_title()
         print(json.dumps({"status": "OK" if res.get("accepted") else "REJECTED", **res}, ensure_ascii=False, indent=2))
         return 0 if res.get("accepted") else 1
+
+    if args.action == "set-short-title":
+        if not args.short_title.strip():
+            print(json.dumps({"status": "ERROR", "message": "set-short-title 必须提供 --short-title"}, ensure_ascii=False))
+            return 2
+        res = pub.set_short_title(args.short_title)
+        print(json.dumps({"status": "OK" if res.get("accepted") else "REJECTED", **res}, ensure_ascii=False, indent=2))
+        return 0 if res.get("accepted") else 1
+
+    if args.action == "verify-copy":
+        report = pub.verify_publish_copy_on_screen(min_hashtags=args.min_hashtags)
+        print(
+            json.dumps(
+                {"status": "OK" if report.get("passed") else "FAILED", **report},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0 if report.get("passed") else 1
+
+    if args.action == "publish-assist":
+        result = pub.publish_assist(
+            video=args.video,
+            cover=args.cover,
+            tag=args.tag,
+            sku_id=args.sku_id,
+            short_title=args.short_title,
+            publish_mode=args.publish_mode,
+            schedule_time=args.schedule_time,
+            hashtag_count=args.hashtag_count,
+            out_png=args.out_png,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("status") == "AWAITING_FINAL_CONFIRM" else 3
 
     if args.action == "append-hashtags":
         res = pub.append_hashtag_chips(count=args.hashtag_count)

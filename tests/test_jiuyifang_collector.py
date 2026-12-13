@@ -24,6 +24,9 @@ from scripts.jiuyifang_collector import (
     classify_adb_transport,
     detect_risk_prompt,
     detect_screen_state,
+    find_drawer_search_input,
+    is_ascii_alnum_token,
+    is_boxes_stuck,
     is_transient_adb_error,
     load_wireless_config,
     parse_adb_devices,
@@ -403,6 +406,116 @@ class TestWirelessAdbSupport(unittest.TestCase):
             with patch.object(c2, "_raw", side_effect=fake_raw_offline):
                 self.assertEqual(c2.connect(), "192.168.1.100:37493")
                 self.assertEqual(c2.transport_type, "wireless_tls")
+
+
+class TestV4FastCollector(unittest.TestCase):
+    """V4.0 内存流截屏、临时盘 pull 与抽屉搜索过滤离线单元测试。"""
+
+    def test_screenshot_prefers_memory_stream_without_tmp_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+            client.transport_type = "wireless_tls"
+            dest = os.path.join(td, "cap.png")
+            shell_calls = []
+            png = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+            with patch("scripts.jiuyifang_collector.adb_screencap_bytes", return_value=png), \
+                 patch.object(client, "shell", side_effect=lambda cmd, timeout=30: shell_calls.append(cmd) or ""), \
+                 patch.object(client, "_run_device_cmd", side_effect=AssertionError("不应回退 pull")):
+                self.assertEqual(client.screenshot(dest), dest)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), png)
+            self.assertEqual(shell_calls, [])
+
+    def test_screenshot_falls_back_to_local_tmp_not_sdcard(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+            client.transport_type = "wireless_tls"
+            dest = os.path.join(td, "cap.png")
+            shell_calls = []
+
+            def fake_shell(cmd, timeout=30):
+                shell_calls.append(cmd)
+                return ""
+
+            def fake_device_cmd(sub_args, timeout=30):
+                with open(sub_args[2], "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\nfallback")
+                return ""
+
+            with patch("scripts.jiuyifang_collector.adb_screencap_bytes", return_value=None), \
+                 patch.object(client, "shell", side_effect=fake_shell), \
+                 patch.object(client, "_run_device_cmd", side_effect=fake_device_cmd):
+                client.screenshot(dest)
+            joined = "\n".join(shell_calls)
+            self.assertIn("/data/local/tmp/_jyf_cap.png", joined)
+            self.assertNotIn("/sdcard/_jyf_cap.png", joined)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"\x89PNG\r\n\x1a\nfallback")
+
+    def test_pull_file_stages_through_local_temp_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+            client.transport_type = "wireless_tls"
+            dest = os.path.join(td, "out", "clip.mp4")
+            pulled_to = []
+
+            def fake_pull(sub_args, timeout=30):
+                pulled_to.append(sub_args[2])
+                with open(sub_args[2], "wb") as f:
+                    f.write(b"x" * 512)
+                return ""
+
+            with patch.object(client, "_run_device_cmd", side_effect=fake_pull):
+                client.pull_file("/sdcard/Pictures/WeiXin/a.mp4", dest, expected_size=512)
+            self.assertEqual(os.path.getsize(dest), 512)
+            self.assertEqual(len(pulled_to), 1)
+            self.assertEqual(
+                os.path.normcase(os.path.dirname(os.path.abspath(pulled_to[0]))),
+                os.path.normcase(os.path.abspath(tempfile.gettempdir())),
+            )
+            self.assertFalse(os.path.exists(pulled_to[0]))
+
+    def test_pull_file_rejects_size_mismatch_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = AdbClient("adb", serial="192.168.1.100:37493", wireless_only=True)
+            client.transport_type = "wireless_tls"
+            dest = os.path.join(td, "clip.mp4")
+            staging_seen = []
+
+            def fake_pull(sub_args, timeout=30):
+                staging_seen.append(sub_args[2])
+                with open(sub_args[2], "wb") as f:
+                    f.write(b"1234")
+                return ""
+
+            with patch.object(client, "_run_device_cmd", side_effect=fake_pull):
+                with self.assertRaises(CollectorError):
+                    client.pull_file("/sdcard/a.mp4", dest, expected_size=1024)
+            self.assertFalse(os.path.exists(dest))
+            self.assertTrue(all(not os.path.exists(p) for p in staging_seen))
+
+    def test_find_drawer_search_input_and_ascii_token_guard(self):
+        boxes = [
+            _box("搜索商品", 540, 620),
+            _box("我的橱窗", 540, 300),
+            _box("商品列表", 540, 1400),
+        ]
+        hit = find_drawer_search_input(boxes)
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit.cx, hit.cy), (540, 620))
+        self.assertIsNone(find_drawer_search_input([_box("商品列表", 540, 1400)]))
+
+        self.assertTrue(is_ascii_alnum_token("S26576"))
+        self.assertTrue(is_ascii_alnum_token("DY26651"))
+        self.assertFalse(is_ascii_alnum_token("S265 76"))
+        self.assertFalse(is_ascii_alnum_token("立领大衣"))
+        self.assertFalse(is_ascii_alnum_token(""))
+
+    def test_is_boxes_stuck_detects_bottom(self):
+        self.assertTrue(is_boxes_stuck(["a", "b"], ["a", "b"]))
+        self.assertFalse(is_boxes_stuck(["a", "b"], ["a", "c"]))
+        self.assertFalse(is_boxes_stuck([], ["a"]))
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -62,7 +63,11 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.tools.adb_transport import TRANSIENT_ADB_ERROR_HINTS, is_transient_adb_error
+from src.tools.adb_transport import (
+    TRANSIENT_ADB_ERROR_HINTS,
+    adb_screencap_bytes,
+    is_transient_adb_error,
+)
 from src.tools.fetch_product_link import (
     ProductFetchBlockedError,
     ProductFetchError,
@@ -654,6 +659,32 @@ def detect_live_account_tabs(boxes: Sequence[OcrBox], y_range: Tuple[int, int] =
             seen.add(t)
             tabs.append(b)
     return tabs
+
+
+DRAWER_SEARCH_HINTS: Tuple[str, ...] = ("搜索", "输入商品", "款号")
+DRAWER_SEARCH_Y_RANGE: Tuple[int, int] = (560, 1000)
+
+
+def find_drawer_search_input(boxes: Sequence[OcrBox]) -> Optional[OcrBox]:
+    """定位「搜索商品」抽屉顶部的搜索输入框（OCR 命中「搜索/输入商品/款号」或位于顶部固定搜索栏）。"""
+    for b in sorted(boxes, key=lambda item: item.cy):
+        if not (DRAWER_SEARCH_Y_RANGE[0] <= b.cy <= DRAWER_SEARCH_Y_RANGE[1]):
+            continue
+        t = (b.text or "").strip()
+        if t and any(hint in t for hint in DRAWER_SEARCH_HINTS):
+            return b
+    return None
+
+
+def is_ascii_alnum_token(text: str) -> bool:
+    """判断款号是否为可直接 `adb shell input text` 输入的纯 ASCII 字母数字（不含空格/中文）。"""
+    s = (text or "").strip()
+    return bool(s) and bool(re.fullmatch(r"[A-Za-z0-9]+", s))
+
+
+def is_boxes_stuck(prev_texts: Sequence[str], cur_texts: Sequence[str]) -> bool:
+    """连续两次 OCR 文本完全相同即判定列表已触底（用于抽屉翻页提前退出）。"""
+    return bool(prev_texts) and list(prev_texts) == list(cur_texts)
 
 
 def _file_sha256(path: str) -> str:
@@ -1615,8 +1646,15 @@ class AdbClient:
         self._pace(wait_min, wait_max)
 
     def screenshot(self, local_path: str) -> str:
+        """优先内存流直写本地 PNG（手机零落盘），失败再回退 `/data/local/tmp` 落盘拉取。"""
         os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-        remote = "/sdcard/_jyf_cap.png"
+        if self.serial:
+            data = adb_screencap_bytes(self.adb, self.serial)
+            if data:
+                with open(local_path, "wb") as f:
+                    f.write(data)
+                return local_path
+        remote = "/data/local/tmp/_jyf_cap.png"
         self.shell(f"screencap -p {remote}", timeout=20)
         self._run_device_cmd(["pull", remote, local_path], timeout=30)
         self.shell(f"rm -f {remote}", timeout=15)
@@ -1643,28 +1681,56 @@ class AdbClient:
         *,
         expected_size: Optional[int] = None,
     ) -> str:
-        """原子拉取手机文件（先落 .part 临时文件，校验大小后再原子替换，防止 Wi-Fi 断连残留半截损坏文件）。"""
-        os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-        tmp_path = f"{local_path}.part"
+        """原子拉取手机文件：先落本机系统临时盘（本地 SSD），核验非空与大小后再搬移到目标路径。
+
+        目标路径可能位于 SMB/NAS（如 Y:），`adb pull` 直写会因网络文件系统抖动产生半截文件；
+        因此统一先落到 `tempfile.gettempdir()`，跨卷时用 `shutil.copyfile` + 校验 + `os.replace`。
+        """
+        target = os.path.abspath(local_path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd, staging = tempfile.mkstemp(prefix="_jyf_pull_", suffix=".part")
+        os.close(fd)
         try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            self._run_device_cmd(["pull", remote_path, tmp_path], timeout=timeout)
-            if not os.path.isfile(tmp_path):
-                raise CollectorError(f"adb pull 未产出本地文件: {tmp_path}")
-            actual_size = os.path.getsize(tmp_path)
+            if os.path.exists(staging):
+                os.remove(staging)
+            self._run_device_cmd(["pull", remote_path, staging], timeout=timeout)
+            if not os.path.isfile(staging):
+                raise CollectorError(f"adb pull 未产出本地文件: {staging}")
+            actual_size = os.path.getsize(staging)
             if actual_size <= 0:
                 raise CollectorError(f"adb pull 拉取文件为空 (0 bytes): {remote_path}")
             if expected_size is not None and expected_size > 0 and actual_size != expected_size:
                 raise CollectorError(
                     f"adb pull 文件不完整 ({actual_size} != 预期 {expected_size} bytes): {remote_path}"
                 )
-            os.replace(tmp_path, local_path)
+            self._stage_to_target(staging, target)
+            if not os.path.isfile(target) or os.path.getsize(target) <= 0:
+                raise CollectorError(f"落地目标文件校验失败: {target}")
             return local_path
         except Exception:
             try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+                if os.path.exists(staging):
+                    os.remove(staging)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _stage_to_target(staging: str, target: str) -> None:
+        """把临时盘暂存文件搬到最终目标；同卷走 `os.replace`，跨卷（C:/D: → Y:）先复制再原子替换。"""
+        if os.path.normcase(os.path.splitdrive(staging)[0]) == os.path.normcase(os.path.splitdrive(target)[0]):
+            os.replace(staging, target)
+            return
+        copy_tmp = f"{target}.part"
+        try:
+            shutil.copyfile(staging, copy_tmp)
+            if os.path.getsize(copy_tmp) != os.path.getsize(staging):
+                raise CollectorError(f"跨卷复制大小不一致: {copy_tmp}")
+            os.replace(copy_tmp, target)
+        except Exception:
+            try:
+                if os.path.exists(copy_tmp):
+                    os.remove(copy_tmp)
             except OSError:
                 pass
             raise
@@ -2419,9 +2485,10 @@ class JiuyifangCollector:
             if search_btn:
                 self.adb.human_tap(search_btn.cx, search_btn.cy, wait_min=1.8, wait_max=2.4, label="剪辑页搜索商品")
                 _, drawer_boxes = self._capture_and_scan("clip_editor_product_drawer")
-                for swipe_try in range(4):
-                    tapped_wrong_row = False
-                    for bx in drawer_boxes:
+
+                def _tap_drawer_match(boxes: Sequence[OcrBox]) -> Tuple[bool, bool]:
+                    nonlocal ed_boxes, title_ocr, sku_ocr, norm_ed_sku
+                    for bx in boxes:
                         if bx.cy <= 650:
                             continue
                         norm_bx = re.sub(r"\s+", "", bx.text.upper())
@@ -2429,16 +2496,40 @@ class JiuyifangCollector:
                         hit_by_title = bool(
                             not norm_card_sku and card_title and titles_seem_same_product(card_title, bx.text)
                         )
-                        if hit_by_sku or hit_by_title:
-                            self.adb.human_tap(bx.cx, bx.cy, wait_min=2.5, wait_max=3.2, label=f"切换目标商品_{card_sku or card_title[:8]}")
-                            _, ed_boxes = self._capture_and_scan("clip_editor_after_sku_switch")
-                            title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
-                            norm_ed_sku = re.sub(r"\s+", "", (sku_ocr or "").upper())
-                            if _editor_matches_target(norm_ed_sku, title_ocr):
-                                switched = True
-                            else:
-                                tapped_wrong_row = True
-                            break
+                        if not (hit_by_sku or hit_by_title):
+                            continue
+                        self.adb.human_tap(bx.cx, bx.cy, wait_min=2.5, wait_max=3.2, label=f"切换目标商品_{card_sku or card_title[:8]}")
+                        _, ed_boxes = self._capture_and_scan("clip_editor_after_sku_switch")
+                        title_ocr, sku_ocr = parse_product_title_and_sku(ed_boxes)
+                        norm_ed_sku = re.sub(r"\s+", "", (sku_ocr or "").upper())
+                        matched = _editor_matches_target(norm_ed_sku, title_ocr)
+                        return matched, not matched
+                    return False, False
+
+                # 优先用抽屉顶部搜索框按款号过滤（商品排位靠后时避免翻页顺延触发 SkuSyncMismatchError）
+                search_input = find_drawer_search_input(drawer_boxes)
+                if search_input and is_ascii_alnum_token(norm_card_sku):
+                    self.adb.human_tap(search_input.cx, search_input.cy, wait_min=0.8, wait_max=1.2, label="抽屉搜索框")
+                    self.adb.shell(f"input text {norm_card_sku}", timeout=20)
+                    self.adb.keyevent(66, wait_min=1.5, wait_max=2.0)
+                    _, drawer_boxes = self._capture_and_scan("clip_editor_drawer_filtered")
+                    switched, _ = _tap_drawer_match(drawer_boxes)
+                    if switched:
+                        print(f"  [SKU-SYNC] 抽屉搜索款号 {norm_card_sku} 直接命中并切换成功")
+                    else:
+                        print(f"  [SKU-SYNC] 抽屉搜索款号 {norm_card_sku} 未命中，回退翻页查找")
+
+                prev_drawer_texts: List[str] = []
+                for swipe_try in range(8):
+                    if switched:
+                        break
+                    if prev_drawer_texts and is_boxes_stuck(
+                        prev_drawer_texts, [b.text for b in drawer_boxes]
+                    ):
+                        print(f"  [SKU-SYNC] 商品抽屉连续两次 OCR 文本一致，判定已触底提前退出（第 {swipe_try} 次翻页）")
+                        break
+                    prev_drawer_texts = [b.text for b in drawer_boxes]
+                    switched, tapped_wrong_row = _tap_drawer_match(drawer_boxes)
                     if switched:
                         break
                     # 若误点错行导致商品抽屉关闭，先重新点开「搜索商品」再继续翻页

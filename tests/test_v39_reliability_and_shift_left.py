@@ -478,5 +478,117 @@ class TestV39ReliabilityAndShiftLeft(unittest.TestCase):
             self.assertNotIn("ePanda", txt, f"{rel} 不得包含个人用户名")
 
 
+class TestV4AdbTransportAndCoverTiering(unittest.TestCase):
+    """V4.0 ADB 乐观直连、内存流截屏与 720p 封面清晰度分级标定离线单元测试。"""
+
+    def test_run_adb_with_reconnect_skips_devices_probe_on_happy_path(self):
+        call_log = []
+
+        def fake_raw(adb_path, args, timeout=20, binary=False):
+            call_log.append(list(args))
+            return subprocess.CompletedProcess([adb_path, *args], 0, "ok\n", "")
+
+        with mock.patch.object(at, "_run_raw", side_effect=fake_raw), mock.patch.object(
+            at, "ensure_wireless_connected"
+        ) as m_rec:
+            res, live = at.run_adb_with_reconnect("adb", "192.168.1.50:37459", ["shell", "echo", "hi"])
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(live, "192.168.1.50:37459")
+        self.assertEqual(m_rec.call_count, 0)
+        # 乐观直连：首次即执行真实命令，绝不再先跑 `adb devices` 探测
+        self.assertEqual(call_log, [["-s", "192.168.1.50:37459", "shell", "echo", "hi"]])
+
+    def test_run_adb_with_reconnect_retries_once_after_transient_error(self):
+        call_log = []
+
+        def fake_raw(adb_path, args, timeout=20, binary=False):
+            call_log.append(list(args))
+            if len(call_log) == 1:
+                return subprocess.CompletedProcess([adb_path, *args], 1, "", "error: device offline")
+            return subprocess.CompletedProcess([adb_path, *args], 0, "ok\n", "")
+
+        with mock.patch.object(at, "_run_raw", side_effect=fake_raw), mock.patch.object(
+            at, "ensure_wireless_connected", return_value="192.168.1.50:37459"
+        ) as m_rec:
+            res, _ = at.run_adb_with_reconnect("adb", "192.168.1.50:37459", ["shell", "echo", "hi"])
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(m_rec.call_count, 1)
+        self.assertEqual(len(call_log), 2)
+
+    def test_run_adb_with_reconnect_does_not_retry_non_transient_error(self):
+        def fake_raw(adb_path, args, timeout=20, binary=False):
+            return subprocess.CompletedProcess([adb_path, *args], 1, "", "Permission denied")
+
+        with mock.patch.object(at, "_run_raw", side_effect=fake_raw), mock.patch.object(
+            at, "ensure_wireless_connected"
+        ) as m_rec:
+            res, _ = at.run_adb_with_reconnect(
+                "adb", "192.168.1.50:37459", ["shell", "ls"], check=False
+            )
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(m_rec.call_count, 0)
+
+    def test_adb_screencap_bytes_validates_png_magic(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"body"
+        with mock.patch.object(at, "_run_raw") as m_raw:
+            m_raw.return_value = subprocess.CompletedProcess(["adb"], 0, png, b"")
+            self.assertEqual(at.adb_screencap_bytes("adb", "192.168.1.50:37459"), png)
+            args = m_raw.call_args.args[1]
+            self.assertEqual(args, ["-s", "192.168.1.50:37459", "exec-out", "screencap", "-p"])
+
+        with mock.patch.object(at, "_run_raw") as m_raw:
+            m_raw.return_value = subprocess.CompletedProcess(["adb"], 0, b"NOT_A_PNG", b"")
+            self.assertIsNone(at.adb_screencap_bytes("adb", "192.168.1.50:37459"))
+
+        with mock.patch.object(at, "_run_raw") as m_raw:
+            m_raw.return_value = subprocess.CompletedProcess(["adb"], 1, b"", b"error")
+            self.assertIsNone(at.adb_screencap_bytes("adb", "192.168.1.50:37459"))
+
+        with mock.patch.object(at, "_run_raw", side_effect=subprocess.TimeoutExpired("adb", 20)):
+            self.assertIsNone(at.adb_screencap_bytes("adb", "192.168.1.50:37459"))
+
+    def test_adb_screencap_bytes_never_retries_after_timeout(self):
+        with mock.patch.object(at, "_run_raw", side_effect=subprocess.TimeoutExpired("adb", 20)) as m_raw, \
+             mock.patch.object(at, "ensure_wireless_connected") as m_rec:
+            at.adb_screencap_bytes("adb", "192.168.1.50:37459")
+        self.assertEqual(m_raw.call_count, 1)
+        self.assertEqual(m_rec.call_count, 0)
+
+    def test_resolve_sharpness_tier_720p_and_1080p(self):
+        from src.tools.extract_cover_candidates import resolve_sharpness_tier
+
+        tier_720 = resolve_sharpness_tier(720, 1280, {"sharpness_min": 200, "sharp_admission_min": 80})
+        self.assertEqual(tier_720["resolution_tier"], "720p")
+        self.assertEqual(tier_720["source_resolution"], "720x1280")
+        self.assertEqual(tier_720["effective_sharpness_min"], 90.0)
+
+        tier_1080 = resolve_sharpness_tier(1080, 1920, {"sharpness_min": 200})
+        self.assertEqual(tier_1080["resolution_tier"], "1080p+")
+        self.assertEqual(tier_1080["effective_sharpness_min"], 200.0)
+
+        # 720p 档位受地板约束：sharp_min*0.45 低于地板时取地板
+        floored = resolve_sharpness_tier(720, 1280, {"sharpness_min": 100, "sharp_admission_min": 60})
+        self.assertEqual(floored["effective_sharpness_min"], 60.0)
+
+        # 显式配置优先
+        explicit = resolve_sharpness_tier(
+            720, 1280, {"sharpness_min": 200, "sharpness_min_720p": 77.5}
+        )
+        self.assertEqual(explicit["effective_sharpness_min"], 77.5)
+
+    def test_resolve_sharpness_tier_boundaries(self):
+        from src.tools.extract_cover_candidates import resolve_sharpness_tier
+
+        self.assertEqual(resolve_sharpness_tier(1000, 1777, {"sharpness_min": 200})["resolution_tier"], "1080p+")
+        self.assertEqual(resolve_sharpness_tier(760, 1351, {"sharpness_min": 200})["resolution_tier"], "720p")
+        self.assertEqual(resolve_sharpness_tier(1080, 1440, {"sharpness_min": 200})["resolution_tier"], "1080p+")
+
+    def test_constraints_yaml_exposes_720p_key(self):
+        import yaml
+
+        data = yaml.safe_load((ROOT / "contracts" / "constraints.yaml").read_text(encoding="utf-8"))
+        self.assertIn("sharpness_min_720p", data["cover"])
+
+
 if __name__ == "__main__":
     unittest.main()
