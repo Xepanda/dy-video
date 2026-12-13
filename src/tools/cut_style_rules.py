@@ -26,6 +26,8 @@ __all__ = [
     "resolve_transition_style",
     "resolve_audio_style",
     "resolve_bgm_detection_threshold",
+    "is_bgm_detected",
+    "measure_band_levels_dbfs",
     "check_transition_style",
     "check_audio_style",
     "check_color_consistency",
@@ -183,6 +185,78 @@ def is_bgm_detected(low_mid_ratio_db: Optional[float],
     if not math.isfinite(ratio):
         return False
     return ratio > resolve_bgm_detection_threshold(constraints)["detect_low_mid_ratio_db"]
+
+
+# ============ 频带电平测量（BGM 判定唯一实现，供多入口共用）============
+
+#: 频带测量固定参数。多入口共用同一组常量，避免算法分叉。
+BAND_MEASURE_SR = 16000
+BAND_MEASURE_N_FFT = 1024
+BAND_MEASURE_HOP = 512
+BAND_LOW_RANGE = (20.0, 200.0)
+BAND_MID_RANGE = (200.0, 2000.0)
+BAND_FLOOR_DBFS = -120.0
+
+
+def measure_band_levels_dbfs(pcm: Any,
+                             sr: int = BAND_MEASURE_SR,
+                             n_fft: int = BAND_MEASURE_N_FFT,
+                             hop: int = BAND_MEASURE_HOP,
+                             low_range: Tuple[float, float] = BAND_LOW_RANGE,
+                             mid_range: Tuple[float, float] = BAND_MID_RANGE) -> Dict[str, Any]:
+    """把单声道 PCM 还原成低频/中频**dBFS 电平**与低中频比（唯一实现）。
+
+    `verify_cut_style.py` 与 `competitor_analyzer.py` 必须共用本函数——
+    此前两处各写一份，verify 侧未做归一化，相同音频分别得到 +5.53dB 与
+    -36.99dBFS，软放行结论相反。
+
+    归一化推导（Parseval + 窗增益）：
+      单边谱 Σ|X_k|² = N·Σ|x_n·w_n|²/2，正弦幅度 A 时 Σ|x_n·w_n|² = (A²/2)·Σw²
+      ⇒ RMS = sqrt(2·Σ|X_k|² / (N·Σw²))，再取 20·log10(RMS) 即 dBFS。
+    未归一化的 |X_k| 只是 FFT 幅值（随 N 与窗函数缩放），既不是 dBFS，
+    也无法与 constraints 的 -30dB 软放行阈值比较。
+
+    pcm: 已归一化到 [-1, 1] 的 float 一维数组（numpy 数组或等价的 float 序列）。
+    返回 {"low_band_db", "mid_band_db", "low_mid_ratio_db", "frame_count"}；
+    PCM 过短时三个电平字段均为 None。
+    """
+    import numpy as _np
+    import numpy.fft as _fft
+
+    x = _np.asarray(pcm, dtype=_np.float64).ravel()
+    if x.size < n_fft:
+        return {"low_band_db": None, "mid_band_db": None,
+                "low_mid_ratio_db": None, "frame_count": 0}
+
+    win = _np.hanning(n_fft)
+    win_energy = float((win ** 2).sum())
+    frames = [
+        _np.abs(_fft.rfft(x[i:i + n_fft] * win))
+        for i in range(0, max(0, x.size - n_fft), hop)
+    ]
+    if not frames:
+        return {"low_band_db": None, "mid_band_db": None,
+                "low_mid_ratio_db": None, "frame_count": 0}
+
+    S = _np.asarray(frames)
+    freqs = _fft.rfftfreq(n_fft, 1.0 / float(sr))
+
+    def _band_dbfs(lo: float, hi: float) -> float:
+        mask = (freqs >= lo) & (freqs < hi)
+        if not mask.any():
+            return BAND_FLOOR_DBFS
+        band_energy = float((S[:, mask] ** 2).sum(axis=1).mean())
+        amp_rms = math.sqrt(max(0.0, 2.0 * band_energy / (n_fft * win_energy)))
+        return float(20.0 * math.log10(amp_rms + 1e-12))
+
+    low_db = _band_dbfs(low_range[0], low_range[1])
+    mid_db = _band_dbfs(mid_range[0], mid_range[1])
+    return {
+        "low_band_db": round(low_db, 2),
+        "mid_band_db": round(mid_db, 2),
+        "low_mid_ratio_db": round(low_db - mid_db, 2),
+        "frame_count": int(S.shape[0]),
+    }
 
 
 def _is_subtle_bgm(measured: Dict[str, Any], st: Dict[str, Any]) -> bool:

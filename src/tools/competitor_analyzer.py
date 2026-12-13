@@ -28,6 +28,7 @@ import yaml
 from src.tools.cut_style_rules import (
     evaluate_style_plan,
     is_bgm_detected,
+    measure_band_levels_dbfs,
     measure_color_stats,
     measure_pacing,
     resolve_bgm_detection_threshold,
@@ -670,34 +671,12 @@ def _probe_audio_style(video_path: str,
         }
 
     x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    n_fft, hop = 1024, 512
-    spec_frames = [
-        np.abs(fft.rfft(x[i : i + n_fft] * np.hanning(n_fft)))
-        for i in range(0, max(0, len(x) - n_fft), hop)
-    ]
-    low_mid = None
-    low_band_db = None
-    if spec_frames:
-        S = np.array(spec_frames)
-        freqs = fft.rfftfreq(n_fft, 1.0 / 16000.0)
-        # Parseval + 窗增益归一：把频带能量还原成 dBFS 电平。
-        # 未归一化的 |X_k| 只是 FFT 幅值（随 FFT 长度 N 与窗函数缩放），既不是
-        # dBFS，也无法与 constraints 的 -30dB 软放行阈值比较。
-        #   单边谱 Σ|X_k|² = N·Σ|x_n·w_n|²/2，正弦 A 幅度时 Σ|x_n·w_n|² = (A²/2)·Σw²
-        #   ⇒ RMS = sqrt(2·Σ|X_k|² / (N·Σw²))
-        win = np.hanning(n_fft)
-        win_energy = float((win ** 2).sum())
-
-        def _band_dbfs(lo: float, hi: float) -> float:
-            mask = (freqs >= lo) & (freqs < hi)
-            if not mask.any():
-                return -120.0
-            band_energy = float((S[:, mask] ** 2).sum(axis=1).mean())
-            amp_rms = math.sqrt(max(0.0, 2.0 * band_energy / (n_fft * win_energy)))
-            return float(20.0 * math.log10(amp_rms + 1e-12))
-
-        low_band_db = round(_band_dbfs(20.0, 200.0), 2)
-        low_mid = round(low_band_db - _band_dbfs(200.0, 2000.0), 2)
+    # V4.2 P1-A：频带电平测量复用 cut_style_rules.measure_band_levels_dbfs，
+    # 与 scripts/verify_cut_style.py 共用同一实现（含 Parseval + 窗增益归一），
+    # 杜绝两入口算法分叉导致同一音频得出相反的软放行结论。
+    band = measure_band_levels_dbfs(x, sr=16000)
+    low_mid = band["low_mid_ratio_db"]
+    low_band_db = band["low_band_db"]
 
     boom_ratio = None
     boom_present = False

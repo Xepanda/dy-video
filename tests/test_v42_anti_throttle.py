@@ -9,6 +9,9 @@
      （P1 修正：底图阶段注入、setsar=1、zoom<1.0 钳位、关闭时同步关 strip_metadata）
   4. 封面 A/B：cover_style=clean_natural 输出 1080x1440 纯净自然帧，默认 gold_template 不变
   5. BGM 口径统一：competitor_analyzer ↔ cut_style_rules 软放行联动 + NaN/缺值拒绝
+  6. P1-A 频带测量唯一实现：verify_cut_style 与 competitor_analyzer 注入同一合成
+     3s 16kHz PCM（125Hz@0.02 + 1000Hz@0.2），两入口低频电平 / 低中频比 / 软放行
+     结论必须完全一致（此前 verify 侧取未归一化 FFT 值，得出 +5.53/-9.81 dB 拒绝放行）
 
 运行：pytest tests/test_v42_anti_throttle.py -q
 """
@@ -503,3 +506,155 @@ def test_cover_style_config_key_wired():
     c = _cons()
     assert c["cover"]["cover_style"] == "gold_template", "默认仍为烫金模板"
     assert "clean_natural" in c["cover"], "需登记 clean_natural 子配置"
+
+
+# ---------------------------------------------------------------- 5b. P1-A 频带测量唯一实现
+
+#: 评审给定的复现信号：3s / 16kHz / 单声道，125Hz 振幅 0.02 + 1000Hz 振幅 0.2
+P1A_SR = 16000
+P1A_DUR_SEC = 3.0
+P1A_LOW_HZ, P1A_LOW_AMP = 125.0, 0.02
+P1A_MID_HZ, P1A_MID_AMP = 1000.0, 0.2
+
+
+def _p1a_pcm() -> np.ndarray:
+    t = np.arange(int(P1A_SR * P1A_DUR_SEC)) / P1A_SR
+    return (P1A_LOW_AMP * np.sin(2 * np.pi * P1A_LOW_HZ * t)
+            + P1A_MID_AMP * np.sin(2 * np.pi * P1A_MID_HZ * t))
+
+
+def _p1a_raw_s16le() -> bytes:
+    return (np.clip(_p1a_pcm(), -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+
+class _P1AResult:
+    def __init__(self, stdout=b"", stderr=""):
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _p1a_patch_ffmpeg(monkeypatch):
+    """让两个入口的 ffmpeg 调用都返回同一份合成 PCM（不落盘、不碰真机）。
+
+    `verify_cut_style._probe_audio` 在函数体内 `import subprocess`，两入口共用
+    同一个 stdlib 模块对象，因此直接 patch `subprocess.run` 即可同时生效。
+    """
+    import subprocess as _subprocess
+
+    raw = _p1a_raw_s16le()
+
+    def fake_run(cmd, *a, **kw):
+        if any("ebur128" in str(x) for x in cmd):
+            return _P1AResult(stderr="  I: -10.4 LUFS\n  LRA: 1.5 LU\n  Peak: -1.2 dBFS\n")
+        return _P1AResult(stdout=raw)
+
+    monkeypatch.setattr(_subprocess, "run", fake_run)
+
+
+def _p1a_soft_allow(cons: dict, low_mid, low_band) -> dict:
+    """两入口共用的 R8 软放行判定入口（唯一口径）。"""
+    from src.tools.cut_style_rules import check_audio_style, is_bgm_detected
+
+    return check_audio_style(cons, {
+        "integrated_lufs": -10.4,
+        "lra": 1.5,
+        "speech_ratio": 0.95,
+        "boom_present": False,
+        "bgm_present": is_bgm_detected(low_mid, cons),
+        "low_mid_ratio_db": low_mid,
+        "bgm_level_db": low_band,
+    })
+
+
+def test_band_measurement_shared_implementation_is_single_source():
+    """P1-A：两个入口都只允许 import 公共实现，不得再各自写一份 FFT 频带算法。"""
+    from src.tools.cut_style_rules import measure_band_levels_dbfs
+
+    verify_src = open(os.path.join(ROOT, "scripts", "verify_cut_style.py"),
+                      encoding="utf-8").read()
+    comp_src = open(os.path.join(ROOT, "src", "tools", "competitor_analyzer.py"),
+                    encoding="utf-8").read()
+
+    assert "measure_band_levels_dbfs" in verify_src, "verify_cut_style 必须复用公共频带测量"
+    assert "measure_band_levels_dbfs" in comp_src, "competitor_analyzer 必须复用公共频带测量"
+    # 两入口都必须**实际调用**公共实现（`measure_band_levels_dbfs(` 带括号 = 调用点）
+    assert verify_src.count("measure_band_levels_dbfs(") >= 1, "verify 侧应实际调用公共实现"
+    assert comp_src.count("measure_band_levels_dbfs(") >= 1, "competitor 侧应实际调用公共实现"
+    # 且不得再各自内联一份**频带电平**算法（Boom 窄带检测是另一套判据，不在此列）
+    assert "def band(" not in verify_src, "verify 侧不得再内联 band() 频带实现"
+    assert "S[:, m] ** 2" not in verify_src, "verify 侧不得再内联未归一化频带能量"
+    assert "_band_dbfs" not in comp_src, "competitor 侧不得再内联频带实现"
+    # 公共实现本身必须做 Parseval + 窗增益归一（不能是裸 FFT 幅值）
+    import inspect
+    src_fn = inspect.getsource(measure_band_levels_dbfs)
+    assert "win_energy" in src_fn, "公共实现必须做窗增益归一"
+    assert "log10" in src_fn, "公共实现必须换算成 dB"
+
+
+def test_verify_and_competitor_band_levels_are_identical(monkeypatch):
+    """P1-A：同一合成 3s/16kHz PCM 注入两入口，低频电平/低中频比/软放行结论必须完全一致。
+
+    复现评审数据：125Hz@0.02 + 1000Hz@0.2 → 低频约 -36.99 dBFS、低中频比约 -20.00 dB。
+    修复前 verify_cut_style 取未归一化 FFT 幅值，同一音频得出 +5.53 / -9.81 dB 并拒绝放行。
+    """
+    import importlib.util
+
+    from src.tools import competitor_analyzer as ca_mod
+
+    spec = importlib.util.spec_from_file_location(
+        "verify_cut_style_p1a",
+        os.path.join(ROOT, "scripts", "verify_cut_style.py"))
+    verify_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify_mod)
+
+    _p1a_patch_ffmpeg(monkeypatch)
+
+    cons = _cons()
+    comp = ca_mod._probe_audio_style("dummy.mp4", cons)
+    ver = verify_mod._probe_audio("dummy.mp4")
+
+    comp_low = comp["bgm_level_db"]
+    ver_low = ver["low_band_db"]
+    comp_ratio = comp["low_mid_ratio_db"]
+    ver_ratio = ver["low_mid_ratio_db"]
+
+    assert comp_low is not None and ver_low is not None
+    assert comp_ratio is not None and ver_ratio is not None
+    assert ver_low == comp_low, f"低频电平必须完全一致: verify={ver_low} competitor={comp_low}"
+    assert ver_ratio == comp_ratio, \
+        f"低中频比必须完全一致: verify={ver_ratio} competitor={comp_ratio}"
+
+    # 评审给定的归一化结果：低频 ≈ -36.99 dBFS，低中频比 ≈ -20.00 dB
+    assert abs(comp_low - (-36.99)) < 0.05, f"低频电平应约 -36.99 dBFS: {comp_low}"
+    assert abs(comp_ratio - (-20.00)) < 0.05, f"低中频比应约 -20.00 dB: {comp_ratio}"
+
+    # 软放行结论必须一致：两入口都是「检出 BGM 且极轻 → 放行」
+    assert comp["bgm_likely"] is True, f"该比值应判为检出 BGM: {comp_ratio}"
+    rep_comp = _p1a_soft_allow(cons, comp_ratio, comp_low)
+    rep_ver = _p1a_soft_allow(cons, ver_ratio, ver_low)
+    assert rep_comp["passed"] is True, f"competitor 侧应软放行: {rep_comp}"
+    assert rep_ver["passed"] is True, f"verify 侧应软放行: {rep_ver}"
+    assert rep_ver["passed"] == rep_comp["passed"], "两入口软放行结论必须一致"
+    assert rep_ver["detail"] == rep_comp["detail"], "两入口判定明细必须一致"
+    assert "极轻" in rep_ver["detail"]
+
+
+def test_shared_band_measure_rejects_unnormalized_fft_magnitude():
+    """P1-A 反向：公共实现输出的必须是 dBFS 电平，不能是随 N/窗缩放的裸 FFT 幅值。"""
+    from src.tools.cut_style_rules import measure_band_levels_dbfs
+
+    pcm = _p1a_pcm()
+    out = measure_band_levels_dbfs(pcm, sr=P1A_SR)
+    # 未归一化的 |X_k| 在此信号下约 20*log10(5.3) ≈ +5.53 dB（>0），dBFS 必然 < 0
+    assert out["low_band_db"] < 0.0, f"低频必须是负的 dBFS 电平: {out}"
+    assert out["mid_band_db"] < 0.0, f"中频必须是负的 dBFS 电平: {out}"
+    # 幅度加倍 → 电平精确 +6.02 dB（线性幅度域归一的判据）
+    doubled = measure_band_levels_dbfs(pcm * 2.0, sr=P1A_SR)
+    assert abs((doubled["low_band_db"] - out["low_band_db"]) - 6.02) < 0.01, \
+        f"幅度加倍应精确 +6.02dB（证明是幅度归一而非裸 FFT）: {out} vs {doubled}"
+    # 比值与幅度无关
+    assert abs(doubled["low_mid_ratio_db"] - out["low_mid_ratio_db"]) < 0.01
+    # PCM 过短时三电平字段全为 None（保守失败）
+    short = measure_band_levels_dbfs(pcm[:256], sr=P1A_SR)
+    assert short["low_band_db"] is None and short["low_mid_ratio_db"] is None
+    assert short["frame_count"] == 0

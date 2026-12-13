@@ -465,19 +465,65 @@ ATTRIBUTE_TOPIC_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("雪地靴",), "#雪地靴"),
 )
 
-# 通用品类词兜底（不含任何材质/鞋型细分断言，避免商品属性误述）
+# 通用品类词兜底（**季节中性**：不含材质/鞋型/季节细分断言，避免商品属性误述）
 CATEGORY_FALLBACK_TOPICS: Dict[str, Tuple[str, ...]] = {
-    "down": ("#羽绒服穿搭", "#秋冬女生的年度风格穿搭"),
-    "shoe": ("#女鞋穿搭", "#秋冬女生的年度风格穿搭"),
-    "apparel": ("#秋冬女生的年度风格穿搭", "#冬季外套"),
+    "down": ("#羽绒服穿搭",),
+    "shoe": ("#女鞋穿搭",),
+    "apparel": ("#穿搭分享",),
 }
 
+# 季节信号词：**只**从已核实商品标题（product_hint）里取，
+# 杜绝把"夏季连衣裙"补成 `#冬季外套`、把无标题的商品盲补季节。
+WINTER_SIGNAL_KEYWORDS: Tuple[str, ...] = (
+    "秋冬", "冬季", "冬天", "冬款", "加绒", "加厚",
+    # 材质/鞋型本身即隐含秋冬（仅在已核实标题命中时生效，不从正文猜）
+    "羽绒", "鹅绒", "鸭绒", "雪地靴", "大衣", "毛衣",
+)
+SUMMER_SIGNAL_KEYWORDS: Tuple[str, ...] = (
+    "夏季", "夏天", "夏款", "清凉", "薄款", "短袖", "冰丝",
+)
+
+# 季节细分词：只信已核实商品标题里的季节信号
+SEASON_TOPIC_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (WINTER_SIGNAL_KEYWORDS, "#冬季外套"),
+    (SUMMER_SIGNAL_KEYWORDS, "#夏季穿搭"),
+)
+
+# 官方热榜词（季节属性），仅在已核实标题命中秋冬信号时补
+OFFICIAL_WINTER_HOT_TOPIC = "#秋冬女生的年度风格穿搭"
+
+# product_hint 缺失时的**安全中性兜底**：只补品牌 + 中性穿搭词，
+# 绝不猜材质、鞋型或季节（正文里的比较句不足以作为商品属性证据）。
+# 数量留足 4 个，保证缺失标题时仍能凑满 min_count 而不必动用任何属性词。
+NEUTRAL_TOPIC_POOL: Tuple[str, ...] = (
+    "#日常穿搭", "#穿搭分享", "#今日穿搭", "#好物分享",
+)
+
+# 比较句：命中后其后的词不得被当作本品属性证据。
+# `比` / `像` 必须带比较尾词（还/更/一样…）才算比较句，避免把"比基尼"这类
+# 含标记字的正常商品名误砍。
+COMPARISON_PATTERNS: Tuple[str, ...] = (
+    r"比[^，。！？、；,\.!?;]{0,24}?(?:还|更|一样|般|得上|不过)",
+    r"像[^，。！？、；,\.!?;]{0,24}?(?:一样|似的|般)",
+    r"(?:胜过|不如|媲美|同款)[^，。！？、；,\.!?;]*",
+)
+
 # 通用补充话题（核心词不足 4 个时按顺序补齐，避免话题过少触发平台冷启动）
-GENERIC_TOPIC_POOL: Tuple[str, ...] = (
+WINTER_GENERIC_POOL: Tuple[str, ...] = (
     "#秋冬穿搭",
     "#女装分享",
     "#显瘦穿搭",
     "#高性价比好物",
+)
+# 无季节信号时的补充池（季节中性，不给商品安季节）
+SEASON_NEUTRAL_GENERIC_POOL: Tuple[str, ...] = (
+    "#女装分享",
+    "#显瘦穿搭",
+    "#高性价比好物",
+)
+# 弱词全集：品牌锚点置换时优先砍掉的"末尾弱词"候选
+GENERIC_TOPIC_POOL: Tuple[str, ...] = (
+    WINTER_GENERIC_POOL + SEASON_NEUTRAL_GENERIC_POOL + NEUTRAL_TOPIC_POOL
 )
 
 # 品类关键词（用于识别商品属于哪一类，顺序即优先级）
@@ -548,15 +594,57 @@ def detect_attribute_topics(*texts: str) -> List[str]:
     return out
 
 
-def _verified_attribute_topics(product_hint: str, body: str) -> List[str]:
-    """细分词只信**商品标题/已核实属性**；仅当未提供标题时才退回正文。
+def strip_comparison_clauses(text: str) -> str:
+    """剔除**比较句片段**（"比鹅绒服还暖" / "像雪地靴一样"）。
 
-    正文文案可能包含对比句（"比鹅绒服还暖"）或他人引用，不足以作为
-    商品材质证据，故优先级严格低于 product_hint。
+    被比较的词描述的是"别的东西"，不是本品属性；据此补细分话题即属性误述。
+    做法：以比较标记为界，砍掉标记之后直到下一个标点的片段。
     """
-    if str(product_hint or "").strip():
-        return detect_attribute_topics(product_hint)
-    return detect_attribute_topics(body)
+    s = str(text or "")
+    if not s:
+        return s
+    for pattern in COMPARISON_PATTERNS:
+        s = re.sub(pattern, " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _verified_attribute_topics(product_hint: str) -> List[str]:
+    """细分词只信**已核实商品标题/属性**；`product_hint` 缺失时不猜。
+
+    V4.2 P1-B：此前 product_hint 为空会退回正文取证，导致"鸭绒外套比鹅绒服还暖"
+    被误补 `#鹅绒服`。正文含对比/引用语境，不足以作为本品材质证据，故一律不采信。
+    """
+    hint = str(product_hint or "").strip()
+    if not hint:
+        return []
+    # 即便提供了标题，也先剔除其中的比较句片段，避免"XX比鹅绒服还暖"式标题误判
+    return detect_attribute_topics(strip_comparison_clauses(hint))
+
+
+def _verified_season_topics(product_hint: str, category: str = "") -> List[str]:
+    """季节细分词只信已核实商品标题（缺 product_hint 时不补，杜绝夏季连衣裙配冬季外套）。
+
+    `#冬季外套` / `#夏季穿搭` 属**外套/服装**季节词：鞋靴类（`category == "shoe"`）
+    一律不补，避免给雪地靴安上"外套"属性。
+    """
+    if category == "shoe":
+        return []
+    hint = strip_comparison_clauses(str(product_hint or ""))
+    if not hint:
+        return []
+    out: List[str] = []
+    for kws, topic in SEASON_TOPIC_RULES:
+        if any(kw in hint for kw in kws) and topic not in out:
+            out.append(topic)
+    return out
+
+
+def _has_winter_signal(product_hint: str) -> bool:
+    """已核实标题是否含秋冬信号（决定能否补官方秋冬热榜词 / 秋冬通用词）。"""
+    hint = strip_comparison_clauses(str(product_hint or ""))
+    if not hint:
+        return False
+    return any(kw in hint for kw in WINTER_SIGNAL_KEYWORDS)
 
 
 def _brand_topic_present(topics: Sequence[str]) -> bool:
@@ -599,16 +687,21 @@ def normalize_publish_topics(
 ) -> Dict[str, Any]:
     """规范化发布正文的 `#话题`：去重 + 过滤跑偏 + 核心词兜底 + 数量收敛到 4~5。
 
-    兜底口径（V4.2 修正）：
+    兜底口径（V4.2 P1-B 收口）：
       · `#唐小木` 品牌锚点恒保留（满额时置换末尾弱词，总数仍维持 4~5）；
-      · 细分词（`#鹅绒服` / `#雪地靴`）**只**在已核实属性命中时添加；
-      · 其余只补通用品类词，杜绝商品属性误述。
+      · 细分词（`#鹅绒服` / `#雪地靴`）**只**在 `product_hint`（已核实商品标题/
+        属性）命中时添加；`product_hint` 缺失时一律不猜，正文比较句不算证据；
+      · 季节词（`#冬季外套` / `#夏季穿搭` / 官方秋冬热榜词）同样只信
+        `product_hint` 里的季节信号，鞋靴类不补"外套"季节词；
+      · 品类兜底只补**季节中性**通用词；`product_hint` 缺失时进一步收敛为
+        中性品牌/穿搭词（`#唐小木` + `#日常穿搭` / `#穿搭分享`）。
 
-    返回 {"text", "topics", "dropped", "added", "category"}，`text` 为已重排话题
-    （主体文案在前，话题按顺序追加）的可直接粘贴正文。
+    返回 {"text", "topics", "dropped", "added", "category", "product_hint_used"}，
+    `text` 为已重排话题（主体文案在前，话题按顺序追加）的可直接粘贴正文。
     """
     raw = extract_topics(text)
     body = strip_topics(text)
+    hint = str(product_hint or "").strip()
 
     kept: List[str] = []
     seen = set()
@@ -626,15 +719,30 @@ def normalize_publish_topics(
     kept, off_topic = filter_off_topic(kept)
     dropped.extend(off_topic)
 
-    category = detect_product_category(product_hint, body, " ".join(raw))
+    category = detect_product_category(hint) if hint else detect_product_category(body, " ".join(raw))
     limit = max(1, int(max_count))
     floor = max(1, int(min_count))
+    winter_ok = _has_winter_signal(hint)
 
-    # 兜底池：品牌锚点 → 已核实属性细分词 → 通用品类词
+    # 兜底池：品牌锚点 → 已核实属性细分词 → 已核实季节词 → 通用品类词
     fallbacks: List[str] = [BRAND_ANCHOR_TOPIC]
-    fallbacks.extend(_verified_attribute_topics(product_hint, body))
-    if category:
+    fallbacks.extend(_verified_attribute_topics(hint))
+    fallbacks.extend(_verified_season_topics(hint, category))
+    if winter_ok:
+        fallbacks.append(OFFICIAL_WINTER_HOT_TOPIC)
+    # 品类词只在有已核实标题时使用；hint 缺失时连品类都不猜（正文里的
+    # "鸭绒外套"/"连衣裙"可能只是举例或对比，不足以确定本品品类）
+    if hint and category:
         fallbacks.extend(CATEGORY_FALLBACK_TOPICS.get(category, ()))
+
+    # product_hint 缺失：禁止猜材质/鞋型/季节，只允许中性品牌 + 穿搭词；
+    # 有标题但无秋冬信号时也不补 `#秋冬穿搭` / 官方秋冬热榜词（不给商品安季节）。
+    if not hint:
+        fill_pool: Tuple[str, ...] = NEUTRAL_TOPIC_POOL
+    elif winter_ok:
+        fill_pool = WINTER_GENERIC_POOL
+    else:
+        fill_pool = SEASON_NEUTRAL_GENERIC_POOL
 
     added: List[str] = []
     for fb in fallbacks:
@@ -649,7 +757,7 @@ def normalize_publish_topics(
     if len(kept) > limit:
         kept = kept[:limit]
 
-    for pool in (fallbacks, GENERIC_TOPIC_POOL):
+    for pool in (fallbacks, fill_pool):
         for fb in pool:
             if len(kept) >= floor or len(kept) >= limit:
                 break
@@ -673,6 +781,7 @@ def normalize_publish_topics(
         "dropped": dropped,
         "added": added,
         "category": category,
+        "product_hint_used": hint,
     }
 
 
@@ -1612,6 +1721,10 @@ class DouyinScheduledPublisher:
         """读取当前 EditText 正文，校验 #话题 数量达标且合规零违规，返回明细供 CLI 直出。
 
         V4.2：同时给出 `normalized` 建议（去重 + 过滤跑偏 + 核心词兜底），供人工/后续步骤复用。
+
+        V4.2 P1-B：`product_hint` 必须由调用方显式传入已核实商品标题——它是话题
+        兜底唯一可信的材质/季节证据来源。缺失时 `normalized` 只补中性品牌/穿搭词，
+        绝不从正文比较句猜材质或盲补季节。
         """
         body = self.read_edittext_text()
         report = verify_publish_copy_text(body, min_hashtags=min_hashtags)
@@ -2136,6 +2249,7 @@ class DouyinScheduledPublisher:
         tag: str = "video",
         sku_id: str = "",
         short_title: str = "",
+        product_title: str = "",
         publish_mode: str = "immediate",
         schedule_time: str = "",
         hashtag_count: int = 4,
@@ -2151,9 +2265,15 @@ class DouyinScheduledPublisher:
 
         支持本地 0 秒限额预检、`navigate_to_publish_page` → `apply_custom_cover_from_album` →
         `open_product_tag_and_check_quota` 全链路拟人串联，并在 `finally` 中自动关闭 `uiautomator2`。
+
+        `product_title`（V4.2 P1-B）：已核实商品标题。优先用入参；未传时自动采用
+        选品车 `SKU_MATCHED` 命中的真实卡片标题。它是话题兜底唯一可信的材质/季节
+        证据来源——缺失时只补中性品牌/穿搭词，绝不从正文比较句猜材质。
         """
         states: List[Dict[str, Any]] = []
         step_timings_ms: Dict[str, int] = {}
+        # 已核实商品标题（供话题兜底取证）；运行中可能被 SKU_MATCHED 补全
+        verified_product_title = str(product_title or "").strip()
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
@@ -2284,6 +2404,10 @@ class DouyinScheduledPublisher:
                         candidates=[{"title": m["title"], "bounds": m["bounds"]} for m in in_stock],
                     )
                 record("SKU_MATCHED", title=in_stock[0]["title"], bounds=in_stock[0]["bounds"])
+                # V4.2 P1-B：选品车命中的真实卡片标题即"已核实商品标题"，
+                # 优先作为话题兜底的取证依据（无入参 product_title 时）。
+                if not verified_product_title:
+                    verified_product_title = str(in_stock[0].get("title") or "").strip()
                 if auto_navigate and in_stock[0].get("checkbox_xy"):
                     cxy = in_stock[0]["checkbox_xy"]
                     self.tap(cxy[0], cxy[1], wait=0.0)
@@ -2313,7 +2437,10 @@ class DouyinScheduledPublisher:
                     record("HASHTAGS_APPENDED", **tag_append)
 
             t_step = time.monotonic()
-            copy_report = self.verify_publish_copy_on_screen(min_hashtags=hashtag_count)
+            # V4.2 P1-B：显式透传已核实商品标题（入参 product_title 或选品车 SKU_MATCHED
+            # 命中的真实卡片标题）——缺失时话题兜底只补中性词，绝不从正文比较句猜材质/季节。
+            copy_report = self.verify_publish_copy_on_screen(
+                min_hashtags=hashtag_count, product_hint=verified_product_title)
             step_timings_ms["verify_copy"] = int((time.monotonic() - t_step) * 1000)
             if copy_report.get("screen_text_found") and not copy_report.get("passed"):
                 return fail_closed(
@@ -2322,7 +2449,9 @@ class DouyinScheduledPublisher:
                     batch_id=batch_id,
                     problems=copy_report.get("problems", []),
                 )
-            record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"), passed=copy_report.get("passed"))
+            record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"),
+                   passed=copy_report.get("passed"),
+                   product_hint=verified_product_title)
 
             if publish_mode in ("today", "tomorrow"):
                 t_step = time.monotonic()
@@ -2418,6 +2547,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="手机控制后端：auto=u2 优先自动降级 adb（默认），u2=强制 uiautomator2，adb=纯 adb",
     )
     p.add_argument("--short-title", type=str, default="", help="set-short-title / publish-assist 直填的短标题")
+    p.add_argument(
+        "--product-title",
+        type=str,
+        default="",
+        help="verify-copy / publish-assist 的已核实商品标题（话题兜底唯一可信的材质/季节证据来源；"
+             "缺失时只补中性品牌/穿搭词，绝不从正文比较句猜材质或盲补季节）",
+    )
     p.add_argument("--min-hashtags", type=int, default=4, help="verify-copy 要求的 #话题 最低数量")
     p.add_argument(
         "--publish-mode",
@@ -2567,7 +2703,9 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
         return 0 if res.get("accepted") else 1
 
     if args.action == "verify-copy":
-        report = pub.verify_publish_copy_on_screen(min_hashtags=args.min_hashtags)
+        # V4.2 P1-B：显式透传已核实商品标题；缺失时话题兜底只补中性词
+        report = pub.verify_publish_copy_on_screen(
+            min_hashtags=args.min_hashtags, product_hint=args.product_title)
         print(
             json.dumps(
                 {"status": "OK" if report.get("passed") else "FAILED", **report},
@@ -2584,6 +2722,7 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             tag=args.tag,
             sku_id=args.sku_id,
             short_title=args.short_title,
+            product_title=args.product_title,
             publish_mode=args.publish_mode,
             schedule_time=args.schedule_time,
             hashtag_count=args.hashtag_count,

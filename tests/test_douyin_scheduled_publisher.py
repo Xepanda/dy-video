@@ -749,12 +749,19 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         pub.open_product_tag_and_check_quota = lambda **kw: {"quota_ok": True, "steps": ["TAP_ADD_TAG"]}
         pub.set_short_title = lambda t: {"accepted": True, "short_title": t, "violations": []}
         pub.append_hashtag_chips = lambda count=4: {"added_hashtags": ["#a", "#b", "#c", "#d"], "count": 4}
-        pub.verify_publish_copy_on_screen = lambda min_hashtags=4: {
-            "passed": True,
-            "hashtag_count": 4,
-            "screen_text_found": True,
-            "problems": [],
-        }
+        captured_hint = {}
+
+        def fake_verify(min_hashtags=4, product_hint=""):
+            captured_hint["min_hashtags"] = min_hashtags
+            captured_hint["product_hint"] = product_hint
+            return {
+                "passed": True,
+                "hashtag_count": 4,
+                "screen_text_found": True,
+                "problems": [],
+            }
+
+        pub.verify_publish_copy_on_screen = fake_verify
         pub.screencap = lambda name: Path(self.tmp.name) / "ready.png"
 
         xml_seq = iter(
@@ -786,6 +793,12 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         self.assertIn("sku_match", res["step_timings_ms"])
         self.assertTrue(any(s["state"] == "SKU_TAB_SWITCHED" for s in res["states"]))
         self.assertTrue(any(s["state"] == "SKU_MATCHED" for s in res["states"]))
+        # P1-B：入口必须把已核实商品标题（选品车命中卡片标题）透传给话题兜底
+        self.assertEqual(
+            captured_hint["product_hint"],
+            "CONCISETXM【唐小木】立领腰带中长大衣 DY26651",
+            f"publish_assist 必须透传已核实商品标题: {captured_hint}",
+        )
         pub._backend.close.assert_called_once()
 
 
@@ -879,9 +892,10 @@ class TestV42TopicNormalization(unittest.TestCase):
         self.assertNotIn("#鹅绒服", res["topics"],
                          f"正文对比句不得触发细分词: {res['topics']}")
         self.assertIn("#羽绒服穿搭", res["topics"])
-        # 无 product_hint 时才退回正文取证（保持可用的兜底能力）
+        # P1-B：无 product_hint 时**不再**退回正文取证（正文不足以证明本品材质）
         res2 = dsp.normalize_publish_topics("鹅绒服很暖", product_hint="")
-        self.assertIn("#鹅绒服", res2["topics"])
+        self.assertNotIn("#鹅绒服", res2["topics"],
+                         f"product_hint 缺失时禁止从正文猜材质: {res2['topics']}")
 
     def test_five_topics_keeps_brand_anchor(self):
         """已有 5 个有效话题但缺品牌词时，必须置换末尾弱词保留 #唐小木。"""
@@ -903,6 +917,112 @@ class TestV42TopicNormalization(unittest.TestCase):
         topics = res["topics"]
         self.assertEqual(topics.count("#唐小木"), 1, f"品牌词不得重复: {topics}")
         self.assertTrue(4 <= len(topics) <= 5, f"话题数应 4~5: {topics}")
+
+    # ---- P1-B：无 product_hint 时禁止猜材质/季节；入口必须透传 product_hint ----
+
+    def test_no_product_hint_never_guesses_goose_down_from_body(self):
+        """P1-B 回归：无 product_hint 时"鸭绒外套比鹅绒服还暖"不得补 #鹅绒服。"""
+        res = dsp.normalize_publish_topics("鸭绒外套比鹅绒服还暖", product_hint="")
+        topics = res["topics"]
+        self.assertNotIn("#鹅绒服", topics,
+                         f"无 product_hint 时禁止从正文比较句猜材质: {topics}")
+        self.assertNotIn("#雪地靴", topics, f"不得猜鞋型: {topics}")
+        # 只允许品牌 + 中性穿搭词
+        self.assertIn("#唐小木", topics, f"品牌锚点必须保留: {topics}")
+        for t in topics:
+            self.assertIn(
+                t,
+                {"#唐小木"} | set(dsp.NEUTRAL_TOPIC_POOL),
+                f"无 product_hint 时只允许中性品牌/穿搭词: {topics}",
+            )
+        self.assertEqual(res["product_hint_used"], "")
+
+    def test_no_product_hint_never_guesses_winter_coat_for_summer_dress(self):
+        """P1-B 回归：无 product_hint 时"夏季连衣裙"不得补 #冬季外套。"""
+        res = dsp.normalize_publish_topics("夏季连衣裙清爽显瘦", product_hint="")
+        topics = res["topics"]
+        self.assertNotIn("#冬季外套", topics,
+                         f"无 product_hint 时禁止盲补季节外套词: {topics}")
+        self.assertNotIn("#夏季穿搭", topics, f"无 product_hint 时同样不猜季节: {topics}")
+        self.assertNotIn("#秋冬女生的年度风格穿搭", topics,
+                         f"官方秋冬热榜词同样不得盲补: {topics}")
+        self.assertNotIn("#秋冬穿搭", topics, f"通用池里的季节词也不得盲补: {topics}")
+        for t in topics:
+            self.assertIn(
+                t,
+                {"#唐小木"} | set(dsp.NEUTRAL_TOPIC_POOL),
+                f"无 product_hint 时只允许中性品牌/穿搭词: {topics}",
+            )
+
+    def test_no_product_hint_keeps_existing_topics_untouched(self):
+        """无 product_hint 时正文已有的话题照常保留，只是不再新增任何属性/季节词。"""
+        res = dsp.normalize_publish_topics("鸭绒外套比鹅绒服还暖 #鸭绒外套", product_hint="")
+        self.assertIn("#鸭绒外套", res["topics"], f"原有话题不得被删: {res['topics']}")
+        self.assertNotIn("#鹅绒服", res["topics"])
+
+    def test_verified_hint_still_enables_attribute_and_season(self):
+        """有已核实标题时，材质/季节细分词照常生效（收口不得误伤正常链路）。"""
+        res = dsp.normalize_publish_topics("鹅绒服很暖", product_hint="唐小木 鹅绒服")
+        self.assertIn("#鹅绒服", res["topics"], f"已核实标题应命中材质细分词: {res['topics']}")
+        self.assertEqual(res["product_hint_used"], "唐小木 鹅绒服")
+
+    def test_summer_hint_gets_summer_not_winter(self):
+        """已核实标题为夏季商品时不得补冬季词。"""
+        res = dsp.normalize_publish_topics("清爽显瘦", product_hint="唐小木 夏季连衣裙")
+        topics = res["topics"]
+        self.assertNotIn("#冬季外套", topics, f"夏季商品不得补 #冬季外套: {topics}")
+        self.assertNotIn("#秋冬女生的年度风格穿搭", topics)
+        self.assertNotIn("#秋冬穿搭", topics, f"无秋冬信号不得补秋冬通用词: {topics}")
+
+    def test_shoe_category_never_gets_coat_season_topic(self):
+        """鞋靴类不得补 `#冬季外套`（外套属性误述）。"""
+        res = dsp.normalize_publish_topics("很暖", product_hint="唐小木 加绒雪地靴")
+        self.assertNotIn("#冬季外套", res["topics"], f"鞋靴不得补外套季节词: {res['topics']}")
+        self.assertIn("#雪地靴", res["topics"], f"已核实雪地靴应命中细分词: {res['topics']}")
+
+    def test_comparison_clause_stripped_even_from_verified_title(self):
+        """标题本身含比较句时，被比较词不得被当成本品属性。"""
+        res = dsp.normalize_publish_topics(
+            "很暖", product_hint="唐小木 鸭绒外套 比鹅绒服还暖")
+        self.assertNotIn("#鹅绒服", res["topics"],
+                         f"标题里的比较句不得触发细分词: {res['topics']}")
+
+    def test_verify_copy_entry_passes_product_hint_through(self):
+        """P1-B：verify-copy 入口必须把 product_hint 透传给 normalize_publish_topics。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
+        pub.read_edittext_text = lambda: "鸭绒外套比鹅绒服还暖"
+        rep = pub.verify_publish_copy_on_screen(min_hashtags=4, product_hint="唐小木 鸭绒外套")
+        self.assertEqual(rep["normalized"]["product_hint_used"], "唐小木 鸭绒外套")
+        self.assertNotIn("#鹅绒服", rep["normalized"]["topics"])
+        # 不传 product_hint 时不得猜材质
+        rep_no_hint = pub.verify_publish_copy_on_screen(min_hashtags=4)
+        self.assertEqual(rep_no_hint["normalized"]["product_hint_used"], "")
+        self.assertNotIn("#鹅绒服", rep_no_hint["normalized"]["topics"])
+
+    def test_cli_verify_copy_forwards_product_title(self):
+        """P1-B：CLI --product-title 必须透传到 verify_publish_copy_on_screen。"""
+        captured = {}
+
+        class _FakePub:
+            def verify_publish_copy_on_screen(self, min_hashtags=4, product_hint=""):
+                captured["min_hashtags"] = min_hashtags
+                captured["product_hint"] = product_hint
+                return {"passed": True, "hashtag_count": 4}
+
+            def close(self):
+                captured["closed"] = True
+
+        args = dsp.build_arg_parser().parse_args(
+            ["--action", "verify-copy", "--min-hashtags", "4",
+             "--product-title", "唐小木 鹅绒服"])
+        with mock.patch.object(dsp, "resolve_default_wireless_serial", return_value="mock"), \
+                mock.patch.object(dsp, "resolve_adb_binary", return_value="adb"), \
+                mock.patch.object(dsp, "DouyinScheduledPublisher", return_value=_FakePub()):
+            rc = dsp.main(["--action", "verify-copy", "--min-hashtags", "4",
+                           "--product-title", "唐小木 鹅绒服"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["product_hint"], "唐小木 鹅绒服",
+                         f"CLI 必须透传 --product-title: {captured}")
 
 
 if __name__ == "__main__":
