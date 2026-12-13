@@ -292,13 +292,26 @@ class TestV4FastPhoneControl(unittest.TestCase):
             return subprocess.CompletedProcess(["adb"], 0, "", "")
 
         pub.adb = fake_adb
-        result = pub.input_chinese_text("立领腰带中长大衣")
+        with mock.patch("time.sleep") as mock_sleep:
+            result = pub.input_chinese_text("立领腰带中长大衣")
         self.assertEqual(result["input_method"], "adbkeyboard_b64")
+        self.assertTrue(result["slow_type"])
+        self.assertGreaterEqual(result["chunks_count"], 4)
         self.assertIn(["shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"], calls)
         b64_calls = [c for c in calls if "ADB_INPUT_B64" in c]
-        self.assertEqual(len(b64_calls), 1)
-        self.assertIn("立领腰带中长大衣", base64.b64decode(b64_calls[0][-1]).decode("utf-8"))
+        self.assertEqual(len(b64_calls), result["chunks_count"])
+        reconstructed = "".join(base64.b64decode(c[-1]).decode("utf-8") for c in b64_calls)
+        self.assertEqual(reconstructed, "立领腰带中长大衣")
+        self.assertEqual(mock_sleep.call_count, result["chunks_count"] - 1)
         self.assertEqual(calls[-1], ["shell", "ime", "set", "com.sohu.inputmethod.sogou/.SogouIME"])
+
+        # slow_type=False 保留单次整段发送能力
+        calls.clear()
+        result_fast = pub.input_chinese_text("立领腰带中长大衣", slow_type=False)
+        self.assertFalse(result_fast["slow_type"])
+        self.assertEqual(result_fast["chunks_count"], 1)
+        self.assertEqual(len([c for c in calls if "ADB_INPUT_B64" in c]), 1)
+
         with self.assertRaises(ValueError):
             pub.input_chinese_text("   ")
 
@@ -422,6 +435,49 @@ class TestV4FastPhoneControl(unittest.TestCase):
             self.assertTrue(backend.ensure())
             self.assertEqual(os.environ["PATH"], existing)
             self.assertEqual(os.environ["PATH"].count(str(adb_exe.parent)), 1)
+
+    def test_tap_and_swipe_apply_human_coordinate_jitter(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._use_u2 = lambda: False
+        calls = []
+        pub.adb = lambda *args, **kwargs: calls.append(list(args)) or subprocess.CompletedProcess(["adb"], 0, "", "")
+        with mock.patch("time.sleep"):
+            for _ in range(5):
+                pub.tap(500, 800, wait=0.1)
+                pub.swipe(500, 1800, 500, 1200, duration_ms=350, wait=0.1)
+        tap_calls = [c for c in calls if c[:3] == ["shell", "input", "tap"]]
+        swipe_calls = [c for c in calls if c[:3] == ["shell", "input", "swipe"]]
+        self.assertEqual(len(tap_calls), 5)
+        for c in tap_calls:
+            tx, ty = int(c[3]), int(c[4])
+            self.assertTrue(4 <= abs(tx - 500) <= 7)
+            self.assertTrue(4 <= abs(ty - 800) <= 7)
+        self.assertEqual(len(swipe_calls), 5)
+        for c in swipe_calls:
+            sx1, sy1, sx2, sy2, dur = int(c[3]), int(c[4]), int(c[5]), int(c[6]), int(c[7])
+            self.assertTrue(4 <= abs(sx1 - 500) <= 7)
+            self.assertTrue(4 <= abs(sy1 - 1800) <= 7)
+            self.assertTrue(4 <= abs(sx2 - 500) <= 7)
+            self.assertTrue(4 <= abs(sy2 - 1200) <= 7)
+            self.assertTrue(80 <= dur <= 450)
+
+    def test_backend_close_stops_uiautomator_and_ignores_errors(self):
+        dev = mock.Mock()
+        fake_u2 = mock.Mock()
+        fake_u2.connect.return_value = dev
+        backend = dsp.FastPhoneBackend("adb", "mock", requested="u2")
+        with mock.patch.dict(sys.modules, {"uiautomator2": fake_u2}):
+            self.assertTrue(backend.ensure())
+        backend.close()
+        dev.stop_uiautomator.assert_called_once()
+        # 再次 close 不应重复调用或抛错
+        backend.close()
+        dev.stop_uiautomator.assert_called_once()
+
+        dev2 = mock.Mock()
+        dev2.stop_uiautomator.side_effect = RuntimeError("device offline")
+        backend._device = dev2
+        backend.close()
 
 
 if __name__ == "__main__":

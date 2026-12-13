@@ -37,6 +37,7 @@ import contextlib
 import datetime as _dt
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -784,6 +785,16 @@ class FastPhoneBackend:
             raise RuntimeError("uiautomator2 后端未连接")
         return self._device
 
+    def close(self) -> None:
+        """释放 uiautomator2 长连接并停止手机端 uiautomator 服务，避免日常使用抖音时后台常驻。"""
+        dev = self._device
+        self._device = None
+        if dev is not None:
+            try:
+                dev.stop_uiautomator()
+            except Exception:
+                pass
+
 
 # ── ADB 实机控制器 ─────────────────────────────────────────────────────────────
 class DouyinScheduledPublisher:
@@ -818,6 +829,10 @@ class DouyinScheduledPublisher:
         self.backend = self._backend.active
         return self._backend.is_u2
 
+    def close(self) -> None:
+        """关闭手机控制后端并停止 uiautomator2 端侧服务。"""
+        self._backend.close()
+
     def adb(
         self,
         *args: str,
@@ -847,23 +862,48 @@ class DouyinScheduledPublisher:
         local.parent.mkdir(parents=True, exist_ok=True)
         return local
 
-    def tap(self, x: int, y: int, wait: float = 1.5) -> None:
-        if self._use_u2():
-            self._backend.device().click(int(x), int(y))
-        else:
-            self.adb("shell", "input", "tap", str(x), str(y))
-        if wait > 0:
-            time.sleep(wait)
+    @staticmethod
+    def _jitter_xy(x: int, y: int, *, min_px: int = 4, max_px: int = 7) -> Tuple[int, int]:
+        """为触控坐标注入 ±4..7px 随机微抖动，避免每次命中绝对相同像素点。"""
+        dx = random.choice((-1, 1)) * random.randint(min_px, max_px)
+        dy = random.choice((-1, 1)) * random.randint(min_px, max_px)
+        return max(0, int(x) + dx), max(0, int(y) + dy)
 
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350, wait: float = 0.8) -> None:
+    def tap(self, x: int, y: int, wait: float = 1.5, *, jitter: bool = True) -> None:
+        tx, ty = self._jitter_xy(x, y) if jitter else (int(x), int(y))
+        if self._use_u2():
+            self._backend.device().click(tx, ty)
+        else:
+            self.adb("shell", "input", "tap", str(tx), str(ty))
+        if wait > 0:
+            time.sleep(wait + (random.uniform(0.02, 0.16) if jitter else 0.0))
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 350,
+        wait: float = 0.8,
+        *,
+        jitter: bool = True,
+    ) -> None:
+        if jitter:
+            sx1, sy1 = self._jitter_xy(x1, y1)
+            sx2, sy2 = self._jitter_xy(x2, y2)
+            actual_ms = max(80, int(duration_ms * random.uniform(0.92, 1.14)))
+        else:
+            sx1, sy1, sx2, sy2 = int(x1), int(y1), int(x2), int(y2)
+            actual_ms = int(duration_ms)
         if self._use_u2():
             self._backend.device().swipe(
-                int(x1), int(y1), int(x2), int(y2), duration=max(0.05, duration_ms / 1000.0)
+                sx1, sy1, sx2, sy2, duration=max(0.05, actual_ms / 1000.0)
             )
         else:
-            self.adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration_ms))
+            self.adb("shell", "input", "swipe", str(sx1), str(sy1), str(sx2), str(sy2), str(actual_ms))
         if wait > 0:
-            time.sleep(wait)
+            time.sleep(wait + (random.uniform(0.02, 0.14) if jitter else 0.0))
 
     def keyevent(self, keycode: int, wait: float = 0.4) -> None:
         if self._use_u2():
@@ -924,16 +964,54 @@ class DouyinScheduledPublisher:
             return ""
         return (out if isinstance(out, str) else out.decode("utf-8", errors="replace")).strip()
 
-    def input_chinese_text(self, text: str, *, clear_first: bool = False) -> Dict[str, Any]:
-        """中文直输：优先 u2 `send_keys`，否则经 ADBKeyboard 广播注入，完成后恢复原默认输入法。"""
+    @staticmethod
+    def _split_text_chunks(text: str, *, chunk_min: int = 1, chunk_max: int = 2) -> List[str]:
+        cmin = max(1, int(chunk_min))
+        cmax = max(cmin, int(chunk_max))
+        chunks: List[str] = []
+        idx = 0
+        while idx < len(text):
+            step = random.randint(cmin, cmax)
+            chunks.append(text[idx : idx + step])
+            idx += step
+        return chunks
+
+    def input_chinese_text(
+        self,
+        text: str,
+        *,
+        clear_first: bool = False,
+        slow_type: bool = True,
+        chunk_min: int = 1,
+        chunk_max: int = 2,
+        delay_min: float = 0.18,
+        delay_max: float = 0.42,
+    ) -> Dict[str, Any]:
+        """中文拟人慢速输入：默认逐块（1-2字）慢速注入，杜绝 0ms 瞬时整段灌入触发风控。"""
         payload = str(text or "")
         if not payload.strip():
             raise ValueError("待输入文本不能为空")
+        chunks = (
+            self._split_text_chunks(payload, chunk_min=chunk_min, chunk_max=chunk_max)
+            if slow_type
+            else [payload]
+        )
+        dmin = max(0.0, float(delay_min))
+        dmax = max(dmin, float(delay_max))
+
         if self._use_u2():
             device = self._backend.device()
             try:
-                device.send_keys(payload, clear=bool(clear_first))
-                return {"input_method": "u2_send_keys", "text": payload}
+                for idx, chunk in enumerate(chunks):
+                    device.send_keys(chunk, clear=bool(clear_first and idx == 0))
+                    if slow_type and idx < len(chunks) - 1:
+                        time.sleep(random.uniform(dmin, dmax))
+                return {
+                    "input_method": "u2_send_keys",
+                    "text": payload,
+                    "slow_type": bool(slow_type),
+                    "chunks_count": len(chunks),
+                }
             except Exception:
                 pass
         original_ime = self._current_ime_id()
@@ -941,15 +1019,26 @@ class DouyinScheduledPublisher:
         try:
             if clear_first:
                 self.adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT")
-            encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-            self.adb(
-                "shell", "am", "broadcast", "-a", ADB_INPUT_B64_ACTION,
-                "--es", "msg", encoded,
-            )
+                if slow_type:
+                    time.sleep(random.uniform(0.12, 0.25))
+            for idx, chunk in enumerate(chunks):
+                encoded = base64.b64encode(chunk.encode("utf-8")).decode("ascii")
+                self.adb(
+                    "shell", "am", "broadcast", "-a", ADB_INPUT_B64_ACTION,
+                    "--es", "msg", encoded,
+                )
+                if slow_type and idx < len(chunks) - 1:
+                    time.sleep(random.uniform(dmin, dmax))
         finally:
             if original_ime:
                 self.adb("shell", "ime", "set", original_ime, check=False)
-        return {"input_method": "adbkeyboard_b64", "text": payload, "restored_ime": original_ime}
+        return {
+            "input_method": "adbkeyboard_b64",
+            "text": payload,
+            "slow_type": bool(slow_type),
+            "chunks_count": len(chunks),
+            "restored_ime": original_ime,
+        }
 
     def check_quota_limit_on_screen(self, dump_name: str = "_quota_check.xml") -> Optional[str]:
         """核查当前屏幕是否弹出抖音每日购物车视频硬限额弹窗（XML 与 OCR 均不可读时 Fail-Closed 抛错）。"""
@@ -1618,6 +1707,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         debug_dir=args.debug_dir,
         backend=args.backend,
     )
+    try:
+        return _dispatch_device_action(pub, args)
+    finally:
+        pub.close()
+
+
+def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namespace) -> int:
 
     if args.action == "launch":
         pub.launch_cloned_douyin()
