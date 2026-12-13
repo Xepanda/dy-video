@@ -313,6 +313,10 @@ def stage_deliver(run_arg: str) -> Dict[str, Any]:
                         for auto_key in ("reference_images", "item_images"):
                             if auto_key not in lp and auto_key in sp_prod:
                                 lp[auto_key] = sp_prod[auto_key]
+                            elif not lp.get(auto_key) and sp_prod.get(auto_key):
+                                lp[auto_key] = sp_prod[auto_key]
+                        if not lp.get("selling_points") and sp_prod.get("selling_points"):
+                            lp["selling_points"] = sp_prod["selling_points"]
                 live_fp = fp_fn(live_spec, manifest)
                 if live_fp != expected_fp:
                     rejections.append("活任务配置已被外部修改导致指纹不匹配，严禁跨配置交付")
