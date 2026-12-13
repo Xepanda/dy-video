@@ -658,3 +658,24 @@ def test_shared_band_measure_rejects_unnormalized_fft_magnitude():
     short = measure_band_levels_dbfs(pcm[:256], sr=P1A_SR)
     assert short["low_band_db"] is None and short["low_mid_ratio_db"] is None
     assert short["frame_count"] == 0
+
+
+def test_band_measure_frame_count_boundary():
+    """PR #24 P2：分帧终点 `x.size - n_fft + 1`，边界采样点数不得漏掉最后一帧。
+
+    n_fft=1024 / hop=512：1024 采样点 → 1 帧（修复前 0 帧），
+    1536 采样点 → 2 帧（修复前 1 帧）；不足一帧仍为 0 帧。
+    """
+    from src.tools.cut_style_rules import measure_band_levels_dbfs
+
+    pcm = _p1a_pcm()
+    assert measure_band_levels_dbfs(pcm[:1024], sr=P1A_SR)["frame_count"] == 1, \
+        "恰好 1024 采样点应得到 1 个完整帧"
+    assert measure_band_levels_dbfs(pcm[:1536], sr=P1A_SR)["frame_count"] == 2, \
+        "1536 采样点应得到 2 个完整帧（1024 + 1 个 hop 帧）"
+    assert measure_band_levels_dbfs(pcm[:2048], sr=P1A_SR)["frame_count"] == 3
+    assert measure_band_levels_dbfs(pcm[:1023], sr=P1A_SR)["frame_count"] == 0, \
+        "不足一帧仍应保守返回 0 帧"
+    # 恰好一帧时仍能给出有效电平（不得因漏帧退化为 None）
+    one = measure_band_levels_dbfs(pcm[:1024], sr=P1A_SR)
+    assert one["low_band_db"] is not None and one["mid_band_db"] is not None

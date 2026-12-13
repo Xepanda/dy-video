@@ -987,6 +987,46 @@ class TestV42TopicNormalization(unittest.TestCase):
         self.assertNotIn("#鹅绒服", res["topics"],
                          f"标题里的比较句不得触发细分词: {res['topics']}")
 
+    # ---- PR #24 P1：非外套冬季品不得补 `#冬季外套` ----
+
+    def test_non_coat_winter_items_never_get_winter_coat_topic(self):
+        """「冬季加绒裤」「加厚毛衣」等非外套冬季品只补中性 `#冬季穿搭`。"""
+        for hint in ("唐小木 冬季加绒裤", "唐小木 加厚毛衣", "唐小木 冬季针织半身裙"):
+            res = dsp.normalize_publish_topics("保暖显瘦", product_hint=hint)
+            topics = res["topics"]
+            self.assertNotIn(
+                "#冬季外套", topics,
+                f"{hint} 非外套冬季品不得补 #冬季外套: {topics}")
+            self.assertIn(
+                "#冬季穿搭", topics,
+                f"{hint} 应补中性冬季词 #冬季穿搭: {topics}")
+            self.assertTrue(4 <= len(topics) <= 5, f"话题数应 4~5: {topics}")
+
+    def test_coat_winter_items_still_get_winter_coat_topic(self):
+        """明确为外套/大衣/羽绒服/鹅绒服时仍补 `#冬季外套`（收口不得误伤）。"""
+        for hint in ("唐小木 冬季大衣", "唐小木 鸭绒外套", "唐小木 鹅绒服"):
+            res = dsp.normalize_publish_topics("保暖显瘦", product_hint=hint)
+            topics = res["topics"]
+            self.assertIn("#冬季外套", topics,
+                          f"{hint} 明确外套类应补 #冬季外套: {topics}")
+            self.assertNotIn("#冬季穿搭", topics,
+                             f"{hint} 外套类不再重复补中性词: {topics}")
+
+    def test_verified_season_topics_direct_unit(self):
+        """_verified_season_topics：季节信号与外套属性解耦。"""
+        self.assertEqual(
+            dsp._verified_season_topics("唐小木 冬季加绒裤"), ["#冬季穿搭"])
+        self.assertEqual(
+            dsp._verified_season_topics("唐小木 加厚毛衣"), ["#冬季穿搭"])
+        self.assertEqual(
+            dsp._verified_season_topics("唐小木 冬季大衣"), ["#冬季外套"])
+        # 鞋靴类仍一律不补
+        self.assertEqual(
+            dsp._verified_season_topics("唐小木 加绒雪地靴", "shoe"), [])
+        # 夏季不受影响
+        self.assertEqual(
+            dsp._verified_season_topics("唐小木 夏季连衣裙"), ["#夏季穿搭"])
+
     def test_verify_copy_entry_passes_product_hint_through(self):
         """P1-B：verify-copy 入口必须把 product_hint 透传给 normalize_publish_topics。"""
         pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")

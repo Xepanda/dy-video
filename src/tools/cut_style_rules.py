@@ -230,9 +230,11 @@ def measure_band_levels_dbfs(pcm: Any,
 
     win = _np.hanning(n_fft)
     win_energy = float((win ** 2).sum())
+    # 分帧终点必须是 `x.size - n_fft + 1`：range 上界为开区间，
+    # 旧写法 `x.size - n_fft` 会漏掉最后一帧（1024 采样点得 0 帧、1536 得 1 帧）。
     frames = [
         _np.abs(_fft.rfft(x[i:i + n_fft] * win))
-        for i in range(0, max(0, x.size - n_fft), hop)
+        for i in range(0, max(0, x.size - n_fft + 1), hop)
     ]
     if not frames:
         return {"low_band_db": None, "mid_band_db": None,

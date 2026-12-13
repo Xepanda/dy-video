@@ -489,6 +489,13 @@ SEASON_TOPIC_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (SUMMER_SIGNAL_KEYWORDS, "#夏季穿搭"),
 )
 
+# 外套类季节词：仅当已核实标题**明确**为外套/大衣/羽绒服/鹅绒服时才允许补
+# （PR #24 P1：「冬季加绒裤」「加厚毛衣」等非外套冬季品不得被补 `#冬季外套`）。
+COAT_SEASON_KEYWORDS: Tuple[str, ...] = ("外套", "大衣", "羽绒服", "鹅绒服")
+COAT_WINTER_TOPIC = "#冬季外套"
+# 非外套冬季品的**中性季节词**（只说季节，不给商品安"外套"属性）
+WINTER_NEUTRAL_TOPIC = "#冬季穿搭"
+
 # 官方热榜词（季节属性），仅在已核实标题命中秋冬信号时补
 OFFICIAL_WINTER_HOT_TOPIC = "#秋冬女生的年度风格穿搭"
 
@@ -624,8 +631,11 @@ def _verified_attribute_topics(product_hint: str) -> List[str]:
 def _verified_season_topics(product_hint: str, category: str = "") -> List[str]:
     """季节细分词只信已核实商品标题（缺 product_hint 时不补，杜绝夏季连衣裙配冬季外套）。
 
-    `#冬季外套` / `#夏季穿搭` 属**外套/服装**季节词：鞋靴类（`category == "shoe"`）
-    一律不补，避免给雪地靴安上"外套"属性。
+    鞋靴类（`category == "shoe"`）一律不补，避免给雪地靴安上"外套"属性。
+
+    PR #24 P1：冬季信号 ≠ 外套属性。「冬季加绒裤」「加厚毛衣」等非外套冬季品
+    只补中性季节词 `#冬季穿搭`；仅当标题**明确**为外套/大衣/羽绒服/鹅绒服时
+    才补 `#冬季外套`。
     """
     if category == "shoe":
         return []
@@ -634,7 +644,11 @@ def _verified_season_topics(product_hint: str, category: str = "") -> List[str]:
         return []
     out: List[str] = []
     for kws, topic in SEASON_TOPIC_RULES:
-        if any(kw in hint for kw in kws) and topic not in out:
+        if not any(kw in hint for kw in kws):
+            continue
+        if topic == COAT_WINTER_TOPIC and not any(kw in hint for kw in COAT_SEASON_KEYWORDS):
+            topic = WINTER_NEUTRAL_TOPIC
+        if topic not in out:
             out.append(topic)
     return out
 
@@ -691,8 +705,9 @@ def normalize_publish_topics(
       · `#唐小木` 品牌锚点恒保留（满额时置换末尾弱词，总数仍维持 4~5）；
       · 细分词（`#鹅绒服` / `#雪地靴`）**只**在 `product_hint`（已核实商品标题/
         属性）命中时添加；`product_hint` 缺失时一律不猜，正文比较句不算证据；
-      · 季节词（`#冬季外套` / `#夏季穿搭` / 官方秋冬热榜词）同样只信
-        `product_hint` 里的季节信号，鞋靴类不补"外套"季节词；
+      · 季节词（`#冬季外套` / `#冬季穿搭` / `#夏季穿搭` / 官方秋冬热榜词）同样只信
+        `product_hint` 里的季节信号，鞋靴类不补"外套"季节词；非外套冬季品
+        （如「冬季加绒裤」「加厚毛衣」）只补中性 `#冬季穿搭`，不给商品安"外套"属性；
       · 品类兜底只补**季节中性**通用词；`product_hint` 缺失时进一步收敛为
         中性品牌/穿搭词（`#唐小木` + `#日常穿搭` / `#穿搭分享`）。
 
