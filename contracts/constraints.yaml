@@ -427,6 +427,10 @@ slicing_rules:
     # V4.2：允许极轻氛围 BGM（软校验）。bgm_enabled=false 时若实测仅检出
     # 低于阈值的极轻声纹掩蔽 BGM，只记提示不判 FAIL，避免误报。
     allow_subtle_bgm: true
+    # BGM **检出**阈值（低中频比，dB）：纯人声裸轨实测约 -21.2dB，
+    # 故高于 -21.0 才判"检出 BGM"。必须严格低于下面的软放行上限，
+    # 否则"检出但极轻"的区间为空，软放行永远不可能命中。
+    bgm_detect_low_mid_ratio_db: -21.0
     bgm_subtle_max_level_db: -30.0        # 实测 BGM 电平 ≤ 此值视为"极轻"
     bgm_subtle_low_mid_ratio_db: -18.0    # 低频/中频比 ≤ 此值视为无音乐床特征
     # 是否叠加 Boom/转场音效（参考片无 → false）

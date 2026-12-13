@@ -19,8 +19,8 @@ import yaml  # noqa: E402
 
 from src.tools.cut_style_rules import (  # noqa: E402
     check_audio_style, check_color_consistency, check_pacing_curve,
-    check_transition_style, measure_color_stats, measure_pacing,
-    resolve_audio_style, resolve_transition_style)
+    check_transition_style, is_bgm_detected, measure_color_stats,
+    measure_pacing, resolve_audio_style, resolve_transition_style)
 
 
 def _load_constraints(path: str) -> dict:
@@ -139,8 +139,10 @@ def _probe_audio(video: str):
         low = float(band(20, 200).mean())
         mid = float(band(200, 2000).mean())
         low_mid = low - mid
+        low_band_db = low
     else:
         low_mid = None
+        low_band_db = None
 
     # Boom 痕迹：45~90Hz 的**窄带**低频瞬态。
     # ⚠️ 不能用"前段电平比中位高 X dB"判定——主播正常大声说话同样满足该条件，
@@ -163,7 +165,8 @@ def _probe_audio(video: str):
         boom_ratio = target / max(neigh, 1e-12)
         boom = bool(boom_ratio > 3.0)
     return {"integrated_lufs": lufs, "lra": lra, "true_peak": peak,
-            "low_mid_ratio_db": low_mid, "boom_present": boom,
+            "low_mid_ratio_db": low_mid, "low_band_db": low_band_db,
+            "boom_present": boom,
             "boom_narrowband_ratio": boom_ratio,
             "envelope_db": db}
 
@@ -235,8 +238,10 @@ def main() -> int:
         "true_peak": au.get("true_peak"),
         "speech_ratio": speech_ratio,
         "boom_present": au.get("boom_present"),
-        "bgm_present": False,
+        # V4.2：BGM 判定与 R8 软放行同口径（此前硬编码 False 会让软放行永远不触发）
+        "bgm_present": is_bgm_detected(au.get("low_mid_ratio_db"), cons),
         "low_mid_ratio_db": au.get("low_mid_ratio_db"),
+        "bgm_level_db": au.get("low_band_db"),
     })
     print(f"\n[R8] I={au.get('integrated_lufs')} LUFS  LRA={au.get('lra')}  "
           f"TP={au.get('true_peak')}  低中频比={au.get('low_mid_ratio_db')} dB  "

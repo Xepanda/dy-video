@@ -457,10 +457,19 @@ TOPIC_MAX_COUNT = 5
 
 # 核心检索词兜底（按品类命中顺序回退；`#唐小木` 为品牌锚点，恒定保留）
 BRAND_ANCHOR_TOPIC = "#唐小木"
-CORE_TOPIC_BY_CATEGORY: Dict[str, Tuple[str, ...]] = {
-    "down": ("#鹅绒服", "#秋冬女生的年度风格穿搭"),
-    "shoe": ("#雪地靴", "#秋冬女生的年度风格穿搭"),
-    "apparel": ("#秋冬女生的年度风格穿搭",),
+# ⚠️ 细分词只在**已核实属性**命中时才用，严禁按品类粗暴套用：
+#   鸭绒外套不得补 `#鹅绒服`；马丁靴/普通鞋靴不得补 `#雪地靴`。
+# 因此细分词单独成表，按"属性证据关键词"判定，而非按品类判定。
+ATTRIBUTE_TOPIC_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("鹅绒", "鹅绒服"), "#鹅绒服"),
+    (("雪地靴",), "#雪地靴"),
+)
+
+# 通用品类词兜底（不含任何材质/鞋型细分断言，避免商品属性误述）
+CATEGORY_FALLBACK_TOPICS: Dict[str, Tuple[str, ...]] = {
+    "down": ("#羽绒服穿搭", "#秋冬女生的年度风格穿搭"),
+    "shoe": ("#女鞋穿搭", "#秋冬女生的年度风格穿搭"),
+    "apparel": ("#秋冬女生的年度风格穿搭", "#冬季外套"),
 }
 
 # 通用补充话题（核心词不足 4 个时按顺序补齐，避免话题过少触发平台冷启动）
@@ -525,6 +534,62 @@ def filter_off_topic(topics: Sequence[str]) -> Tuple[List[str], List[str]]:
     return kept, dropped
 
 
+def detect_attribute_topics(*texts: str) -> List[str]:
+    """仅按**已核实属性关键词**返回细分话题（鹅绒/雪地靴）。
+
+    商品标题或已核实属性里没有对应关键词时返回空列表——杜绝把鸭绒外套
+    补成 `#鹅绒服`、把马丁靴补成 `#雪地靴` 这类属性误述。
+    """
+    blob = " ".join(str(t or "") for t in texts)
+    out: List[str] = []
+    for kws, topic in ATTRIBUTE_TOPIC_RULES:
+        if any(kw in blob for kw in kws) and topic not in out:
+            out.append(topic)
+    return out
+
+
+def _verified_attribute_topics(product_hint: str, body: str) -> List[str]:
+    """细分词只信**商品标题/已核实属性**；仅当未提供标题时才退回正文。
+
+    正文文案可能包含对比句（"比鹅绒服还暖"）或他人引用，不足以作为
+    商品材质证据，故优先级严格低于 product_hint。
+    """
+    if str(product_hint or "").strip():
+        return detect_attribute_topics(product_hint)
+    return detect_attribute_topics(body)
+
+
+def _brand_topic_present(topics: Sequence[str]) -> bool:
+    anchor = _topic_key(BRAND_ANCHOR_TOPIC)
+    return any(_topic_key(t) == anchor for t in topics)
+
+
+def _ensure_brand_topic(kept: List[str], limit: int) -> Tuple[List[str], List[str], List[str]]:
+    """确保 `#唐小木` 在话题列表内；已满额时按优先级置换**末尾弱词**。
+
+    置换顺序：先砍末尾的通用词（GENERIC_TOPIC_POOL 成员），再砍末尾任意非品牌词。
+    返回 (新列表, 新增, 被置换掉的)。
+    """
+    if _brand_topic_present(kept) or limit <= 0:
+        return kept, [], []
+    generic_keys = {_topic_key(t) for t in GENERIC_TOPIC_POOL}
+    victim_idx = None
+    for idx in range(len(kept) - 1, -1, -1):
+        if _topic_key(kept[idx]) in generic_keys:
+            victim_idx = idx
+            break
+    if victim_idx is None:
+        for idx in range(len(kept) - 1, -1, -1):
+            if _topic_key(kept[idx]) != _topic_key(BRAND_ANCHOR_TOPIC):
+                victim_idx = idx
+                break
+    if victim_idx is None:
+        return kept, [], []
+    removed = kept.pop(victim_idx)
+    kept.insert(min(victim_idx, len(kept)), BRAND_ANCHOR_TOPIC)
+    return kept, [BRAND_ANCHOR_TOPIC], [removed]
+
+
 def normalize_publish_topics(
     text: str,
     *,
@@ -533,6 +598,11 @@ def normalize_publish_topics(
     max_count: int = TOPIC_MAX_COUNT,
 ) -> Dict[str, Any]:
     """规范化发布正文的 `#话题`：去重 + 过滤跑偏 + 核心词兜底 + 数量收敛到 4~5。
+
+    兜底口径（V4.2 修正）：
+      · `#唐小木` 品牌锚点恒保留（满额时置换末尾弱词，总数仍维持 4~5）；
+      · 细分词（`#鹅绒服` / `#雪地靴`）**只**在已核实属性命中时添加；
+      · 其余只补通用品类词，杜绝商品属性误述。
 
     返回 {"text", "topics", "dropped", "added", "category"}，`text` 为已重排话题
     （主体文案在前，话题按顺序追加）的可直接粘贴正文。
@@ -557,13 +627,18 @@ def normalize_publish_topics(
     dropped.extend(off_topic)
 
     category = detect_product_category(product_hint, body, " ".join(raw))
-    fallbacks = [BRAND_ANCHOR_TOPIC]
+    limit = max(1, int(max_count))
+    floor = max(1, int(min_count))
+
+    # 兜底池：品牌锚点 → 已核实属性细分词 → 通用品类词
+    fallbacks: List[str] = [BRAND_ANCHOR_TOPIC]
+    fallbacks.extend(_verified_attribute_topics(product_hint, body))
     if category:
-        fallbacks.extend(CORE_TOPIC_BY_CATEGORY.get(category, ()))
+        fallbacks.extend(CATEGORY_FALLBACK_TOPICS.get(category, ()))
 
     added: List[str] = []
     for fb in fallbacks:
-        if len(kept) >= max(1, int(max_count)):
+        if len(kept) >= limit:
             break
         key = _topic_key(fb)
         if key and key not in seen:
@@ -571,11 +646,9 @@ def normalize_publish_topics(
             kept.append(fb)
             added.append(fb)
 
-    limit = max(1, int(max_count))
     if len(kept) > limit:
         kept = kept[:limit]
 
-    floor = max(1, int(min_count))
     for pool in (fallbacks, GENERIC_TOPIC_POOL):
         for fb in pool:
             if len(kept) >= floor or len(kept) >= limit:
@@ -585,6 +658,13 @@ def normalize_publish_topics(
                 seen.add(key)
                 kept.append(fb)
                 added.append(fb)
+
+    # 满额且缺品牌词 → 置换末尾弱词，确保 `#唐小木` 一定在
+    kept, brand_added, brand_dropped = _ensure_brand_topic(kept, limit)
+    for t in brand_added:
+        if t not in added:
+            added.append(t)
+    dropped.extend(brand_dropped)
 
     new_text = body + (" " + " ".join(kept) if kept else "")
     return {

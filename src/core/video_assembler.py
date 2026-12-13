@@ -355,10 +355,16 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
     return fc, cur_v, cur_a
 
 
+#: 微缩放倍率安全下限。`crop` 只能从 >= 目标画幅的输入裁切，倍率 < 1.0
+#: 会先把画面缩小再裁 1080x1920 → ffmpeg 直接报错，故强制钳位。
+DEDUP_MIN_ZOOM = 1.0
+
+
 def resolve_dedup_profile(constraints: Dict[str, Any]) -> Dict[str, Any]:
     """解析 dedup_profile 配置（V4.2 低损视听轻去重滤镜链）。
 
     缺省即启用（默认开启），只需 `enabled: false` 即可一键关闭做对比测试。
+    关闭时 `strip_metadata` 一并关闭——一键关闭必须彻底关闭，不再擦容器指纹。
     """
     c = constraints.get("dedup_profile", {}) or {}
     rng = c.get("micro_zoom_range") or [1.03, 1.05]
@@ -369,9 +375,13 @@ def resolve_dedup_profile(constraints: Dict[str, Any]) -> Dict[str, Any]:
         z_min, z_max = 1.03, 1.05
     if z_min > z_max:
         z_min, z_max = z_max, z_min
+    # 倍率 < 1.0 会让 scale→crop 因输入不足而失败，安全钳位到 >= 1.0
+    z_min = max(DEDUP_MIN_ZOOM, z_min)
+    z_max = max(z_min, z_max)
+    enabled = bool(c.get("enabled", True))
     return {
-        "enabled": bool(c.get("enabled", True)),
-        "strip_metadata": bool(c.get("strip_metadata", True)),
+        "enabled": enabled,
+        "strip_metadata": bool(c.get("strip_metadata", True)) and enabled,
         "micro_zoom_min": z_min,
         "micro_zoom_max": z_max,
         "eq_perturb": bool(c.get("eq_perturb", True)),
@@ -384,8 +394,8 @@ def resolve_dedup_profile(constraints: Dict[str, Any]) -> Dict[str, Any]:
 def pick_micro_zoom(profile: Dict[str, Any], seed: str = "") -> float:
     """按稳定种子在 [min, max] 区间内取确定性微缩放倍率（同输入 → 同倍率）。"""
     import hashlib
-    z_min = float(profile.get("micro_zoom_min", 1.03) or 1.03)
-    z_max = float(profile.get("micro_zoom_max", 1.05) or 1.05)
+    z_min = max(DEDUP_MIN_ZOOM, float(profile.get("micro_zoom_min", 1.03) or 1.03))
+    z_max = max(z_min, float(profile.get("micro_zoom_max", 1.05) or 1.05))
     if z_max <= z_min:
         return round(z_min, 4)
     digest = hashlib.sha256(str(seed or "").encode("utf-8")).hexdigest()
@@ -396,11 +406,13 @@ def pick_micro_zoom(profile: Dict[str, Any], seed: str = "") -> float:
 def build_dedup_filter(profile: Dict[str, Any], seed: str = "") -> str:
     """构建轻去重视频滤镜链（微缩放居中裁切回精确画幅 + 极轻 eq 微扰）。
 
-    输出恒定回到 OUT_W×OUT_H，因此画幅安全区、后续叠加层与 QC 几何断言全部不受影响。
+    输出恒定回到 OUT_W×OUT_H，因此画幅安全区与 QC 几何断言不受影响。
+    `setsar=1` 保证缩放后像素宽高比归一，避免非方形像素导致后续 overlay 偏移。
     """
-    zoom = pick_micro_zoom(profile, seed)
+    zoom = max(DEDUP_MIN_ZOOM, pick_micro_zoom(profile, seed))
     chain = [
         f"scale=trunc(iw*{zoom}/2)*2:trunc(ih*{zoom}/2)*2",
+        "setsar=1",
         f"crop={OUT_W}:{OUT_H}",
     ]
     if profile.get("eq_perturb", True):
@@ -1369,6 +1381,32 @@ class VideoAssembler:
             print(f"[ASSEMBLER] 转场链: {n_clips} 切片硬切拼接（concat"
                   f"{f', micro_afade={micro_afade_sec:.3f}s' if micro_afade_sec > 0 else ''}）")
 
+        # —— 5.1b 低损视听轻去重滤镜链（V4.2，默认开启、可一键关闭）——
+        # ⚠️ 必须落在**底图阶段**：微缩放+裁切若放到字幕/贴纸/标识条/Hook/CTA 之后，
+        # 会连叠加层一起缩放裁切，导致文字与角标相对画幅偏移，与 qc_auditor 的
+        # meta 坐标断言不一致。此处先行处理底图，后续叠加层坐标即与 QC 严格一致。
+        dedup = resolve_dedup_profile(self.constraints)
+        dedup_meta: Dict[str, Any] = {"enabled": dedup["enabled"], "applied": False}
+        if dedup["enabled"]:
+            _seed = "|".join(
+                [str(c.get("id", "")) for c in plan.get("clips", [])]
+                + [f"{total_dur:.2f}"]
+            )
+            dedup_filter = build_dedup_filter(dedup, seed=_seed)
+            fc.append(f"[{cur_v}]{dedup_filter}[vdedup]")
+            cur_v = "vdedup"
+            dedup_meta.update({
+                "applied": True,
+                "stage": "base_frame",
+                "micro_zoom": pick_micro_zoom(dedup, seed=_seed),
+                "eq_perturb": bool(dedup["eq_perturb"]),
+                "strip_metadata": bool(dedup["strip_metadata"]),
+                "filter": dedup_filter,
+            })
+            print(f"[ASSEMBLER] 轻去重滤镜链（底图阶段）: {dedup_filter}")
+        else:
+            print("[ASSEMBLER] 轻去重滤镜链: 已关闭（dedup_profile.enabled=false）")
+
         # —— 5.2 字幕（plain 模式旁路）——
         if text_on:
             ass_rel = os.path.basename(ass_path)
@@ -1452,29 +1490,7 @@ class VideoAssembler:
             fc.append(f"[{cur_v}]{','.join(fades)}[vfinal]")
             cur_v = "vfinal"
 
-        # —— 5.4b 低损视听轻去重滤镜链（V4.2，默认开启、可一键关闭）——
-        # 在最终输出前注入：微缩放后居中裁切回精确 1080×1920 + 极轻 eq 微扰，
-        # 分辨率/画幅安全区不变，叠加层与 QC 几何断言不受影响。
-        dedup = resolve_dedup_profile(self.constraints)
-        dedup_meta: Dict[str, Any] = {"enabled": dedup["enabled"], "applied": False}
-        if dedup["enabled"]:
-            _seed = "|".join(
-                [str(c.get("id", "")) for c in plan.get("clips", [])]
-                + [f"{total_dur:.2f}"]
-            )
-            dedup_filter = build_dedup_filter(dedup, seed=_seed)
-            fc.append(f"[{cur_v}]{dedup_filter}[vdedup]")
-            cur_v = "vdedup"
-            dedup_meta.update({
-                "applied": True,
-                "micro_zoom": pick_micro_zoom(dedup, seed=_seed),
-                "eq_perturb": bool(dedup["eq_perturb"]),
-                "strip_metadata": bool(dedup["strip_metadata"]),
-                "filter": dedup_filter,
-            })
-            print(f"[ASSEMBLER] 轻去重滤镜链: {dedup_filter}")
-        else:
-            print("[ASSEMBLER] 轻去重滤镜链: 已关闭（dedup_profile.enabled=false）")
+        # —— 5.4b 轻去重滤镜链已在 5.1b（底图阶段）注入，此处不再重复 ——
 
         # —— 5.5 音频混流 + 响度归一化 -—
         if boom_enabled:

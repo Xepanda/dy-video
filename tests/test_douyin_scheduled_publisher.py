@@ -841,6 +841,69 @@ class TestV42TopicNormalization(unittest.TestCase):
         self.assertEqual(res["topics"][:2], ["#唐小木", "#鹅绒服"])
         self.assertEqual(res["dropped"], [])
 
+    # ---- P1-3：严禁商品属性误述 ----
+
+    def test_duck_down_never_gets_goose_down_topic(self):
+        """鸭绒外套绝不能被补成 #鹅绒服（材质属性误述）。"""
+        res = dsp.normalize_publish_topics(
+            "鸭绒外套轻薄保暖", product_hint="唐小木 鸭绒外套 羽绒服")
+        topics = res["topics"]
+        self.assertEqual(res["category"], "down", f"应识别为羽绒品类: {res}")
+        self.assertNotIn("#鹅绒服", topics, f"鸭绒商品不得补 #鹅绒服: {topics}")
+        self.assertIn("#唐小木", topics, f"品牌词必须保留: {topics}")
+        self.assertIn("#羽绒服穿搭", topics, f"应只补通用羽绒品类词: {topics}")
+        self.assertTrue(4 <= len(topics) <= 5, f"话题数应 4~5: {topics}")
+
+    def test_martin_boots_never_get_snow_boots_topic(self):
+        """马丁靴/普通鞋靴绝不能被补成 #雪地靴。"""
+        for hint in ("唐小木 马丁靴", "唐小木 女鞋 短靴", "唐小木 鞋"):
+            res = dsp.normalize_publish_topics("这双靴子很好穿", product_hint=hint)
+            topics = res["topics"]
+            self.assertEqual(res["category"], "shoe", f"{hint} 应识别为鞋类: {res}")
+            self.assertNotIn("#雪地靴", topics, f"{hint} 不得补 #雪地靴: {topics}")
+            self.assertIn("#女鞋穿搭", topics, f"{hint} 应补通用女鞋词: {topics}")
+            self.assertIn("#唐小木", topics, f"{hint} 品牌词必须保留: {topics}")
+
+    def test_attribute_topic_only_when_verified(self):
+        """细分词只在已核实属性命中时出现。"""
+        self.assertEqual(dsp.detect_attribute_topics("唐小木 鹅绒服"), ["#鹅绒服"])
+        self.assertEqual(dsp.detect_attribute_topics("唐小木 雪地靴"), ["#雪地靴"])
+        self.assertEqual(dsp.detect_attribute_topics("唐小木 鸭绒外套"), [])
+        self.assertEqual(dsp.detect_attribute_topics("唐小木 马丁靴"), [])
+        self.assertEqual(dsp.detect_attribute_topics("唐小木 女装"), [])
+
+    def test_body_contrast_sentence_not_treated_as_attribute(self):
+        """正文里的对比句（"比鹅绒服还暖"）不能当作材质证据。"""
+        res = dsp.normalize_publish_topics(
+            "这件鸭绒外套比鹅绒服还暖", product_hint="唐小木 鸭绒外套")
+        self.assertNotIn("#鹅绒服", res["topics"],
+                         f"正文对比句不得触发细分词: {res['topics']}")
+        self.assertIn("#羽绒服穿搭", res["topics"])
+        # 无 product_hint 时才退回正文取证（保持可用的兜底能力）
+        res2 = dsp.normalize_publish_topics("鹅绒服很暖", product_hint="")
+        self.assertIn("#鹅绒服", res2["topics"])
+
+    def test_five_topics_keeps_brand_anchor(self):
+        """已有 5 个有效话题但缺品牌词时，必须置换末尾弱词保留 #唐小木。"""
+        text = "这件外套好看 #秋冬穿搭 #显瘦穿搭 #女装分享 #高性价比好物 #外套推荐"
+        res = dsp.normalize_publish_topics(text, product_hint="唐小木 女装 外套")
+        topics = res["topics"]
+        self.assertIn("#唐小木", topics, f"5 话题时必须仍保留品牌词: {topics}")
+        self.assertTrue(4 <= len(topics) <= 5, f"总话题数应维持 4~5: {topics}")
+        self.assertEqual(len(topics), 5, f"满额时应置换而非追加到 6 个: {topics}")
+        # 被置换的必须是末尾弱词（通用池成员），不得砍掉用户原有强词
+        self.assertTrue(res["dropped"], f"应有被置换的记录: {res}")
+        self.assertEqual(dsp.count_hashtags(res["text"]), len(topics))
+        self.assertIn("#唐小木", res["text"])
+
+    def test_brand_anchor_kept_when_already_present(self):
+        """品牌词已在首位时不得重复添加，也不得被置换。"""
+        text = "正文 #唐小木 #秋冬穿搭 #显瘦穿搭 #女装分享 #高性价比好物"
+        res = dsp.normalize_publish_topics(text, product_hint="唐小木 女装")
+        topics = res["topics"]
+        self.assertEqual(topics.count("#唐小木"), 1, f"品牌词不得重复: {topics}")
+        self.assertTrue(4 <= len(topics) <= 5, f"话题数应 4~5: {topics}")
+
 
 if __name__ == "__main__":
     unittest.main()

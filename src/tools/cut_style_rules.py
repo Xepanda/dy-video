@@ -25,6 +25,7 @@ __all__ = [
     "load_style_rules",
     "resolve_transition_style",
     "resolve_audio_style",
+    "resolve_bgm_detection_threshold",
     "check_transition_style",
     "check_audio_style",
     "check_color_consistency",
@@ -136,6 +137,8 @@ def resolve_audio_style(constraints: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "bgm_enabled": bool(sec.get("bgm_enabled", False)),
         "allow_subtle_bgm": bool(sec.get("allow_subtle_bgm", False)),
+        "bgm_detect_low_mid_ratio_db": float(
+            sec.get("bgm_detect_low_mid_ratio_db", -21.0) or -21.0),
         "bgm_subtle_max_level_db": float(sec.get("bgm_subtle_max_level_db", -30.0) or -30.0),
         "bgm_subtle_low_mid_ratio_db": float(
             sec.get("bgm_subtle_low_mid_ratio_db", -18.0) or -18.0),
@@ -149,18 +152,59 @@ def resolve_audio_style(constraints: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def resolve_bgm_detection_threshold(constraints: Dict[str, Any]) -> Dict[str, Any]:
+    """BGM 检测与软放行的**唯一口径**（供 competitor_analyzer 与 R8 共用）。
+
+    语义链：
+      · `detect_low_mid_ratio_db`（默认 -21.0，接近纯人声裸轨实测 -21.2）
+        —— 低中频比高于此值才判"检出 BGM"，与软放行上限分离，
+        保证「检出但极轻」的区间真实存在、软放行可被命中；
+      · `subtle_low_mid_ratio_db`（默认 -18.0）—— 软放行的比值上限；
+      · `subtle_max_level_db`（默认 -30.0）—— 软放行的电平上限。
+    """
+    st = resolve_audio_style(constraints)
+    return {
+        "detect_low_mid_ratio_db": st["bgm_detect_low_mid_ratio_db"],
+        "subtle_low_mid_ratio_db": st["bgm_subtle_low_mid_ratio_db"],
+        "subtle_max_level_db": st["bgm_subtle_max_level_db"],
+        "allow_subtle_bgm": st["allow_subtle_bgm"],
+    }
+
+
+def is_bgm_detected(low_mid_ratio_db: Optional[float],
+                    constraints: Dict[str, Any]) -> bool:
+    """按统一口径判定是否检出 BGM（非有限值一律视为未检出）。"""
+    if low_mid_ratio_db is None:
+        return False
+    try:
+        ratio = float(low_mid_ratio_db)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(ratio):
+        return False
+    return ratio > resolve_bgm_detection_threshold(constraints)["detect_low_mid_ratio_db"]
+
+
 def _is_subtle_bgm(measured: Dict[str, Any], st: Dict[str, Any]) -> bool:
     """判断实测 BGM 是否为"极轻氛围 BGM"（电平与低频占比均在阈值内）。
 
-    仅在显式给出电平/低频比证据时成立；无证据时按未放行处理（保守）。
+    必须**同时**给出电平与低频比，且两者均为有限数值（`math.isfinite`）；
+    任一缺失或为 NaN/Inf 一律不放行（保守失败，杜绝误判为 True）。
     """
-    level = measured.get("bgm_level_db")
-    ratio = measured.get("low_mid_ratio_db")
-    if level is None and ratio is None:
+    raw_level = measured.get("bgm_level_db")
+    raw_ratio = measured.get("low_mid_ratio_db")
+    if raw_level is None or raw_ratio is None:
         return False
-    if level is not None and float(level) > st["bgm_subtle_max_level_db"]:
+    try:
+        level = float(raw_level)
+        ratio = float(raw_ratio)
+    except (TypeError, ValueError):
         return False
-    if ratio is not None and float(ratio) > st["bgm_subtle_low_mid_ratio_db"]:
+    if not (math.isfinite(level) and math.isfinite(ratio)):
+        return False
+    if level > st["bgm_subtle_max_level_db"]:
+        return False
+    if ratio > st["bgm_subtle_low_mid_ratio_db"]:
         return False
     return True
 
