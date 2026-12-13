@@ -805,6 +805,228 @@ def verify_publish_copy_text(text: str, min_hashtags: int = 4) -> Dict[str, Any]
     }
 
 
+# ============ V4.3 合规置顶评论（纯函数，便于单测）============
+# 目标：用纯尺码/身高体重/颜色挑选类提问拉升评论率，
+# 同时**绝对禁止**站外导流与官方明令禁止的利益诱导词（防封号）。
+PINNED_COMMENT_FORBIDDEN_TOKENS: Tuple[str, ...] = (
+    # 站外导流
+    "微信", "小程序", "加V", "加v", "加微", "微信号", "v信", "vx", "VX", "威信",
+    "二维码", "扫码", "链接", "站外", "公众号", "淘宝", "天猫", "京东", "拼多多",
+    # 官方明令禁止的利益诱导 / 服务承诺
+    "私信", "领福利", "加急发货", "运费险", "7天无理由", "七天无理由",
+    "返现", "红包", "免费送", "好评返", "拍下立减", "先到先得", "内部价",
+)
+
+
+def _assert_pinned_comment_compliant(text: str) -> None:
+    """置顶评论合规断言：命中任一违禁词即抛 AssertionError（fail-closed）。"""
+    body = str(text or "")
+    hits = [tok for tok in PINNED_COMMENT_FORBIDDEN_TOKENS if tok in body]
+    assert not hits, f"置顶评论命中违禁词（站外导流/利益诱导）: {hits}"
+    price_hits = audit_publish_copy_compliance("", body)
+    assert not price_hits, f"置顶评论命中价格/极限词: {price_hits}"
+
+
+def generate_pinned_comment(
+    product_title: str,
+    category: str = "",
+    colors: Optional[List[str]] = None,
+    size_tips: str = "",
+) -> str:
+    """生成自然口语化的评论区置顶答疑话术（V4.3）。
+
+    只允许尺码 / 身高体重 / 颜色挑选类提问（提升评论率），
+    强制合规底线：绝不包含微信/小程序/加V/私信领福利/加急发货/送运费险/
+    7天无理由等站外导流或官方明令禁止的利益诱导词，并内置断言校验。
+    """
+    title = str(product_title or "").strip()
+    cat = str(category or "").strip()
+    color_list = [str(c).strip() for c in (colors or []) if str(c).strip()]
+
+    parts: List[str] = []
+    head = f"姐妹们挑{f'{cat}' if cat else '这款'}别纠结～"
+    if title:
+        head = f"{head}{title}"
+    parts.append(head + "我按日常尺码穿，不确定码数的评论区扣【身高+体重】，我一个个回。")
+    if color_list:
+        joined = "、".join(color_list[:4])
+        parts.append(f"{joined}这几个色我都上身试过，纠结颜色的说下平时穿什么色多，我帮你挑。")
+    else:
+        parts.append("纠结颜色的评论区说下平时穿什么色多，我帮你挑。")
+    tips = str(size_tips or "").strip()
+    if tips:
+        parts.append(tips)
+
+    comment = "".join(parts)
+
+    try:
+        _assert_pinned_comment_compliant(comment)
+    except AssertionError:
+        # 入参自带违禁词 → 丢弃可选片段后重试一次，仍不合规则抛错（fail-closed）
+        safe = (f"姐妹们挑{f'{cat}' if cat else '这款'}别纠结～"
+                + (f"{title}" if title else "")
+                + "不确定码数的评论区扣【身高+体重】，我一个个回；"
+                  "纠结颜色的说下平时穿什么色多，我帮你挑。")
+        _assert_pinned_comment_compliant(safe)
+        return safe
+    return comment
+
+
+# ============ V4.3 五维标签一致性审计（纯函数，便于单测）============
+# 口播 ASR / 画面 OCR / 标题关键词 / 3~5 个精准垂类话题 / 目标高峰发布时段。
+FIVE_DIM_MAX = 20
+
+#: 垂类核心词（按 target_niche 兜底扩展；命中越多越垂直）
+NICHE_CORE_KEYWORDS: Tuple[str, ...] = (
+    "穿搭", "女装", "上身", "版型", "显瘦", "面料", "尺码", "搭配",
+    "试穿", "质感", "颜色", "保暖", "羽绒", "大衣", "毛衣", "针织",
+    "连衣裙", "半身裙", "外套", "女鞋", "靴",
+)
+
+#: 官方推荐的目标高峰发布时段（北京时间）
+TARGET_PUBLISH_WINDOWS: Tuple[Tuple[int, int], ...] = (
+    (11 * 60, 13 * 60),        # 11:00-13:00 午休高峰
+    (17 * 60, 21 * 60 + 30),   # 17:00-21:30 晚间成交高峰
+)
+
+TAG_COUNT_MIN = 3
+TAG_COUNT_MAX = 5
+
+
+def _niche_keywords(target_niche: str) -> List[str]:
+    """目标垂类词表：垂类名本身 + 通用带货垂类核心词。"""
+    kws = [str(target_niche or "").strip()]
+    kws.extend(NICHE_CORE_KEYWORDS)
+    return [k for k in kws if k]
+
+
+def _keyword_hits(text: str, keywords: Sequence[str]) -> List[str]:
+    body = str(text or "")
+    return sorted({k for k in keywords if k and k in body})
+
+
+def _score_text_dim(name: str, text: str, keywords: Sequence[str]) -> Dict[str, Any]:
+    hits = _keyword_hits(text, keywords)
+    n = len(hits)
+    if n >= 4:
+        score = FIVE_DIM_MAX
+    elif n >= 2:
+        score = 14
+    elif n == 1:
+        score = 8
+    else:
+        score = 0
+    passed = score >= 12
+    return {
+        "name": name,
+        "score": score,
+        "max": FIVE_DIM_MAX,
+        "passed": passed,
+        "hits": hits,
+        "detail": f"命中垂类词 {n} 个: {hits or '无'}",
+        "suggestion": "" if passed else f"{name}缺少垂类词（建议至少覆盖 2 个：{list(keywords[:6])}）",
+    }
+
+
+def _parse_publish_minutes(publish_time: str) -> Optional[int]:
+    """把 'HH:MM' / 'YYYY-MM-DD HH:MM' 解析为当日分钟数；无法解析返回 None。"""
+    s = str(publish_time or "").strip()
+    if not s:
+        return None
+    m = re.search(r"(\d{1,2})\s*[:：]\s*(\d{1,2})", s)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def audit_five_dim_tag_consistency(
+    asr_text: str,
+    ocr_text: str,
+    title: str,
+    hashtags: List[str],
+    publish_time: str = "",
+    target_niche: str = "女装穿搭",
+) -> Dict[str, Any]:
+    """五维标签一致性审计（V4.3）。
+
+    维度：口播 ASR / 画面 OCR / 标题关键词 / 3~5 个精准垂类话题 /
+    目标高峰发布时段（11:00-13:00 或 17:00-21:30）。
+    输出总分（满分 100）、是否垂直一致与具体纠偏建议。
+    """
+    keywords = _niche_keywords(target_niche)
+    dims: List[Dict[str, Any]] = []
+
+    dims.append(_score_text_dim("口播ASR", asr_text, keywords))
+    dims.append(_score_text_dim("画面OCR", ocr_text, keywords))
+    dims.append(_score_text_dim("标题关键词", title, keywords))
+
+    # —— 话题维度 ——
+    tags = [str(t).strip() for t in (hashtags or []) if str(t).strip()]
+    tag_hits = [t for t in tags if _keyword_hits(t, keywords)]
+    n_tags = len(tags)
+    n_rel = len(tag_hits)
+    count_ok = TAG_COUNT_MIN <= n_tags <= TAG_COUNT_MAX
+    if count_ok and n_rel == n_tags:
+        tag_score = FIVE_DIM_MAX
+    elif count_ok and n_rel >= max(1, n_tags - 1):
+        tag_score = 14
+    elif n_tags >= 1 and n_rel >= 1:
+        tag_score = 8
+    else:
+        tag_score = 0
+    tag_passed = tag_score >= 12
+    dims.append({
+        "name": "垂类话题",
+        "score": tag_score,
+        "max": FIVE_DIM_MAX,
+        "passed": tag_passed,
+        "hits": tag_hits,
+        "detail": f"话题 {n_tags} 个（要求 {TAG_COUNT_MIN}~{TAG_COUNT_MAX}），垂类相关 {n_rel} 个",
+        "suggestion": "" if tag_passed else (
+            f"话题需 3~5 个且全部垂类相关（当前 {n_tags} 个 / 相关 {n_rel} 个）"),
+    })
+
+    # —— 发布时段维度 ——
+    minutes = _parse_publish_minutes(publish_time)
+    if minutes is None:
+        time_score = 0
+        time_passed = False
+        time_detail = f"发布时段无法解析: {publish_time!r}"
+    else:
+        in_window = any(lo <= minutes <= hi for lo, hi in TARGET_PUBLISH_WINDOWS)
+        time_score = FIVE_DIM_MAX if in_window else 0
+        time_passed = in_window
+        time_detail = f"发布时刻 {minutes // 60:02d}:{minutes % 60:02d}" + (
+            " 命中高峰时段" if in_window else " 未命中 11:00-13:00 / 17:00-21:30")
+    dims.append({
+        "name": "发布时段",
+        "score": time_score,
+        "max": FIVE_DIM_MAX,
+        "passed": time_passed,
+        "hits": [],
+        "detail": time_detail,
+        "suggestion": "" if time_passed else "改到 11:00-13:00 或 17:00-21:30 高峰时段发布",
+    })
+
+    total = sum(int(d["score"]) for d in dims)
+    max_total = sum(int(d["max"]) for d in dims)
+    is_vertical = all(bool(d["passed"]) for d in dims) and total >= 70
+    suggestions = [d["suggestion"] for d in dims if d.get("suggestion")]
+    return {
+        "total_score": total,
+        "max_score": max_total,
+        "is_vertical": is_vertical,
+        "target_niche": str(target_niche or ""),
+        "dimensions": dims,
+        "suggestions": suggestions,
+        "hashtags": tags,
+        "publish_time": str(publish_time or ""),
+    }
+
+
 def find_ui_node_by_text(
     xml_text: str,
     keywords: Sequence[str],

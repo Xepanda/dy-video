@@ -220,20 +220,60 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
         constraints = apply_feature_flags(constraints, spec)
     except Exception:
         pass
-    assembler = assembler_cls(work_dir=work_dir, constraints=constraints)
-    try:
-        assembler.assemble_final_video(plan, tmp_final_video)
-    except Exception as e:
-        if os.path.exists(tmp_final_video):
-            try:
-                os.remove(tmp_final_video)
-            except Exception:
-                pass
-        _write_run_state(work_dir, "FAILED", "render", 0.75, f"视频渲染失败: {e}")
-        raise RuntimeError(f"FFmpeg 渲染合成失败: {e}")
+
+    def _assemble(active_constraints: Dict[str, Any], target_mp4: str) -> None:
+        assembler = assembler_cls(work_dir=work_dir, constraints=active_constraints)
+        try:
+            assembler.assemble_final_video(plan, target_mp4)
+        except Exception as e:
+            if os.path.exists(target_mp4):
+                try:
+                    os.remove(target_mp4)
+                except Exception:
+                    pass
+            _write_run_state(work_dir, "FAILED", "render", 0.75, f"视频渲染失败: {e}")
+            raise RuntimeError(f"FFmpeg 渲染合成失败: {e}")
+
+    _assemble(constraints, tmp_final_video)
 
     if not os.path.isfile(tmp_final_video) or os.path.getsize(tmp_final_video) == 0:
         raise RuntimeError("成片文件渲染异常（产物文件缺失或大小为 0）")
+
+    # ---- V4.3 片头黑屏自动熔断防线（宁可延迟也不放行黑屏残次品）----
+    # 成片产出后立即复测片头；**实测命中黑屏**且尚未重试 → 强制 fade_in_sec=0
+    # 重渲染 1 次并复测；复测仍命中则直接阻断交付。
+    # 探针无法读取成片（编码/容器不被 cv2 支持）时只记事件不阻断——
+    # 真正的兜底拦截由 QC 阶段（fail-closed）承担。
+    opening_probe = None
+    opening_c = (constraints.get("video", {}) or {}).get("opening_black_screen", {}) or {}
+    if opening_c.get("enabled", True):
+        from src.qc.qc_auditor import inspect_opening_black_screen
+        opening_probe = inspect_opening_black_screen(tmp_final_video, opening_c)
+        if not opening_probe.get("violations") and opening_probe.get("error"):
+            _log_event(work_dir, "RENDER_OPENING_BLACK_SCREEN_UNVERIFIABLE",
+                       f"片头黑屏探针无法读取成片，交由 QC 阶段兜底拦截: "
+                       f"{opening_probe.get('error')}")
+        elif opening_probe.get("violations"):
+            retry_constraints = json.loads(json.dumps(constraints))
+            retry_constraints.setdefault("fade_effect", {})["fade_in_sec"] = 0.0
+            _log_event(work_dir, "RENDER_OPENING_BLACK_SCREEN_RETRY",
+                       f"片头黑屏命中，强制 fade_in_sec=0 重渲染 1 次: "
+                       f"{'; '.join(opening_probe['violations'][:2])}")
+            if os.path.exists(tmp_final_video):
+                try:
+                    os.remove(tmp_final_video)
+                except Exception:
+                    pass
+            _assemble(retry_constraints, tmp_final_video)
+            if not os.path.isfile(tmp_final_video) or os.path.getsize(tmp_final_video) == 0:
+                raise RuntimeError("片头黑屏熔断重渲染失败（产物文件缺失或大小为 0）")
+            opening_probe = inspect_opening_black_screen(tmp_final_video, opening_c)
+            if opening_probe.get("violations"):
+                msg = ("片头首帧/前3秒黑屏熔断重渲染后仍失败，阻断交付: "
+                       + "; ".join(opening_probe["violations"][:3]))
+                _write_run_state(work_dir, "FAILED", "render", 0.75, msg)
+                _log_event(work_dir, "RENDER_OPENING_BLACK_SCREEN_BLOCKED", msg)
+                raise RuntimeError(msg)
 
     if os.path.exists(final_video):
         try:
@@ -278,6 +318,7 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
         "video_fast_fingerprint": final_video_fast,
         "cover_path": final_cover_path,
         "cover_sha256": cover_sha256,
+        "opening_black_screen": opening_probe,
         "rendered_at": time.time(),
         "rendered_at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
     }

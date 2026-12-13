@@ -544,6 +544,98 @@ class ProductImageAdapter:
         return r.crop((left, top, left + W, top + H))
 
     @staticmethod
+    def trim_uniform_sidebars(img: Image.Image,
+                              white_thresh: int = 238,
+                              sat_thresh: int = 20,
+                              uniform_std_max: float = 6.0,
+                              edge_white_ratio: float = 0.92,
+                              min_keep_ratio: float = 0.45
+                              ) -> Tuple[Image.Image, Dict[str, Any]]:
+        """裁除商品图四周预烤的纯白柱边/低方差纯色边（V4.3 久一坊白边根治）。
+
+        判定口径（对每一条边向内逐行/逐列扫描，**连续**满足才继续）：
+          · 该行/列近白像素（luma > white_thresh 且 sat < sat_thresh）占比 ≥ edge_white_ratio；
+          · 且该行/列亮度标准差 ≤ uniform_std_max（低方差，避免误伤真实纹理内容）。
+        安全底线：裁切后宽/高均不得低于原图的 min_keep_ratio，
+        防止把"本身就是纯白背景"的白底羽绒服主体裁没。
+
+        返回 (裁切后的图, meta)；meta 记录 trimmed_left/right/top/bottom、
+        trimmed_any、crop_box 与原始尺寸。
+        """
+        if img is None:
+            return img, {"trimmed_any": False, "error": "img is None"}
+        src = img.convert("RGBA")
+        w, h = src.size
+        meta: Dict[str, Any] = {
+            "trimmed_left": 0, "trimmed_right": 0,
+            "trimmed_top": 0, "trimmed_bottom": 0,
+            "trimmed_any": False,
+            "original_size": [w, h],
+            "crop_box": [0, 0, w, h],
+            "white_thresh": white_thresh,
+            "sat_thresh": sat_thresh,
+            "uniform_std_max": uniform_std_max,
+            "edge_white_ratio": edge_white_ratio,
+            "min_keep_ratio": min_keep_ratio,
+        }
+        if w < 8 or h < 8:
+            return src, meta
+
+        arr = np.array(src)
+        rgb = arr[..., :3].astype(np.int32)
+        lum = (0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2])
+        sat = rgb.max(axis=2) - rgb.min(axis=2)
+        white = (lum > float(white_thresh)) & (sat < float(sat_thresh))
+
+        # 整图近白（纯白底/无主体）：不做任何裁切，避免把白底商品主体裁没
+        if float(white.mean()) >= 0.98:
+            meta["skipped_reason"] = "pure_white_background"
+            return src, meta
+
+        def _scan(line_white: np.ndarray, line_lum: np.ndarray) -> int:
+            """自外向内扫描连续符合条件的行/列数。"""
+            n = 0
+            for i in range(line_white.shape[0]):
+                if float(line_white[i].mean()) < float(edge_white_ratio):
+                    break
+                if float(line_lum[i].std()) > float(uniform_std_max):
+                    break
+                n += 1
+            return n
+
+        # 最多允许裁掉的像素数（保证宽/高不低于 min_keep_ratio）
+        max_cut_w = max(0, int(w * (1.0 - float(min_keep_ratio))))
+        max_cut_h = max(0, int(h * (1.0 - float(min_keep_ratio))))
+
+        left = min(_scan(white.T, lum.T), max_cut_w)
+        right = 0
+        if left < max_cut_w:
+            right = min(_scan(white.T[::-1], lum.T[::-1]), max_cut_w - left)
+        top = min(_scan(white, lum), max_cut_h)
+        bottom = 0
+        if top < max_cut_h:
+            bottom = min(_scan(white[::-1], lum[::-1]), max_cut_h - top)
+
+        x0, y0 = int(left), int(top)
+        x1, y1 = int(w - right), int(h - bottom)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return src, meta
+        if (x0, y0, x1, y1) == (0, 0, w, h):
+            return src, meta
+
+        cropped = src.crop((x0, y0, x1, y1))
+        meta.update({
+            "trimmed_left": x0,
+            "trimmed_right": int(right),
+            "trimmed_top": y0,
+            "trimmed_bottom": int(bottom),
+            "trimmed_any": True,
+            "crop_box": [x0, y0, x1, y1],
+            "cropped_size": [x1 - x0, y1 - y0],
+        })
+        return cropped, meta
+
+    @staticmethod
     def remove_white_background(img_rgba: Image.Image,
                                 white_thresh: int = 205,
                                 sat_thresh: int = 42,

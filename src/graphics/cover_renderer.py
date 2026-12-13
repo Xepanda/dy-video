@@ -55,6 +55,7 @@ DEFAULTS = {
             "max_title_chars": 6,
             "title_anchor": "bottom",
             "title_font_size": 56,
+            "title_bottom_margin_px": 180,   # V4.3 底部留白（避让抖音主页播放数角标）
             "scrim_top_ratio": 0.0,
             "scrim_bottom_ratio": 0.0,
         },
@@ -430,9 +431,9 @@ class MixCityCoverRenderer:
         if sticker_style not in ("cutout", "card"):
             sticker_style = "cutout"
         cutout_c = self.sticker_c.get("cutout", {}) or {}
+        from src.graphics.product_image_adapter import ProductImageAdapter
         sticker_adapter = None
         if use_adapter_edges or sticker_style == "cutout":
-            from src.graphics.product_image_adapter import ProductImageAdapter
             sticker_adapter = ProductImageAdapter({
                 "mode": "card",
                 "feather_px": float(self.sticker_c.get("sticker_feather_px", 14) or 14),
@@ -446,6 +447,14 @@ class MixCityCoverRenderer:
         for idx, (img_path, (cx, cy)) in enumerate(zip(item_images[:num_cards], card_boxes)):
             card_box = (cx, cy, cx + card_size, cy + card_size)
             prod_img = Image.open(img_path).convert("RGBA")
+
+            # V4.3 白边根治：先裁除商品图四周预烤的纯白柱边/低方差纯色边
+            # （久一坊 1000×1000 商品图左右白柱边），再进入后续贴图链路。
+            prod_img, sidebar_trim = ProductImageAdapter.trim_uniform_sidebars(prod_img)
+            # card 模式（默认）：自适应裁切铺满（保护上装主体与头部、零白边、零比例畸变）
+            if sticker_style == "card":
+                prod_img = ImageOps.fit(prod_img, (card_size, card_size),
+                                        method=Image.LANCZOS, centering=(0.5, 0.25))
 
             if sticker_style == "cutout" and sticker_adapter is not None:
                 # 去白底路径（2026-10-28 反馈：去除商品图四周白边，
@@ -523,6 +532,7 @@ class MixCityCoverRenderer:
                         "subject_coverage": matte_meta["subject_coverage"],
                         "feather_sigma": matte_meta["feather_sigma"],
                     },
+                    "sidebar_trim": sidebar_trim,
                 }
                 continue
 
@@ -566,6 +576,8 @@ class MixCityCoverRenderer:
             meta["elements"][f"sticker_{idx+1}"] = {
                 "box": list(card_box), "side": side, "layout": layout,
                 "margin_a": margin_a, "size": card_size,
+                "style": "card",
+                "sidebar_trim": sidebar_trim,
             }
 
         # -------------------------------------------------------------
@@ -673,6 +685,9 @@ class MixCityCoverRenderer:
         }
 
         final = base
+        # V4.3：底部极简标题距底留白 >= 180px，
+        # 避让抖音主页网格左下角播放数角标（▷ 419）。
+        bottom_margin_min = int(cfg.get("title_bottom_margin_px", 180) or 180)
         if title and str(cfg.get("title_anchor", "bottom")) != "none":
             font_size = int(cfg.get("title_font_size", 56) or 56)
             font = ImageFont.truetype(FONT_BOLD, font_size)
@@ -680,8 +695,8 @@ class MixCityCoverRenderer:
             strip, strip_size = render_gradient_sheared_text(
                 title, font, self.gradient_top, self.gradient_bottom,
                 COLOR_PRODUCT_STROKE, stroke_width=3, shear=0.0)
-            # 贴画幅下缘上方（保留 >=80px 底部留白，不压主体）
-            pos_y = max(0, out_h - strip.height - 96)
+            # 贴画幅下缘上方（底部留白 >= 180px，不压主体、不压播放数角标）
+            pos_y = max(0, out_h - strip.height - bottom_margin_min)
             pos_x = (out_w - strip.width) // 2
             overlay.alpha_composite(strip, (pos_x, pos_y))
             final = Image.alpha_composite(base, overlay)
@@ -691,6 +706,7 @@ class MixCityCoverRenderer:
                 "line_spacing": strip.height, "minimal": True,
                 "font_size": font_size,
                 "strip_size": list(strip_size),
+                "bottom_margin_px": out_h - (pos_y + strip.height),
                 "gradient": ["#%02X%02X%02X" % self.gradient_top[:3],
                              "#%02X%02X%02X" % self.gradient_bottom[:3]],
             }
