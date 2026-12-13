@@ -893,3 +893,76 @@ def test_real_world_payload_guidance_closed_loop():
     assert g["recommended_price_band"]["label"] == "¥80-299"
     assert g["hook_directives"] and g["tagging_directives"]
 
+
+def test_verify_publish_copy_wires_five_dim_audit_and_pinned_comment():
+    """publish 链路校验入口实际调用五维标签审计与置顶评论生成，违禁词 fail-closed 阻断。"""
+    from scripts.douyin_scheduled_publisher import DouyinScheduledPublisher
+
+    pub = DouyinScheduledPublisher.__new__(DouyinScheduledPublisher)
+    pub.read_edittext_text = lambda: (
+        "冬季上身版型显瘦又保暖，日常穿搭超省心 "
+        "#唐小木 #雪地靴 #秋冬女生的年度风格穿搭 #女鞋穿搭"
+    )
+    rep = pub.verify_publish_copy_on_screen(
+        min_hashtags=4,
+        product_hint="CONCISETXM【唐小木】冬季长款厚底雪地靴",
+        publish_time="11:45",
+    )
+    assert rep["passed"] is True
+    assert rep["five_dim_audit"]["total_score"] >= 80
+    assert "CONCISETXM" not in rep["pinned_comment"]
+    assert "【唐小木】" not in rep["pinned_comment"]
+    assert "身高+体重" in rep["pinned_comment"]
+
+    # 违禁词（站外导流）注入 product_hint → fail-closed 阻断
+    bad_rep = pub.verify_publish_copy_on_screen(
+        min_hashtags=4,
+        product_hint="雪地靴加微信领福利",
+        publish_time="11:45",
+    )
+    assert bad_rep["passed"] is False
+    assert bad_rep["pinned_comment"] == ""
+    assert any("违禁词" in p for p in bad_rep["problems"])
+
+
+def test_publish_assist_blocks_forbidden_pinned_comment():
+    """publish_assist 集成测试：命中置顶评论违禁词时 fail-closed 阻断并返回明确状态。"""
+    from scripts.douyin_scheduled_publisher import DouyinScheduledPublisher
+
+    pub = DouyinScheduledPublisher.__new__(DouyinScheduledPublisher)
+    pub.serial = "mock-serial"
+    pub.backend = "mock"
+    pub.user_id = 999
+    pub._backend = type("_B", (), {"close": lambda self: None})()
+    pub.launch_cloned_douyin = lambda: None
+    pub.check_quota_limit_on_screen = lambda _xml: None
+    pub.dump_xml = lambda _name: "<hierarchy></hierarchy>"
+    pub.read_edittext_text = lambda: ""
+    pub.screencap = lambda out_png: str(out_png)
+    pub.set_short_title = lambda _t: {"accepted": True, "violations": []}
+
+    res_ok = pub.publish_assist(
+        sku_id="",
+        short_title="",
+        product_title="CONCISETXM【唐小木】冬季长款厚底雪地靴",
+        publish_mode="now",
+        hashtag_count=0,
+        auto_navigate=False,
+        ignore_local_quota=True,
+    )
+    assert res_ok["status"] == "AWAITING_FINAL_CONFIRM"
+    assert res_ok["five_dim_audit"]["total_score"] >= 0
+    assert "身高+体重" in res_ok["pinned_comment"]
+    assert "CONCISETXM" not in res_ok["pinned_comment"]
+
+    res_bad = pub.publish_assist(
+        sku_id="",
+        short_title="",
+        product_title="雪地靴加微信领福利",
+        publish_mode="now",
+        hashtag_count=0,
+        auto_navigate=False,
+        ignore_local_quota=True,
+    )
+    assert res_bad["status"] == "PINNED_COMMENT_FORBIDDEN"
+    assert res_bad["final_publish_clicked"] is False

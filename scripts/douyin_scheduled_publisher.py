@@ -1992,7 +1992,11 @@ class DouyinScheduledPublisher:
         return "\n".join(texts)
 
     def verify_publish_copy_on_screen(self, min_hashtags: int = 4,
-                                      product_hint: str = "") -> Dict[str, Any]:
+                                      product_hint: str = "",
+                                      publish_time: str = "",
+                                      asr_text: str = "",
+                                      ocr_text: str = "",
+                                      target_niche: str = "女装穿搭") -> Dict[str, Any]:
         """读取当前 EditText 正文，校验 #话题 数量达标且合规零违规，返回明细供 CLI 直出。
 
         V4.2：同时给出 `normalized` 建议（去重 + 过滤跑偏 + 核心词兜底），供人工/后续步骤复用。
@@ -2000,11 +2004,35 @@ class DouyinScheduledPublisher:
         V4.2 P1-B：`product_hint` 必须由调用方显式传入已核实商品标题——它是话题
         兜底唯一可信的材质/季节证据来源。缺失时 `normalized` 只补中性品牌/穿搭词，
         绝不从正文比较句猜材质或盲补季节。
+
+        V4.3：接入五维标签一致性审计（`five_dim_audit`）与合规置顶答疑评论生成
+        （`pinned_comment`，命中违禁词即 fail-closed 判失败并写入 `problems`）。
         """
         body = self.read_edittext_text()
         report = verify_publish_copy_text(body, min_hashtags=min_hashtags)
-        report["normalized"] = normalize_publish_topics(body, product_hint=product_hint)
+        normalized = normalize_publish_topics(body, product_hint=product_hint)
+        report["normalized"] = normalized
         report["screen_text_found"] = bool(body)
+        report["five_dim_audit"] = audit_five_dim_tag_consistency(
+            asr_text=asr_text or body,
+            ocr_text=ocr_text or product_hint or body,
+            title=body or product_hint,
+            hashtags=normalized.get("topics") or extract_topics(body),
+            publish_time=publish_time,
+            target_niche=target_niche,
+        )
+        pinned_seed = str(product_hint or strip_topics(body)).strip()
+        if pinned_seed:
+            try:
+                report["pinned_comment"] = generate_pinned_comment(
+                    pinned_seed, category=str(normalized.get("category") or "")
+                )
+            except AssertionError as pc_err:
+                report["pinned_comment"] = ""
+                report["passed"] = False
+                report["problems"].append(str(pc_err))
+        else:
+            report["pinned_comment"] = ""
         return report
 
     def append_hashtag_chips(self, count: int = 4) -> Dict[str, Any]:
@@ -2712,21 +2740,50 @@ class DouyinScheduledPublisher:
                     record("HASHTAGS_APPENDED", **tag_append)
 
             t_step = time.monotonic()
-            # V4.2 P1-B：显式透传已核实商品标题（入参 product_title 或选品车 SKU_MATCHED
-            # 命中的真实卡片标题）——缺失时话题兜底只补中性词，绝不从正文比较句猜材质/季节。
+            # V4.2 P1-B + V4.3：显式透传已核实商品标题；保持 2 参数调用兼容外部桩函数，再于发布链路补齐含排期时段的五维标签审计与置顶评论校验。
             copy_report = self.verify_publish_copy_on_screen(
-                min_hashtags=hashtag_count, product_hint=verified_product_title)
+                min_hashtags=hashtag_count,
+                product_hint=verified_product_title,
+            )
             step_timings_ms["verify_copy"] = int((time.monotonic() - t_step) * 1000)
+            target_pub_time = schedule_time or ("11:45" if publish_mode in ("today", "tomorrow") else "")
+            norm_topics = (copy_report.get("normalized") or {}).get("topics") or extract_topics(
+                str(copy_report.get("text") or "")
+            )
+            five_dim_audit = audit_five_dim_tag_consistency(
+                asr_text=str(copy_report.get("text") or short_title or verified_product_title),
+                ocr_text=str(verified_product_title or short_title or copy_report.get("text") or ""),
+                title=str(copy_report.get("text") or short_title or verified_product_title),
+                hashtags=norm_topics,
+                publish_time=target_pub_time,
+            )
+            copy_report["five_dim_audit"] = five_dim_audit
             if copy_report.get("screen_text_found") and not copy_report.get("passed"):
                 return fail_closed(
                     "COPY_VERIFY_FAILED",
-                    "正文 #话题 数量或合规审计未达标",
+                    "正文 #话题 数量、合规审计或置顶评论校验未达标",
                     batch_id=batch_id,
                     problems=copy_report.get("problems", []),
+                    five_dim_audit=five_dim_audit,
                 )
+            pinned_seed = str(verified_product_title or short_title).strip()
+            pinned_comment = str(copy_report.get("pinned_comment") or "")
+            if pinned_seed and not pinned_comment:
+                try:
+                    pinned_comment = generate_pinned_comment(
+                        pinned_seed,
+                        category=str((copy_report.get("normalized") or {}).get("category") or ""),
+                    )
+                except AssertionError as pc_err:
+                    return fail_closed(
+                        "PINNED_COMMENT_FORBIDDEN",
+                        str(pc_err),
+                        batch_id=batch_id,
+                    )
             record("COPY_VERIFIED", hashtag_count=copy_report.get("hashtag_count"),
                    passed=copy_report.get("passed"),
-                   product_hint=verified_product_title)
+                   product_hint=verified_product_title,
+                   five_dim_score=five_dim_audit.get("total_score"))
 
             if publish_mode in ("today", "tomorrow"):
                 t_step = time.monotonic()
@@ -2749,6 +2806,8 @@ class DouyinScheduledPublisher:
                 "publish_mode": publish_mode,
                 "schedule": picker_result,
                 "copy_report": copy_report,
+                "five_dim_audit": copy_report.get("five_dim_audit"),
+                "pinned_comment": pinned_comment,
                 "screenshot": shot,
                 "states": states,
                 "step_timings_ms": step_timings_ms,
