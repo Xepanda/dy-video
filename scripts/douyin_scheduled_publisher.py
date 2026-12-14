@@ -1161,12 +1161,12 @@ def detect_douyin_publish_screen(xml_text: str) -> str:
     ):
         return "PUBLISH_PAGE"
 
-    # 5. 相册选片页（含「所有照片 / 往日回忆」或「全部 + 视频 + 图片」）
-    if has_any("所有照片", "往日回忆") or (has_any("全部") and has_any("视频") and has_any("图片")):
+    # 5. 相册选片页（含「所有照片 / 所有视频 / 往日回忆」或「全部 + 视频 + 图片」）
+    if has_any("所有照片", "所有视频", "往日回忆") or (has_any("全部") and has_any("视频") and has_any("图片")):
         return "ALBUM_PICKER"
 
-    # 6. 视频预览 / 剪辑页（含「下一步」及编辑工具）
-    if has_any("下一步") and has_any("剪辑", "音乐", "贴纸", "文字", "特效", "配音", "自动字幕", "封面", "选音乐"):
+    # 6. 视频预览 / 剪辑页（含「下一步」及编辑工具或「选择」确认按钮）
+    if has_any("下一步") and has_any("剪辑", "音乐", "贴纸", "文字", "特效", "配音", "自动字幕", "封面", "选音乐", "选择"):
         return "VIDEO_EDITOR"
 
     # 7. 拍摄页（含「相册」+「分段拍 / 选择音乐 / 创作灵感 / 特效 / 翻转」）
@@ -1198,7 +1198,7 @@ def find_album_first_media_node(xml_text: str) -> Optional[Dict[str, Any]]:
             continue
         x1, y1, x2, y2 = b
         w, h = x2 - x1, y2 - y1
-        if y1 < 300 or y2 > 2150 or w < 200 or h < 200:
+        if y1 < 220 or y2 > 2150 or w < 200 or h < 200 or w > 600:
             continue
         rid = (node.attrib.get("resource-id") or "").strip()
         if rid.endswith("root_view"):
@@ -1214,6 +1214,61 @@ def find_album_first_media_node(xml_text: str) -> Optional[Dict[str, Any]]:
         "bounds": bounds,
         "center_xy": [(bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2],
     }
+
+
+def find_growth_plan_ocr_action(
+    ocr_items: Sequence[Tuple[str, int, int]],
+) -> Optional[Dict[str, Any]]:
+    """根据「电商带货 / 新人成长计划」WebView 页的 OCR 识别结果决定下一步点击目标。
+
+    纯函数，严格区分：
+      1. 新人成长计划页：锚定「电商视频投稿享专属流量激励」行最近的「去发布」按钮（绝不误点「去备播 / 去学习」）；
+      2. 电商带货页：命中「新人成长计划」或「电商视频投稿」入口点击进入；
+      3. 电商带货页已渲染但无成长计划入口：返回 GROWTH_PLAN_UNAVAILABLE 供调用方 fail-closed。
+    """
+    items = [(str(t or "").strip(), int(cx), int(cy)) for t, cx, cy in (ocr_items or []) if str(t or "").strip()]
+    if not items:
+        return None
+
+    go_pub_btns = [it for it in items if it[0] == "去发布" or "去发布" in it[0]]
+    video_anchors = [
+        it for it in items
+        if any(kw in it[0] for kw in ("电商视频投稿", "电商视频", "专属流量激励", "专属流量"))
+    ]
+    has_growth_title = any("新人成长计划" in it[0] or "成长任务" in it[0] for it in items)
+
+    if go_pub_btns and video_anchors:
+        anchor_y = video_anchors[0][2]
+        best = min(go_pub_btns, key=lambda b: abs(b[2] - anchor_y))
+        return {
+            "action": "TAP_GROWTH_PLAN_PUBLISH",
+            "text": best[0],
+            "center_xy": [best[1], best[2]],
+        }
+    if go_pub_btns and has_growth_title:
+        return None
+
+    gp_entry = next((it for it in items if "新人成长计划" in it[0]), None)
+    if gp_entry:
+        return {
+            "action": "TAP_ECOMMERCE_GROWTH_PLAN",
+            "text": gp_entry[0],
+            "center_xy": [gp_entry[1], gp_entry[2]],
+        }
+    if video_anchors:
+        view_btns = [it for it in items if "去查看" in it[0]]
+        target = min(view_btns, key=lambda b: abs(b[2] - video_anchors[0][2])) if view_btns else video_anchors[0]
+        return {
+            "action": "TAP_ECOMMERCE_GROWTH_PLAN",
+            "text": target[0],
+            "center_xy": [target[1], target[2]],
+        }
+
+    ecommerce_markers = ("选品广场", "全部数据", "结算佣金", "结算有效订单", "爆品合伙人")
+    if sum(1 for it in items if any(mk in it[0] for mk in ecommerce_markers)) >= 2:
+        return {"action": "GROWTH_PLAN_UNAVAILABLE"}
+
+    return None
 
 
 # ── V3.9 跨日结转待排期队列（publish_queue.json，带文件锁与原子 fsync 写盘）──────
@@ -2175,31 +2230,87 @@ class DouyinScheduledPublisher:
             return {"text": txt, "center_xy": [cx, cy], "source": "ocr"}
         return None
 
+    def _ocr_scan_items(self, shot_name: str) -> List[Tuple[str, int, int]]:
+        """截屏并执行常驻 OCR，返回 `(text, cx, cy)` 列表（供 WebView/Lynx 页面导航）。"""
+        try:
+            shot = self.screencap(shot_name)
+            res, _ = self._get_ocr()(str(shot))
+        except Exception:
+            return []
+        items: List[Tuple[str, int, int]] = []
+        for item in res or []:
+            if len(item) < 2:
+                continue
+            txt = str(item[1] or "").strip()
+            if not txt:
+                continue
+            box = item[0]
+            cx = int(sum(float(p[0]) for p in box) / 4.0)
+            cy = int(sum(float(p[1]) for p in box) / 4.0)
+            items.append((txt, cx, cy))
+        return items
+
     def navigate_to_publish_page(
         self,
         *,
         step_timeout_sec: float = 12.0,
         pause_range: Tuple[float, float] = (1.2, 2.2),
+        entry_mode: str = "home_shoot",
+        allow_entry_fallback: bool = False,
     ) -> Dict[str, Any]:
-        """从分身抖音首页/拍摄页拟人自动导航至发布页（拍摄 → 相册 → 视频 → 首片 → 下一步 → 发布页）。"""
+        """从分身抖音拟人自动导航至发布页。
+
+        entry_mode:
+          - `growth_plan`：我 → 电商带货 → 新人成长计划 → 电商视频投稿享专属流量激励「去发布」（+15% 官方流量扶持入口）→ 所有视频 → 首片 → 下一步 → 发布页；
+          - `home_shoot`：首页拍摄 → 相册 → 视频 → 首片 → 下一步 → 发布页。
+        """
+        mode = str(entry_mode or "home_shoot").strip().lower()
+        if mode not in ("growth_plan", "home_shoot"):
+            raise ValueError(f"不支持的 entry_mode={entry_mode!r}，仅允许 growth_plan 或 home_shoot")
+        active_mode = mode
         t0 = time.monotonic()
         steps: List[str] = []
         video_tab_clicked = False
         thumbnail_clicked = False
-        budget_sec = max(float(step_timeout_sec) * 4.0, 30.0)
+        growth_plan_unavailable_hits = 0
+        budget_sec = max(float(step_timeout_sec) * 5.0, 40.0)
 
-        for idx in range(16):
+        for idx in range(20):
             if time.monotonic() - t0 > budget_sec:
                 break
             xml = self.dump_xml(f"_nav_{idx}.xml")
             screen = detect_douyin_publish_screen(xml)
             if screen == "PUBLISH_PAGE":
+                growth_plan_used = "TAP_GROWTH_PLAN_PUBLISH" in steps
+                if mode == "growth_plan" and not allow_entry_fallback and not growth_plan_used:
+                    raise RuntimeError(
+                        "GROWTH_PLAN_ENTRY_UNVERIFIED: 已落至发布页但未确认经过「新人成长计划 → 去发布」入口，按 fail-closed 阻断"
+                    )
                 return {
                     "screen": "PUBLISH_PAGE",
+                    "entry_mode": mode,
+                    "effective_entry_mode": active_mode,
+                    "growth_plan_used": growth_plan_used,
                     "steps": steps,
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 }
             if screen == "HOME_FEED":
+                if active_mode == "growth_plan":
+                    ec_btn = find_ui_node_by_text(xml, ("电商带货",), exact=False)
+                    if ec_btn:
+                        self.tap(ec_btn["center_xy"][0], ec_btn["center_xy"][1], wait=0.0)
+                        steps.append("TAP_PROFILE_ECOMMERCE")
+                        self._human_pause(pause_range)
+                        continue
+                    me_btn = self._find_node_with_ocr_fallback(
+                        xml, ("我，按钮", "我"), shot_name=f"_nav_{idx}.png", y_range=(2050, 2400)
+                    )
+                    if not me_btn:
+                        raise RuntimeError("首页未找到底栏「我」按钮，无法进入电商带货新人成长计划")
+                    self.tap(me_btn["center_xy"][0], me_btn["center_xy"][1], wait=0.0)
+                    steps.append("TAP_HOME_PROFILE")
+                    self._human_pause(pause_range)
+                    continue
                 btn = self._find_node_with_ocr_fallback(
                     xml, ("拍摄，按钮", "拍摄"), shot_name=f"_nav_{idx}.png", y_range=(1900, 2400)
                 )
@@ -2220,6 +2331,8 @@ class DouyinScheduledPublisher:
                 self._human_pause(pause_range)
                 continue
             if screen == "ALBUM_PICKER":
+                if "所有视频" in xml:
+                    video_tab_clicked = True
                 if not video_tab_clicked:
                     vtab = self._find_node_with_ocr_fallback(
                         xml, ("视频",), shot_name=f"_nav_{idx}.png", y_range=(200, 420), exact=True
@@ -2257,6 +2370,31 @@ class DouyinScheduledPublisher:
                 steps.append("TAP_EDITOR_NEXT")
                 self._human_pause(pause_range)
                 continue
+            if active_mode == "growth_plan":
+                ocr_items = self._ocr_scan_items(f"_nav_{idx}.png")
+                gp_act = find_growth_plan_ocr_action(ocr_items)
+                if gp_act:
+                    act_name = gp_act["action"]
+                    if act_name in ("TAP_ECOMMERCE_GROWTH_PLAN", "TAP_GROWTH_PLAN_PUBLISH"):
+                        cx, cy = gp_act["center_xy"]
+                        self.tap(cx, cy, wait=0.0)
+                        steps.append(act_name)
+                        self._human_pause(pause_range)
+                        continue
+                    if act_name == "GROWTH_PLAN_UNAVAILABLE":
+                        growth_plan_unavailable_hits += 1
+                        if growth_plan_unavailable_hits >= 2:
+                            if allow_entry_fallback:
+                                active_mode = "home_shoot"
+                                steps.append("ENTRY_FALLBACK_HOME_SHOOT")
+                                self.adb("shell", "input", "keyevent", "4", check=False)
+                                self._human_pause(pause_range)
+                                continue
+                            raise RuntimeError(
+                                "GROWTH_PLAN_ENTRY_UNAVAILABLE: 电商带货页未找到「新人成长计划」入口，按 fail-closed 阻断"
+                            )
+                        self._human_pause(pause_range)
+                        continue
             nxt = self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
             if nxt:
                 self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
@@ -2265,7 +2403,7 @@ class DouyinScheduledPublisher:
             elif pause_range[1] > 0:
                 time.sleep(0.4)
 
-        raise RuntimeError(f"前段导航超时未能落地发布页，已执行步骤={steps}")
+        raise RuntimeError(f"前段导航超时未能落地发布页（entry_mode={mode}），已执行步骤={steps}")
 
     def apply_custom_cover_from_album(
         self,
@@ -2559,6 +2697,8 @@ class DouyinScheduledPublisher:
         out_png: str = "publish_assist.png",
         step_timeout_sec: float = 12.0,
         auto_navigate: bool = True,
+        entry_mode: str = "growth_plan",
+        allow_entry_fallback: bool = False,
         ignore_local_quota: bool = False,
         queue_path: str = DEFAULT_PUBLISH_QUEUE_PATH,
         daily_quota: int = 2,
@@ -2638,11 +2778,41 @@ class DouyinScheduledPublisher:
 
             if auto_navigate:
                 t_step = time.monotonic()
-                nav_res = self.navigate_to_publish_page(
-                    step_timeout_sec=step_timeout_sec, pause_range=pause_range
-                )
+                try:
+                    nav_res = self.navigate_to_publish_page(
+                        step_timeout_sec=step_timeout_sec,
+                        pause_range=pause_range,
+                        entry_mode=entry_mode,
+                        allow_entry_fallback=allow_entry_fallback,
+                    )
+                except RuntimeError as nav_err:
+                    step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
+                    msg = str(nav_err)
+                    if "GROWTH_PLAN_ENTRY_UNVERIFIED" in msg:
+                        err_code = "GROWTH_PLAN_ENTRY_UNVERIFIED"
+                    elif "GROWTH_PLAN_ENTRY_UNAVAILABLE" in msg:
+                        err_code = "GROWTH_PLAN_ENTRY_UNAVAILABLE"
+                    else:
+                        err_code = "NAVIGATE_FAILED"
+                    return fail_closed(err_code, msg, batch_id=batch_id, entry_mode=entry_mode)
                 step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
-                record("NAVIGATED_TO_PUBLISH_PAGE", steps=nav_res.get("steps", []))
+                if (
+                    str(entry_mode or "").strip().lower() == "growth_plan"
+                    and not allow_entry_fallback
+                    and not bool(nav_res.get("growth_plan_used"))
+                ):
+                    return fail_closed(
+                        "GROWTH_PLAN_ENTRY_UNVERIFIED",
+                        "导航返回发布页但未证实经过「新人成长计划 → 去发布」入口（growth_plan_used=False），按 fail-closed 阻断",
+                        batch_id=batch_id,
+                        entry_mode=entry_mode,
+                    )
+                record(
+                    "NAVIGATED_TO_PUBLISH_PAGE",
+                    entry_mode=nav_res.get("entry_mode", entry_mode),
+                    growth_plan_used=bool(nav_res.get("growth_plan_used")),
+                    steps=nav_res.get("steps", []),
+                )
 
                 if cover:
                     t_step = time.monotonic()
@@ -2803,6 +2973,7 @@ class DouyinScheduledPublisher:
                 "serial": self.serial,
                 "backend": self.backend,
                 "batch_id": batch_id,
+                "entry_mode": entry_mode,
                 "publish_mode": publish_mode,
                 "schedule": picker_result,
                 "copy_report": copy_report,
@@ -2900,6 +3071,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="publish-assist 是否自动串联前段拟人导航（默认开启，可用 --no-auto-navigate 关闭）",
+    )
+    p.add_argument(
+        "--entry-mode",
+        choices=("growth_plan", "home_shoot"),
+        default="growth_plan",
+        help="publish-assist 发布入口模式：growth_plan=电商带货→新人成长计划→去发布（+15%流量扶持，默认），home_shoot=首页拍摄入口",
+    )
+    p.add_argument(
+        "--allow-entry-fallback",
+        action="store_true",
+        default=False,
+        help="growth_plan 入口过期或不可见时允许显式回退至 home_shoot（默认关闭，严格 fail-closed）",
     )
     p.add_argument(
         "--ignore-local-quota",
@@ -3062,6 +3245,8 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             hashtag_count=args.hashtag_count,
             out_png=args.out_png,
             auto_navigate=args.auto_navigate,
+            entry_mode=args.entry_mode,
+            allow_entry_fallback=args.allow_entry_fallback,
             ignore_local_quota=args.ignore_local_quota,
             queue_path=args.queue_path,
             daily_quota=args.daily_quota,
