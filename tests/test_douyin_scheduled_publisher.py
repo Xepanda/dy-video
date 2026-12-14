@@ -1474,5 +1474,111 @@ class TestV432UiSpeedup(unittest.TestCase):
         self.assertEqual(taps2, [])
 
 
+class TestPublishScreenPrecedence(unittest.TestCase):
+    """新版抖音发布页同含「AI智能封面」与「发布成功后将保存内容至本地」时不得误判为 COVER_EDITOR。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_publish_page_with_ai_cover_and_save_local_hint_returns_publish_page(self):
+        real_pub_xml = (
+            '<hierarchy><node content-desc="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="添加标题" bounds="[44,781][1058,867]" />'
+            '<node text="添加作品描述.." bounds="[44,867][1058,1165]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="限时日常" bounds="[360,2145][600,2266]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(real_pub_xml), "PUBLISH_PAGE")
+
+        modified_pub_xml = (
+            '<hierarchy><node content-desc="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="修改封面" bounds="[502,626][634,671]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(modified_pub_xml), "PUBLISH_PAGE")
+
+        minimal_ai_pub_xml = (
+            '<hierarchy><node content-desc="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(minimal_ai_pub_xml), "PUBLISH_PAGE")
+
+        draft_only_xml = (
+            '<hierarchy><node text="保存草稿" bounds="[40,2145][280,2266]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(draft_only_xml), "UNKNOWN")
+
+    def test_real_cover_editor_still_detected(self):
+        real_cover_xml = (
+            '<hierarchy><node text="取消" bounds="[44,112][220,189]" />'
+            '<node text="保存" bounds="[860,112][1036,189]" />'
+            '<node text="隐藏元素" bounds="[40,1200][200,1260]" />'
+            '<node text="相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="点击输入文字" bounds="[300,900][780,980]" />'
+            '<node text="文字样式" bounds="[40,1700][220,1760]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" />'
+            '<node text="封面模板" bounds="[300,2100][480,2160]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(real_cover_xml), "COVER_EDITOR")
+
+        talkback_cover_xml = (
+            '<hierarchy><node content-desc="保存，按钮" bounds="[860,112][1036,189]" />'
+            '<node text="+ 相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(talkback_cover_xml), "COVER_EDITOR")
+
+    def test_navigate_and_apply_cover_with_real_new_publish_page_xml(self):
+        pub_before_xml = (
+            '<hierarchy><node content-desc="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        pub_after_xml = (
+            '<hierarchy><node content-desc="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="修改封面" bounds="[502,626][634,671]" />'
+            '<node text="发布成功后将保存内容至本地" bounds="[306,2040][774,2117]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        cover_xml = (
+            '<hierarchy><node text="取消" bounds="[44,112][220,189]" />'
+            '<node text="保存" bounds="[860,112][1036,189]" />'
+            '<node text="相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        album_xml = (
+            '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" />'
+            '<node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>'
+        )
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub.dump_xml = lambda name: pub_before_xml
+        nav_res = pub.navigate_to_publish_page(entry_mode="home_shoot", pause_range=(0.0, 0.0))
+        self.assertEqual(nav_res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(nav_res["steps"], [])
+
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter([pub_before_xml, cover_xml, album_xml, cover_xml, pub_after_xml])
+        pub.dump_xml = lambda name: next(xml_seq)
+        cov_res = pub.apply_custom_cover_from_album(pause_range=(0.0, 0.0))
+        self.assertTrue(cov_res["cover_applied"])
+        self.assertEqual(cov_res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(
+            cov_res["steps"],
+            ["TAP_EDIT_COVER", "TAP_COVER_ALBUM", "TAP_COVER_FIRST_IMAGE", "TAP_COVER_SAVE"],
+        )
+        self.assertEqual(taps[0], (540, 648))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1177,10 +1177,14 @@ def detect_douyin_publish_screen(xml_text: str) -> str:
     tokens = _extract_xml_tokens(xml_text)
     if not tokens:
         return "UNKNOWN"
+    token_set = set(tokens)
     joined = "\n".join(tokens)
 
     def has_any(*kws: str) -> bool:
         return any(kw in joined for kw in kws)
+
+    def has_exact(*kws: str) -> bool:
+        return any(kw in token_set for kw in kws)
 
     # 1. 添加标签底部弹窗（含「添加标签」与「商品 / 添加作品同款商品 / 小程序」）
     if has_any("添加标签") and has_any("添加作品同款商品", "小程序", "影视演艺", "标签使用要求"):
@@ -1190,15 +1194,15 @@ def detect_douyin_publish_screen(xml_text: str) -> str:
     if has_any("选品车", "我的橱窗", "专属高佣", "商品橱窗", "搜索商品"):
         return "PRODUCT_SEARCH"
 
-    # 3. 封面编辑页（含「保存」+「智能封面 / 隐藏元素 / 文字样式 / 相册」）
-    if has_any("保存") and has_any("智能封面", "隐藏元素", "文字样式", "点击输入文字", "相册"):
-        return "COVER_EDITOR"
-
-    # 4. 发布页（含「编辑封面 / 修改封面 / AI 编辑封面 / AI智能封面」或「发作品」+「添加标签 / 添加作品描述」）
+    # 3. 发布页（须先于封面编辑页：新版发布页同含「AI智能封面」与「发布成功后将保存内容至本地」）
     if has_any("编辑封面", "修改封面", "AI 编辑封面", "AI智能封面") or (
         has_any("发作品") and has_any("添加标签", "添加作品描述", "限时日常", "添加标题")
     ):
         return "PUBLISH_PAGE"
+
+    # 4. 封面编辑页（须命中独立「保存」按钮 +「智能封面 / 隐藏元素 / 文字样式 / 相册」，避免被「保存草稿 / 保存内容至本地」误触发）
+    if has_exact("保存", "保存，按钮") and has_any("智能封面", "隐藏元素", "文字样式", "点击输入文字", "相册"):
+        return "COVER_EDITOR"
 
     # 5. 相册选片页（含「所有照片 / 所有视频 / 往日回忆」或「全部 + 视频 + 图片」）
     if has_any("所有照片", "所有视频", "往日回忆") or (has_any("全部") and has_any("视频") and has_any("图片")):
