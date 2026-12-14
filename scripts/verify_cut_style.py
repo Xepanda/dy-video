@@ -19,8 +19,9 @@ import yaml  # noqa: E402
 
 from src.tools.cut_style_rules import (  # noqa: E402
     check_audio_style, check_color_consistency, check_pacing_curve,
-    check_transition_style, measure_color_stats, measure_pacing,
-    resolve_audio_style, resolve_transition_style)
+    check_transition_style, is_bgm_detected, measure_band_levels_dbfs,
+    measure_color_stats, measure_pacing, resolve_audio_style,
+    resolve_transition_style)
 
 
 def _load_constraints(path: str) -> dict:
@@ -124,23 +125,13 @@ def _probe_audio(video: str):
     env = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1) + 1e-12)
     db = 20 * np.log10(env + 1e-9)
 
-    # 低频/中频比：语音主导为负，BGM 会显著抬高
-    import numpy.fft as fft
-    N, hopf = 1024, 512
-    frames = []
-    for i in range(0, len(x) - N, hopf):
-        frames.append(np.abs(fft.rfft(x[i:i + N] * np.hanning(N))))
-    if frames:
-        S = np.array(frames)
-        freqs = fft.rfftfreq(N, 1 / 16000)
-        def band(lo, hi):
-            m = (freqs >= lo) & (freqs < hi)
-            return 20 * np.log10(np.sqrt((S[:, m] ** 2).mean(axis=1)) + 1e-12)
-        low = float(band(20, 200).mean())
-        mid = float(band(200, 2000).mean())
-        low_mid = low - mid
-    else:
-        low_mid = None
+    # 低频/中频比：语音主导为负，BGM 会显著抬高。
+    # V4.2 P1-A：复用 cut_style_rules.measure_band_levels_dbfs（Parseval + 窗增益归一），
+    # 与 competitor_analyzer 共用同一实现——此前本脚本直接取未归一化 FFT 值，
+    # 同一音频会得到 +5.53dB 而 competitor 侧是 -36.99dBFS，软放行结论相反。
+    band = measure_band_levels_dbfs(x, sr=16000)
+    low_mid = band["low_mid_ratio_db"]
+    low_band_db = band["low_band_db"]
 
     # Boom 痕迹：45~90Hz 的**窄带**低频瞬态。
     # ⚠️ 不能用"前段电平比中位高 X dB"判定——主播正常大声说话同样满足该条件，
@@ -163,7 +154,8 @@ def _probe_audio(video: str):
         boom_ratio = target / max(neigh, 1e-12)
         boom = bool(boom_ratio > 3.0)
     return {"integrated_lufs": lufs, "lra": lra, "true_peak": peak,
-            "low_mid_ratio_db": low_mid, "boom_present": boom,
+            "low_mid_ratio_db": low_mid, "low_band_db": low_band_db,
+            "boom_present": boom,
             "boom_narrowband_ratio": boom_ratio,
             "envelope_db": db}
 
@@ -235,8 +227,10 @@ def main() -> int:
         "true_peak": au.get("true_peak"),
         "speech_ratio": speech_ratio,
         "boom_present": au.get("boom_present"),
-        "bgm_present": False,
+        # V4.2：BGM 判定与 R8 软放行同口径（此前硬编码 False 会让软放行永远不触发）
+        "bgm_present": is_bgm_detected(au.get("low_mid_ratio_db"), cons),
         "low_mid_ratio_db": au.get("low_mid_ratio_db"),
+        "bgm_level_db": au.get("low_band_db"),
     })
     print(f"\n[R8] I={au.get('integrated_lufs')} LUFS  LRA={au.get('lra')}  "
           f"TP={au.get('true_peak')}  低中频比={au.get('low_mid_ratio_db')} dB  "

@@ -51,6 +51,7 @@ def render_cover_with_meta(
         product_info=product_info,
         output_path=output_path,
         meta_output_path=meta_output_path,
+        cover_style=spec_data.get("cover_style") or None,
     )
     print(f"[COVER-TOOL] 高定封面渲染完成: {out}")
     return out, meta

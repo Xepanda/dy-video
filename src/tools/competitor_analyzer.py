@@ -27,14 +27,33 @@ import yaml
 
 from src.tools.cut_style_rules import (
     evaluate_style_plan,
+    is_bgm_detected,
+    measure_band_levels_dbfs,
     measure_color_stats,
     measure_pacing,
+    resolve_bgm_detection_threshold,
 )
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_CONSTRAINTS_PATH = os.path.join(PROJECT_ROOT, "contracts", "constraints.yaml")
 DEFAULT_PROFILE_PATH = os.path.join(PROJECT_ROOT, "contracts", "profiles", "womenswear.yaml")
 DEFAULT_PLAYBOOK_PATH = os.path.join(PROJECT_ROOT, "contracts", "competitor_playbooks.yaml")
+
+
+def _load_bgm_threshold_constraints() -> Dict[str, Any]:
+    """读取 constraints.audio_style（BGM 检测/软放行的唯一事实源）。
+
+    读取失败时返回空字典，交由 `resolve_bgm_detection_threshold` 走缺省口径。
+    """
+    try:
+        with open(DEFAULT_CONSTRAINTS_PATH, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+#: 模块级只读快照（供 `_probe_audio_style` 单测可直接 monkeypatch 覆盖）
+_BGM_THRESHOLD_CONSTRAINTS: Dict[str, Any] = _load_bgm_threshold_constraints()
 
 
 # ---------------------------------------------------------------- 纯函数工具（可离线单测）
@@ -593,10 +612,17 @@ def _detect_shots_and_transitions(video_path: str) -> Dict[str, Any]:
     }
 
 
-def _probe_audio_style(video_path: str) -> Dict[str, Any]:
-    """测量响度 (EBU R128)、LRA、真峰值、低中频比（BGM 检测）与 45~90Hz Boom 窄带比。"""
+def _probe_audio_style(video_path: str,
+                       constraints: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """测量响度 (EBU R128)、LRA、真峰值、低中频比（BGM 检测）与 45~90Hz Boom 窄带比。
+
+    `constraints` 用于 BGM 检出阈值——与 R8 软放行共用同一份
+    `slicing_rules.audio_style`；缺省时退回模块级快照。
+    """
     import numpy as np
     import numpy.fft as fft
+
+    bgm_c = constraints if constraints is not None else _BGM_THRESHOLD_CONSTRAINTS
 
     r = subprocess.run(
         ["ffmpeg", "-hide_banner", "-nostats", "-i", video_path, "-af", "ebur128=peak=true", "-f", "null", "-"],
@@ -638,27 +664,19 @@ def _probe_audio_style(video_path: str) -> Dict[str, Any]:
             "lra": lra,
             "true_peak": peak,
             "low_mid_ratio_db": None,
+            "bgm_level_db": None,
             "bgm_likely": False,
             "boom_present": False,
             "boom_narrowband_ratio": None,
         }
 
     x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    n_fft, hop = 1024, 512
-    spec_frames = [
-        np.abs(fft.rfft(x[i : i + n_fft] * np.hanning(n_fft)))
-        for i in range(0, max(0, len(x) - n_fft), hop)
-    ]
-    low_mid = None
-    if spec_frames:
-        S = np.array(spec_frames)
-        freqs = fft.rfftfreq(n_fft, 1.0 / 16000.0)
-
-        def _band_db(lo: float, hi: float) -> float:
-            mask = (freqs >= lo) & (freqs < hi)
-            return float(20.0 * np.log10(np.sqrt((S[:, mask] ** 2).mean(axis=1)) + 1e-12).mean())
-
-        low_mid = round(_band_db(20.0, 200.0) - _band_db(200.0, 2000.0), 2)
+    # V4.2 P1-A：频带电平测量复用 cut_style_rules.measure_band_levels_dbfs，
+    # 与 scripts/verify_cut_style.py 共用同一实现（含 Parseval + 窗增益归一），
+    # 杜绝两入口算法分叉导致同一音频得出相反的软放行结论。
+    band = measure_band_levels_dbfs(x, sr=16000)
+    low_mid = band["low_mid_ratio_db"]
+    low_band_db = band["low_band_db"]
 
     boom_ratio = None
     boom_present = False
@@ -675,15 +693,22 @@ def _probe_audio_style(video_path: str) -> Dict[str, Any]:
         boom_ratio = round(_b_rms(45.0, 90.0) / max(neigh, 1e-12), 2)
         boom_present = bool(boom_ratio > 3.0)
 
-    # 低中频比 > -15dB 往往说明存在明显 BGM 伴奏低频铺底（参考纯人声裸轨约 -21.2dB）
-    bgm_likely = bool(low_mid is not None and low_mid > -15.0)
+    # V4.2：BGM 判定阈值与 R8 软放行口径统一（唯一事实源 = constraints.audio_style）。
+    # 检出阈值（默认 -21.0 dB）严格低于软放行上限（默认 -18.0 dB），
+    # 保证"检出但极轻"的区间真实存在，软放行可被命中。
+    bgm_thresholds = resolve_bgm_detection_threshold(bgm_c)
+    bgm_likely = is_bgm_detected(low_mid, bgm_c)
     return {
         "has_audio": True,
         "integrated_lufs": lufs,
         "lra": lra,
         "true_peak": peak,
         "low_mid_ratio_db": low_mid,
+        "bgm_level_db": low_band_db,
         "bgm_likely": bgm_likely,
+        "bgm_detect_low_mid_ratio_db": bgm_thresholds["detect_low_mid_ratio_db"],
+        "bgm_subtle_low_mid_ratio_db": bgm_thresholds["subtle_low_mid_ratio_db"],
+        "bgm_subtle_max_level_db": bgm_thresholds["subtle_max_level_db"],
         "boom_present": boom_present,
         "boom_narrowband_ratio": boom_ratio,
     }
@@ -977,7 +1002,7 @@ def analyze_competitor_video(
     cut_times = shot_data["cut_times"]
 
     # 3. 音频风格与响度检测 (R8)
-    aud_style = _probe_audio_style(video_path)
+    aud_style = _probe_audio_style(video_path, constraints)
 
     # 4. 段间调色一致性 (R9)
     bounds = [(s["start_sec"], s["end_sec"]) for s in shots]
@@ -1090,6 +1115,8 @@ def analyze_competitor_video(
                 "boom_present": aud_style.get("boom_present"),
                 "bgm_present": aud_style.get("bgm_likely"),
                 "low_mid_ratio_db": aud_style.get("low_mid_ratio_db"),
+                # V4.2：把实测低频段电平一并传入，R8 软放行才可能真实命中
+                "bgm_level_db": aud_style.get("bgm_level_db"),
             },
             "color": color_stats,
             "pacing": pacing,

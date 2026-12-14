@@ -374,14 +374,14 @@ requirements:
 
   - id: R-C003
     source: "[CON] V4 音频响度"
-    title: 综合响度 -14 LUFS ±1.5，真峰值 ≤ -0.5 dBTP"
+    title: 综合响度 -10.5 LUFS ±1.5（V4.2 解除 -14 硬编码），真峰值 ≤ -0.5 dBTP"
     level: BLOCK
     status: implemented
     constraint_keys: ["audio.loudness_lufs", "audio.loudness_tolerance",
                       "audio.true_peak_max_dbtp"]
     qc_assertions: ["音频响度合规性"]
     code_symbols: []
-    note: 两遍 loudnorm 混流；⚠️ audio.sample_rate（48000）代码未读，实际由 ffmpeg 参数写死。
+    note: 两遍 loudnorm 混流；目标响度/真峰值由 constraints.audio 驱动（V4.2 起不再硬编码）；⚠️ audio.sample_rate（48000）代码未读，实际由 ffmpeg 参数写死。
 
   - id: R-C004
     source: "[CON] V5 字幕安全区"

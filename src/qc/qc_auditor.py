@@ -68,6 +68,300 @@ def _load_constraints(path: str = None) -> Dict[str, Any]:
         return yaml.safe_load(f) or {}
 
 
+# ---------------------------------------------------------------- V4.3 片头黑屏硬门禁
+
+#: 片头黑屏门禁缺省（contracts.yaml 的 video.opening_black_screen 覆盖）
+OPENING_BLACK_SCREEN_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "sample_times_sec": [0.0, 0.05, 0.15, 0.30, 0.50, 1.0, 2.0, 3.0],
+    "min_mean_luma": 28.0,
+    "max_dark_pixel_ratio": 0.70,
+    "dark_pixel_threshold": 16,
+    "min_p95_luma": 50.0,
+}
+
+
+def inspect_opening_black_screen(video_path: str,
+                                 cfg: Dict[str, Any] = None) -> Dict[str, Any]:
+    """片头首帧/前 3 秒黑屏探针（V4.3，独立可单测纯函数）。
+
+    用 cv2.VideoCapture 在 cfg["sample_times_sec"] 逐点取帧（自动忽略超出视频
+    总时长的采样点，至少保证采样第 0 帧），逐帧计算：
+      mean_luma / p95_luma / dark_ratio = (gray < dark_pixel_threshold).mean()
+    任一采样帧命中任一阈值即判定为黑屏（passed=False）。
+
+    返回 dict：passed / samples / violations / thresholds / error / enabled。
+    读取不到任何采样帧时按 fail-closed 处理（passed=False），宁可延迟也不放行。
+    """
+    conf = {**OPENING_BLACK_SCREEN_DEFAULTS, **(cfg or {})}
+    min_mean_luma = float(conf["min_mean_luma"])
+    max_dark_pixel_ratio = float(conf["max_dark_pixel_ratio"])
+    dark_pixel_threshold = int(conf["dark_pixel_threshold"])
+    min_p95_luma = float(conf["min_p95_luma"])
+    thresholds = {
+        "min_mean_luma": min_mean_luma,
+        "max_dark_pixel_ratio": max_dark_pixel_ratio,
+        "dark_pixel_threshold": dark_pixel_threshold,
+        "min_p95_luma": min_p95_luma,
+    }
+    sample_times = conf.get(
+        "sample_times_sec", OPENING_BLACK_SCREEN_DEFAULTS["sample_times_sec"])
+    result: Dict[str, Any] = {
+        "video_path": video_path,
+        "enabled": bool(conf.get("enabled", True)),
+        "passed": True,
+        "skipped": False,
+        "samples": [],
+        "violations": [],
+        "thresholds": thresholds,
+        "error": None,
+    }
+    if not result["enabled"]:
+        result["skipped"] = True
+        return result
+
+    try:
+        import cv2
+        import numpy as np
+    except Exception as e:  # noqa: BLE001
+        result["passed"] = False
+        result["error"] = f"cv2/numpy 不可用: {e}"
+        return result
+
+    try:
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            result["passed"] = False
+            result["error"] = f"无法打开视频: {video_path}"
+            return result
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = (total_frames / fps) if fps > 0 and total_frames > 0 else 0.0
+
+        requested = []
+        for t in (sample_times or [0.0]):
+            try:
+                requested.append(max(0.0, float(t)))
+            except (TypeError, ValueError):
+                continue
+        if not requested:
+            requested = [0.0]
+
+        picked: List[float] = []
+        for t in requested:
+            if duration > 0 and t > duration:
+                continue          # 超出视频总时长的采样点自动忽略
+            if t not in picked:
+                picked.append(t)
+        if not picked:
+            picked = [0.0]         # 至少采样第 0 帧
+
+        for t in sorted(picked):
+            idx = int(round(t * fps)) if fps > 0 else 0
+            idx = max(0, min(idx, max(0, total_frames - 1))) if total_frames > 0 else max(0, idx)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            mean_luma = float(gray.mean())
+            p95_luma = float(np.percentile(gray, 95))
+            dark_ratio = float((gray < dark_pixel_threshold).mean())
+            reasons = []
+            if mean_luma < min_mean_luma:
+                reasons.append(f"mean_luma={mean_luma:.2f} < {min_mean_luma}")
+            if dark_ratio > max_dark_pixel_ratio:
+                reasons.append(f"dark_ratio={dark_ratio:.3f} > {max_dark_pixel_ratio}")
+            if p95_luma < min_p95_luma:
+                reasons.append(f"p95_luma={p95_luma:.2f} < {min_p95_luma}")
+            sample = {
+                "t_sec": round(t, 3),
+                "frame_index": idx,
+                "mean_luma": round(mean_luma, 3),
+                "p95_luma": round(p95_luma, 3),
+                "dark_ratio": round(dark_ratio, 4),
+                "black": bool(reasons),
+            }
+            result["samples"].append(sample)
+            if reasons:
+                result["violations"].append(f"t={t:.2f}s: " + "; ".join(reasons))
+        cap.release()
+    except Exception as e:  # noqa: BLE001
+        result["passed"] = False
+        result["error"] = f"片头采样异常: {e}"
+        return result
+
+    if not result["samples"]:
+        result["passed"] = False
+        result["error"] = result["error"] or "未能读取任何片头采样帧"
+        return result
+
+    result["passed"] = not result["violations"]
+    return result
+
+
+# ---------------------------------------------------------------- V4.3 封面白边硬门禁
+
+#: 封面白边门禁缺省（contracts.yaml 的 cover.white_border 覆盖）
+COVER_WHITE_BORDER_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "white_luma_min": 238,
+    "white_sat_max": 20,
+    "edge_band_ratio": 0.05,
+    "sticker_band_ratio": 0.08,
+    "max_sticker_white_ratio": 0.35,
+    "max_edge_white_ratio": 0.90,
+    "natural_white_ratio": 0.90,
+}
+
+
+def inspect_cover_white_borders(cover_path: str,
+                                cover_meta: Dict[str, Any] = None,
+                                cfg: Dict[str, Any] = None) -> Dict[str, Any]:
+    """封面白边探针（V4.3，独立可单测纯函数）。
+
+    校验两类白柱边：
+      1. 全封面左右各 edge_band_ratio 宽的边缘条带近白占比
+         （> max_edge_white_ratio 判为柱状白边）；
+      2. cover_meta["elements"] 里每张 sticker_* 卡片内部左右各
+         sticker_band_ratio 宽条带的近白占比
+         （> max_sticker_white_ratio 判为白柱边；卡片整体近白占比
+           ≥ natural_white_ratio 时视为纯白自然背景例外，不拦截）。
+    近白判定：luma > white_luma_min 且 sat(max-min) < white_sat_max。
+
+    返回 dict：passed / violations / edge / stickers / thresholds / error。
+    """
+    conf = {**COVER_WHITE_BORDER_DEFAULTS, **(cfg or {})}
+    white_luma_min = float(conf["white_luma_min"])
+    white_sat_max = float(conf["white_sat_max"])
+    edge_band_ratio = float(conf["edge_band_ratio"])
+    sticker_band_ratio = float(conf["sticker_band_ratio"])
+    max_sticker_white_ratio = float(conf["max_sticker_white_ratio"])
+    max_edge_white_ratio = float(conf["max_edge_white_ratio"])
+    natural_white_ratio = float(conf["natural_white_ratio"])
+    thresholds = {
+        "white_luma_min": white_luma_min,
+        "white_sat_max": white_sat_max,
+        "edge_band_ratio": edge_band_ratio,
+        "sticker_band_ratio": sticker_band_ratio,
+        "max_sticker_white_ratio": max_sticker_white_ratio,
+        "max_edge_white_ratio": max_edge_white_ratio,
+        "natural_white_ratio": natural_white_ratio,
+    }
+    result: Dict[str, Any] = {
+        "cover_path": cover_path,
+        "enabled": bool(conf.get("enabled", True)),
+        "passed": True,
+        "skipped": False,
+        "violations": [],
+        "edge": {},
+        "stickers": [],
+        "thresholds": thresholds,
+        "error": None,
+    }
+    if not result["enabled"]:
+        result["skipped"] = True
+        return result
+
+    try:
+        import cv2
+        import numpy as np
+    except Exception as e:  # noqa: BLE001
+        result["passed"] = False
+        result["error"] = f"cv2/numpy 不可用: {e}"
+        return result
+
+    img = cv2_imread(cover_path)
+    if img is None:
+        result["passed"] = False
+        result["error"] = f"无法读取封面图像: {cover_path}"
+        return result
+
+    def _white_mask(bgr) -> Any:
+        # cv2_imread 返回 **BGR**：亮度权重必须按 B/G/R 通道取值
+        # （0.0722*B + 0.7152*G + 0.2126*R），否则红蓝通道被互换，
+        # 暖色/冷色商品的近白判定会系统性偏移。
+        bgr_i = bgr[..., :3].astype(np.int32)
+        lum = (0.0722 * bgr_i[..., 0] + 0.7152 * bgr_i[..., 1]
+               + 0.2126 * bgr_i[..., 2])
+        sat = bgr_i.max(axis=2) - bgr_i.min(axis=2)
+        return (lum > white_luma_min) & (sat < white_sat_max)
+
+    h, w = img.shape[:2]
+    white = _white_mask(img)
+
+    # —— 1) 全封面左右边缘条带 ——
+    band = max(2, int(w * edge_band_ratio))
+    left_ratio = float(white[:, :band].mean())
+    right_ratio = float(white[:, w - band:].mean())
+    result["edge"] = {
+        "band_px": band,
+        "left_white_ratio": round(left_ratio, 4),
+        "right_white_ratio": round(right_ratio, 4),
+    }
+    for side, ratio in (("左", left_ratio), ("右", right_ratio)):
+        if ratio > max_edge_white_ratio:
+            result["violations"].append(
+                f"全封面{side}侧 {edge_band_ratio:.0%} 边缘近白占比 {ratio:.3f} "
+                f"> {max_edge_white_ratio}（柱状白边）")
+
+    # —— 2) 贴图卡片内部左右条带 ——
+    elements = (cover_meta or {}).get("elements", {}) or {}
+    for key in sorted(k for k in elements if str(k).startswith("sticker_")):
+        box = elements[key].get("box") or []
+        if len(box) != 4:
+            continue
+        x0, y0, x1, y1 = (int(v) for v in box)
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        card = img[y0:y1, x0:x1]
+        card_white = white[y0:y1, x0:x1]
+        cw = x1 - x0
+        cb = max(2, int(cw * sticker_band_ratio))
+        l_ratio = float(card_white[:, :cb].mean())
+        r_ratio = float(card_white[:, cw - cb:].mean())
+        # 贴纸外缘有约 10px 羽化，会稀释最外侧条带的近白占比、漏检真实白柱边。
+        # 卡片足够宽（cw >= 40）时额外检测跳过外缘 4% 羽化后的**内移条带**，
+        # 取外/内两条带的 max 判定。
+        l_inner = r_inner = 0.0
+        pad = 0
+        if cw >= 40:
+            pad = max(2, int(cw * 0.04))
+            if cw - 2 * pad >= cb:
+                l_inner = float(card_white[:, pad:pad + cb].mean())
+                r_inner = float(card_white[:, cw - pad - cb:cw - pad].mean())
+        l_final = max(l_ratio, l_inner)
+        r_final = max(r_ratio, r_inner)
+        whole = float(card_white.mean())
+        natural_bg = whole >= natural_white_ratio
+        entry = {
+            "key": key,
+            "band_px": cb,
+            "pad_px": pad,
+            "left_white_ratio": round(l_final, 4),
+            "right_white_ratio": round(r_final, 4),
+            "left_outer_white_ratio": round(l_ratio, 4),
+            "right_outer_white_ratio": round(r_ratio, 4),
+            "left_inner_white_ratio": round(l_inner, 4),
+            "right_inner_white_ratio": round(r_inner, 4),
+            "card_white_ratio": round(whole, 4),
+            "natural_white_background": natural_bg,
+        }
+        result["stickers"].append(entry)
+        if natural_bg:
+            continue    # 纯白自然背景例外
+        for side, ratio in (("左", l_final), ("右", r_final)):
+            if ratio > max_sticker_white_ratio:
+                result["violations"].append(
+                    f"{key} 卡片{side}侧 {sticker_band_ratio:.0%} 条带近白占比 "
+                    f"{ratio:.3f} > {max_sticker_white_ratio}（白柱边）")
+
+    result["passed"] = not result["violations"]
+    return result
+
+
 class QcAuditor:
     """constraints 驱动的分级质检门禁。"""
 
@@ -441,6 +735,8 @@ class QcAuditor:
 
         # ---- B6 黑帧（blackdetect）----
         self._audit_black_frames(video_path, video_c)
+        # ---- B6.1 片头首帧/前 3 秒黑屏硬门禁（V4.3 防复发）----
+        self._audit_opening_black_screen(video_path, video_c)
         # 音画同步抽检（2026-10-24 接入，av_sync_error_max_ms 此前是死键）
         self._audit_av_sync(video_path, video_c)
 
@@ -570,7 +866,7 @@ class QcAuditor:
 
         # ---- B10a 封面尺寸比例与非黑屏底图校验（抖音竖版 3:4 1080x1440 + 零黑屏门禁）----
         if cover_path and os.path.exists(cover_path):
-            self._audit_cover_visual_health(cover_path, self.constraints.get("cover", {}) or {})
+            self.audit_cover(cover_path, cover_meta_path)
 
         # ---- B10 封面渲染几何复测 ----
         if cover_meta_path and os.path.exists(cover_meta_path):
@@ -645,9 +941,61 @@ class QcAuditor:
 
     # ------------------------------------------------------------ 子审计
 
+    def _audit_opening_black_screen(self, video_path: str,
+                                    video_c: Dict[str, Any]) -> None:
+        """片头首帧/前 3 秒黑屏硬门禁（V4.3，BLOCK 级）。
+
+        消费 constraints.video.opening_black_screen；命中即拦截交付。
+        """
+        obs_c = video_c.get("opening_black_screen", {}) or {}
+        # 逐键显式消费（阈值只改 contracts.yaml，不改代码）
+        probe_cfg = {
+            "enabled": obs_c.get("enabled", True),
+            "sample_times_sec": obs_c.get(
+                "sample_times_sec", OPENING_BLACK_SCREEN_DEFAULTS["sample_times_sec"]),
+            "min_mean_luma": obs_c.get(
+                "min_mean_luma", OPENING_BLACK_SCREEN_DEFAULTS["min_mean_luma"]),
+            "max_dark_pixel_ratio": obs_c.get(
+                "max_dark_pixel_ratio", OPENING_BLACK_SCREEN_DEFAULTS["max_dark_pixel_ratio"]),
+            "dark_pixel_threshold": obs_c.get(
+                "dark_pixel_threshold", OPENING_BLACK_SCREEN_DEFAULTS["dark_pixel_threshold"]),
+            "min_p95_luma": obs_c.get(
+                "min_p95_luma", OPENING_BLACK_SCREEN_DEFAULTS["min_p95_luma"]),
+        }
+        if not probe_cfg["enabled"]:
+            self._skip("片头首帧/前3秒无黑屏", "约束 video.opening_black_screen 未启用",
+                       metric_key="video.opening_black_screen")
+            return
+        res = inspect_opening_black_screen(video_path, probe_cfg)
+        if res.get("skipped"):
+            self._skip("片头首帧/前3秒无黑屏", "约束未启用",
+                       metric_key="video.opening_black_screen")
+            return
+        if res.get("error"):
+            self._assert(False, "片头首帧/前3秒无黑屏",
+                         f"片头采样失败: {res['error']}",
+                         metric_key="video.opening_black_screen",
+                         measured=None, threshold=res.get("thresholds"))
+            return
+        n = len(res.get("samples") or [])
+        if not res.get("passed"):
+            self._assert(False, "片头首帧/前3秒无黑屏",
+                         f"采样 {n} 帧，命中黑屏 {len(res['violations'])} 处: "
+                         + " | ".join(res["violations"][:3]),
+                         metric_key="video.opening_black_screen",
+                         measured=res["samples"][0] if res.get("samples") else None,
+                         threshold=res.get("thresholds"))
+            return
+        first = res["samples"][0]
+        self._assert(True, "片头首帧/前3秒无黑屏",
+                     f"采样 {n} 帧全部达标（首帧 mean={first['mean_luma']:.1f} "
+                     f"p95={first['p95_luma']:.1f} dark={first['dark_ratio']:.3f}）",
+                     metric_key="video.opening_black_screen",
+                     measured=first, threshold=res.get("thresholds"))
+
     def _audit_loudness(self, video_path: str, audio_c: Dict[str, Any]) -> None:
         """ebur128 响度与真峰值测量。"""
-        target = audio_c.get("loudness_lufs", -14)
+        target = audio_c.get("loudness_lufs", -10.5)
         tol = audio_c.get("loudness_tolerance", 1.5)
         tp_max = audio_c.get("true_peak_max_dbtp", -0.5)
         try:
@@ -1074,6 +1422,77 @@ class QcAuditor:
                              metric_key="final_asr_verify",
                              measured=c.get("measured"), threshold=c.get("threshold"))
 
+    def audit_cover(self, cover_path: str, cover_meta_path: str = None) -> None:
+        """封面专项门禁入口（V4.3）：尺寸/非黑屏 + 白边硬门禁。
+
+        供 audit_final_deliverables 与单测复用；cover_meta_path 缺失时白边项
+        仍会校验全封面左右边缘条带（贴图卡片条带无对象则跳过）。
+        """
+        self._audit_cover_visual_health(cover_path, self.constraints.get("cover", {}) or {})
+        self._audit_cover_white_borders(cover_path, cover_meta_path)
+
+    def _audit_cover_white_borders(self, cover_path: str,
+                                   cover_meta_path: str = None) -> None:
+        """封面白边硬门禁（V4.3，BLOCK 级）。
+
+        消费 constraints.cover.white_border；命中柱状白边或贴图卡片左右白条即拦截。
+        """
+        wb_c = (self.constraints.get("cover", {}) or {}).get("white_border", {}) or {}
+        # 逐键显式消费（阈值只改 contracts.yaml，不改代码）
+        probe_cfg = {
+            "enabled": wb_c.get("enabled", COVER_WHITE_BORDER_DEFAULTS["enabled"]),
+            "white_luma_min": wb_c.get(
+                "white_luma_min", COVER_WHITE_BORDER_DEFAULTS["white_luma_min"]),
+            "white_sat_max": wb_c.get(
+                "white_sat_max", COVER_WHITE_BORDER_DEFAULTS["white_sat_max"]),
+            "edge_band_ratio": wb_c.get(
+                "edge_band_ratio", COVER_WHITE_BORDER_DEFAULTS["edge_band_ratio"]),
+            "sticker_band_ratio": wb_c.get(
+                "sticker_band_ratio", COVER_WHITE_BORDER_DEFAULTS["sticker_band_ratio"]),
+            "max_sticker_white_ratio": wb_c.get(
+                "max_sticker_white_ratio",
+                COVER_WHITE_BORDER_DEFAULTS["max_sticker_white_ratio"]),
+            "max_edge_white_ratio": wb_c.get(
+                "max_edge_white_ratio", COVER_WHITE_BORDER_DEFAULTS["max_edge_white_ratio"]),
+            "natural_white_ratio": wb_c.get(
+                "natural_white_ratio", COVER_WHITE_BORDER_DEFAULTS["natural_white_ratio"]),
+        }
+        if not probe_cfg["enabled"]:
+            self._skip("封面白边门禁", "约束 cover.white_border 未启用",
+                       metric_key="cover.white_border")
+            return
+        cover_meta: Dict[str, Any] = {}
+        if cover_meta_path and os.path.exists(cover_meta_path):
+            try:
+                with open(cover_meta_path, "r", encoding="utf-8") as f:
+                    cover_meta = json.load(f)
+            except Exception as e:  # noqa: BLE001
+                cover_meta = {}
+                print(f"[QC] cover meta 解析失败（白边门禁降级为仅全图边缘）: {e}")
+        res = inspect_cover_white_borders(cover_path, cover_meta, probe_cfg)
+        if res.get("skipped"):
+            self._skip("封面白边门禁", "约束未启用", metric_key="cover.white_border")
+            return
+        if res.get("error"):
+            self._assert(False, "封面白边门禁", f"白边检测失败: {res['error']}",
+                         metric_key="cover.white_border",
+                         measured=None, threshold=res.get("thresholds"))
+            return
+        edge = res.get("edge") or {}
+        if not res.get("passed"):
+            self._assert(False, "封面白边门禁",
+                         f"命中白边 {len(res['violations'])} 处: "
+                         + " | ".join(res["violations"][:3]),
+                         metric_key="cover.white_border",
+                         measured=edge, threshold=res.get("thresholds"))
+            return
+        self._assert(True, "封面白边门禁",
+                     f"全封面左右 {probe_cfg['edge_band_ratio']:.0%} 边缘近白占比 "
+                     f"L={edge.get('left_white_ratio')} R={edge.get('right_white_ratio')}；"
+                     f"贴图卡片 {len(res.get('stickers') or [])} 张均无白柱边",
+                     metric_key="cover.white_border",
+                     measured=edge, threshold=res.get("thresholds"))
+
     def _audit_cover_visual_health(self, cover_path: str, cover_c: Dict[str, Any]) -> None:
         """封面尺寸比例（抖音竖版 3:4 1080x1440）与非黑屏底图门禁（BLOCK）。"""
         exp_res = cover_c.get("resolution") or [1080, 1440]
@@ -1197,6 +1616,11 @@ class QcAuditor:
         """封面商品名区域金色色相复测（决策 2）。"""
         with open(cover_meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
+        if str(meta.get("cover_style") or "") == "clean_natural":
+            self._skip("封面商品名金色色相",
+                       "clean_natural 自然帧封面（A/B 模式）不叠烫金大字，本项无检查对象",
+                       metric_key="text.product_name_hue_range")
+            return
         prod = meta.get("elements", {}).get("product_name", {})
         if not prod:
             self._assert(False, "封面商品名金色色相", "缺少商品名 meta")

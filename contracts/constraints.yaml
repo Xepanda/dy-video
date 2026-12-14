@@ -2,10 +2,21 @@
 # 依据《会议纪要》+ 2026-10-20 客户决策编制；每个 metric key 在 constraints_map.md 登记纪要原文。
 # 规则：阈值只改本文件，不改代码；本文件版本进入缓存键与 QC 报告。
 
-version: 1.9
-updated: "2026-12-02"
+version: 1.11
+updated: "2026-12-14"
 
 # ============ 变更记录 ============
+# v1.11 (2026-12-14) V4.3 过夜全链路品控升级：
+#   - video 新增 opening_black_screen 段（片头首帧/前 3 秒黑屏硬门禁，
+#     QC 与渲染阶段出口双消费，命中即自动熔断重渲染）；
+#   - cover 新增 white_border 段（封面白边硬门禁阈值）。
+# v1.10 (2026-12-02) V4.2 解除机审压流外科止血：
+#   - fade_effect.fade_in_sec 0.3 → 0.0（消灭第 0 帧黑屏淡入，片尾淡出保留）；
+#   - 解除 -14 LUFS 硬编码：audio.loudness_lufs 与
+#     slicing_rules.audio_style.target_lufs 统一为 -10.5，渲染端/QC 同口径；
+#   - audio_style 新增 allow_subtle_bgm / bgm_subtle_* 软校验键，允许极轻氛围 BGM；
+#   - 新增 dedup_profile 段（低损视听轻去重滤镜链，默认开启、可一键关闭）；
+#   - cover 新增 cover_style（gold_template | clean_natural）A/B 模式开关。
 # v1.4 (2026-10-27) 工作流重构（反馈驱动）：
 #   - 封面全幅底图：normalize_subject_framing 黑画布放置改为
 #     max(构图scale, 填充scale) 全幅覆盖，顶部黑边根因消除；
@@ -59,8 +70,27 @@ hook_card:
 cover:
   resolution: [1080, 1440]        # 抖音竖版封面标准 3:4（与 9:16 1080x1920 视频分离，上传创作者平台/主页零裁切）
   aspect_ratio: "3:4"
+  # V4.2 封面 A/B 模式：gold_template（默认，烫金大字版）| clean_natural（纯净自然高清帧，零大字/极简 4~6 字）
+  cover_style: "gold_template"
+  clean_natural:
+    max_title_chars: 6            # 极简标题字数上限（0 = 完全不叠字）
+    title_anchor: "bottom"        # bottom（画幅下 1/6 区域）| none
+    title_font_size: 56
+    title_bottom_margin_px: 180   # V4.3 标题距底留白下限（避让抖音主页网格左下角播放数角标）
+    scrim_top_ratio: 0.0          # 自然帧模式不压顶部渐变遮罩（0 = 关闭）
+    scrim_bottom_ratio: 0.0       # 自然帧模式不压底部渐变遮罩（0 = 关闭）
   blank_std_min: 14.0             # 封面底图内容活性下限（BLOCK：严禁黑屏/纯色占位封面）
   blank_mean_min: 22.0            # 封面底图平均亮度下限（BLOCK：严禁暗黑空图）
+  # V4.3 封面白边硬门禁（久一坊 1000×1000 商品图预烤白柱边根治）
+  white_border:
+    enabled: true
+    white_luma_min: 238           # 近白判定：亮度下限（luma > 此值）
+    white_sat_max: 20             # 近白判定：饱和度上限（max-min < 此值）
+    edge_band_ratio: 0.05         # 全封面左右边缘条带宽度占比
+    sticker_band_ratio: 0.08      # 贴图卡片内部左右条带宽度占比
+    max_sticker_white_ratio: 0.35 # 贴图条带近白占比上限（超出即 BLOCK；实盘羽化稀释漏检后收紧）
+    max_edge_white_ratio: 0.90    # 全图左右柱状白边近白占比上限（超出即 BLOCK）
+    natural_white_ratio: 0.90     # 卡片整体近白占比 ≥ 此值视为纯白自然背景例外
   sharpness_min: 100              # C1 归一化放大后清晰度门禁（兼容浅景深直播间虚化背景，仍拦截运动糊脸）
   sharpness_min_720p: 45          # C1 720p 源分级门禁（上采样 1.5x 插值平滑，默认取 max(地板, sharpness_min*0.45)）
   sharp_admission_min: 20         # C1 扫描期清晰度绝对地板（配合主体 ROI 清晰度与相对分位校准，避免误杀大光圈直播间）
@@ -274,6 +304,16 @@ video:
   av_sync_error_max_ms: 40        # ⚠️ 未接线：PTS 归零已保证物理同步，但无独立量化断言
   black_frame_max_ratio: 0.0      # V6 黑帧占比 ✅ 已接线
   blackdetect_min_duration: 0.1   # V6 blackdetect 最短黑帧时长(s)
+  # V4.3 片头首帧/前 3 秒黑屏硬门禁（防复发自动熔断）
+  # 采样点在片头 0~3s 密集分布；任一采样帧命中任一阈值即 BLOCK，
+  # 渲染阶段出口同样消费本段（命中即强制 fade_in_sec=0 重渲染 1 次）。
+  opening_black_screen:
+    enabled: true
+    sample_times_sec: [0.0, 0.05, 0.15, 0.30, 0.50, 1.0, 2.0, 3.0]
+    min_mean_luma: 28.0          # 采样帧平均亮度下限
+    max_dark_pixel_ratio: 0.70    # 暗像素（gray < dark_pixel_threshold）占比上限
+    dark_pixel_threshold: 16      # 暗像素灰度阈值
+    min_p95_luma: 50.0            # 采样帧 95 分位亮度下限
   # 分镜漏斗配额（build_plan 选段约束；节奏指导，默认 WARN 不拦截——
   # 纪要仅硬性要求总时长 45-65s；类目稀薄素材不应被一票否决。
   # funnel_enforce_level 可升为 BLOCK（需附回归结果，阈值变更纪律）
@@ -409,10 +449,20 @@ slicing_rules:
     enabled: true
     # 是否叠加背景音乐（参考片无 → false）
     bgm_enabled: false
+    # V4.2：允许极轻氛围 BGM（软校验）。bgm_enabled=false 时若实测仅检出
+    # 低于阈值的极轻声纹掩蔽 BGM，只记提示不判 FAIL，避免误报。
+    allow_subtle_bgm: true
+    # BGM **检出**阈值（低中频比，dB）：纯人声裸轨实测约 -21.2dB，
+    # 故高于 -21.0 才判"检出 BGM"。必须严格低于下面的软放行上限，
+    # 否则"检出但极轻"的区间为空，软放行永远不可能命中。
+    bgm_detect_low_mid_ratio_db: -21.0
+    bgm_subtle_max_level_db: -30.0        # 实测 BGM 电平 ≤ 此值视为"极轻"
+    bgm_subtle_low_mid_ratio_db: -18.0    # 低频/中频比 ≤ 此值视为无音乐床特征
     # 是否叠加 Boom/转场音效（参考片无 → false）
     boom_sfx_enabled: false
-    # 目标综合响度（EBU R128）。参考片 -15.3 LUFS。
-    target_lufs: -15.0
+    # 目标综合响度（EBU R128）。参考片实测 -15.3 LUFS，V4.2 起统一上调至 -10.5
+    # （与 audio.loudness_lufs 同口径，解除 -14 硬编码）。
+    target_lufs: -10.5
     lufs_tolerance: 1.5
     # 响度动态范围上限（LU）。参考片 1.5 LU——极窄，说明做过标准化压缩。
     max_lra: 4.0
@@ -474,12 +524,27 @@ slicing_rules:
     min_duration_ratio: 4.0      # 最长段/最短段 时长比值下限
     enforce_level: WARN
 
-# ============ 音频约束（V4）============
+# ============ 音频约束（V4；V4.2 统一 -10.5 LUFS）============
+# V4.2（2026-12-02）：解除 -14 LUFS 硬编码——渲染链与 QC 一律读本段，
+# 并与 slicing_rules.audio_style.target_lufs 保持同一口径（-10.5）。
 audio:
-  loudness_lufs: -14              # V4 EBU R128 综合响度
+  loudness_lufs: -10.5            # V4.2 EBU R128 综合响度目标
   loudness_tolerance: 1.5
   true_peak_max_dbtp: -0.5        # V4 真峰值
   sample_rate: 48000
+
+# ============ 低损视听轻去重滤镜链（V4.2 新增，默认开启）============
+# 目的：在不改变分辨率 / 画幅安全区 / 人眼观感的前提下，让成片与"同素材直发"
+# 在容器指纹与像素级哈希上产生稳定差异，规避平台查重压流。
+# 关闭方式：dedup_profile.enabled = false（一键对比测试）。
+dedup_profile:
+  enabled: true
+  strip_metadata: true            # -map_metadata -1 擦除容器/编码器指纹
+  micro_zoom_range: [1.03, 1.05]  # 微缩放倍率区间（按输入稳定种子取值，居中裁切回精确 1080x1920）
+  eq_perturb: true                # 叠加极轻 eq 微扰
+  eq_brightness: 0.01
+  eq_contrast: 1.02
+  eq_saturation: 1.03
 
 # ============ 价格约束（决策 3，V8）============
 price:
@@ -555,9 +620,11 @@ magnifier_effect:
   require_face_clear: true      # 圆圈不得覆盖面部（与 overlay_face_safety 联动）
 
 # ============ 全片头尾淡入淡出（2026-10-27 新增）============
+# V4.2：片头 fade_in 归零——第 0 帧黑屏淡入会被机审判定为低质/黑帧风险，
+# 片头必须首帧即正片；片尾淡出保留。
 fade_effect:
   enabled: true
-  fade_in_sec: 0.3              # 片头黑场淡入
+  fade_in_sec: 0.0              # V4.2 片头黑场淡入取消（首帧即正片）
   fade_out_sec: 0.3             # 片尾淡出
 
 # ============ 违规词库与处理（2026-10-27 新增，反馈驱动）============
