@@ -3076,7 +3076,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--entry-mode",
         choices=("growth_plan", "home_shoot"),
         default="growth_plan",
-        help="publish-assist 发布入口模式：growth_plan=电商带货→新人成长计划→去发布（+15%流量扶持，默认），home_shoot=首页拍摄入口",
+        help="publish-assist 发布入口模式：growth_plan=电商带货→新人成长计划→去发布（+15%%流量扶持，默认），home_shoot=首页拍摄入口",
     )
     p.add_argument(
         "--allow-entry-fallback",
