@@ -1065,5 +1065,127 @@ class TestV42TopicNormalization(unittest.TestCase):
                          f"CLI 必须透传 --product-title: {captured}")
 
 
+class TestGrowthPlanEntryNavigation(unittest.TestCase):
+    """V4.3.1 新人成长计划「去发布」(+15% 官方流量扶持) 导航入口单测。"""
+
+    def test_detect_screen_and_first_thumb_on_growth_plan_all_videos(self):
+        xml = (
+            '<hierarchy>'
+            '<node clickable="true" bounds="[0,90][1080,239]" />'
+            '<node text="所有视频" bounds="[410,104][598,225]" />'
+            '<node clickable="true" bounds="[0,239][357,596]" />'
+            '<node clickable="true" bounds="[361,239][718,596]" />'
+            '</hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(xml), "ALBUM_PICKER")
+        thumb = dsp.find_album_first_media_node(xml)
+        self.assertIsNotNone(thumb)
+        self.assertEqual(thumb["bounds"], [0, 239, 357, 596])
+
+        preview_xml = (
+            '<hierarchy>'
+            '<node text="下一步" bounds="[800,2100][1020,2220]" />'
+            '<node text="选择" bounds="[50,2100][200,2220]" />'
+            '</hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(preview_xml), "VIDEO_EDITOR")
+
+    def test_find_growth_plan_ocr_action_picks_video_publish_not_live_or_study(self):
+        growth_items = [
+            ("新人成长计划", 539, 244),
+            ("电商视频投稿享专属流量激励", 325, 724),
+            ("去发布", 919, 752),
+            ("电商开播享专属流量激励", 288, 881),
+            ("去备播", 919, 931),
+            ("学习电商规则课程", 232, 1082),
+            ("去学习", 918, 1110),
+        ]
+        act = dsp.find_growth_plan_ocr_action(growth_items)
+        self.assertEqual(act["action"], "TAP_GROWTH_PLAN_PUBLISH")
+        self.assertEqual(act["center_xy"], [919, 752])
+
+        ecom_items = [
+            ("全部数据", 160, 613),
+            ("新人成长计划", 200, 1228),
+            ("电商视频投稿享专属流量激励", 308, 1322),
+            ("去查看", 911, 1349),
+            ("选品广场", 153, 1684),
+        ]
+        act2 = dsp.find_growth_plan_ocr_action(ecom_items)
+        self.assertEqual(act2["action"], "TAP_ECOMMERCE_GROWTH_PLAN")
+        self.assertEqual(act2["center_xy"], [200, 1228])
+
+        expired_items = [
+            ("全部数据", 160, 613),
+            ("结算佣金》", 915, 771),
+            ("选品广场", 153, 1684),
+        ]
+        act3 = dsp.find_growth_plan_ocr_action(expired_items)
+        self.assertEqual(act3["action"], "GROWTH_PLAN_UNAVAILABLE")
+
+    def test_navigate_to_publish_page_growth_plan_full_sequence(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+
+        xml_seq = iter([
+            '<hierarchy><node content-desc="拍摄，按钮" bounds="[432,2162][647,2296]" />'
+            '<node text="我" content-desc="我，按钮" bounds="[949,2197][995,2260]" /></hierarchy>',
+            '<hierarchy><node content-desc="拍摄，按钮" bounds="[432,2162][647,2296]" />'
+            '<node content-desc="电商带货" bounds="[44,1162][187,1294]" /></hierarchy>',
+            '<hierarchy><node class="android.webkit.WebView" bounds="[0,0][1080,2340]" /></hierarchy>',
+            '<hierarchy><node class="android.webkit.WebView" bounds="[0,0][1080,2340]" /></hierarchy>',
+            '<hierarchy><node text="所有视频" bounds="[410,104][598,225]" />'
+            '<node clickable="true" bounds="[0,239][357,596]" /></hierarchy>',
+            '<hierarchy><node text="下一步" bounds="[820,2100][1040,2220]" />'
+            '<node text="选择" bounds="[40,2100][180,2220]" /></hierarchy>',
+            '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+        ])
+        ocr_seq = iter([
+            [("全部数据", 160, 613), ("新人成长计划", 200, 1228), ("选品广场", 153, 1684)],
+            [("新人成长计划", 539, 244), ("电商视频投稿享专属流量激励", 325, 724), ("去发布", 919, 752)],
+        ])
+        pub.dump_xml = lambda name: next(xml_seq)
+        pub._ocr_scan_items = lambda name: next(ocr_seq)
+
+        res = pub.navigate_to_publish_page(pause_range=(0.0, 0.0), entry_mode="growth_plan")
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(res["entry_mode"], "growth_plan")
+        self.assertTrue(res["growth_plan_used"])
+        self.assertEqual(
+            res["steps"],
+            [
+                "TAP_HOME_PROFILE",
+                "TAP_PROFILE_ECOMMERCE",
+                "TAP_ECOMMERCE_GROWTH_PLAN",
+                "TAP_GROWTH_PLAN_PUBLISH",
+                "TAP_ALBUM_FIRST_VIDEO",
+                "TAP_EDITOR_NEXT",
+            ],
+        )
+        self.assertEqual(taps[2], (200, 1228))
+        self.assertEqual(taps[3], (919, 752))
+        self.assertEqual(taps[4], (178, 417))
+
+    def test_growth_plan_unavailable_fails_closed_by_default(self):
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.dump_xml = lambda name: '<hierarchy><node class="android.webkit.WebView" /></hierarchy>'
+        pub._ocr_scan_items = lambda name: [
+            ("全部数据", 160, 613),
+            ("结算佣金》", 915, 771),
+            ("选品广场", 153, 1684),
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            pub.navigate_to_publish_page(pause_range=(0.0, 0.0), entry_mode="growth_plan")
+        self.assertIn("GROWTH_PLAN_ENTRY_UNAVAILABLE", str(ctx.exception))
+
+    def test_cli_entry_mode_defaults_to_growth_plan(self):
+        args = dsp.build_arg_parser().parse_args(["--action", "publish-assist"])
+        self.assertEqual(args.entry_mode, "growth_plan")
+        self.assertFalse(args.allow_entry_fallback)
+
+
 if __name__ == "__main__":
     unittest.main()
