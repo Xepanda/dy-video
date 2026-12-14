@@ -782,6 +782,7 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
             sku_id="DY26651",
             short_title="立领腰带中长大衣",
             publish_mode="immediate",
+            entry_mode="home_shoot",
             queue_path=str(qpath),
             pause_range=(0.0, 0.0),
         )
@@ -1185,6 +1186,47 @@ class TestGrowthPlanEntryNavigation(unittest.TestCase):
         args = dsp.build_arg_parser().parse_args(["--action", "publish-assist"])
         self.assertEqual(args.entry_mode, "growth_plan")
         self.assertFalse(args.allow_entry_fallback)
+
+    def test_growth_plan_blocks_unverified_publish_page_entry(self):
+        """P1 回归：已在发布页且未经过「新人成长计划 → 去发布」时，导航与 publish_assist 均 fail-closed 阻断。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
+        pub.dump_xml = lambda name: (
+            '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            pub.navigate_to_publish_page(pause_range=(0.0, 0.0), entry_mode="growth_plan")
+        self.assertIn("GROWTH_PLAN_ENTRY_UNVERIFIED", str(ctx.exception))
+
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
+        pub2._backend.close = mock.Mock()
+        pub2.launch_cloned_douyin = lambda: None
+        pub2.screencap = lambda name: Path("mock.png")
+        pub2.navigate_to_publish_page = lambda **kw: {
+            "screen": "PUBLISH_PAGE",
+            "entry_mode": "growth_plan",
+            "growth_plan_used": False,
+            "steps": [],
+        }
+        res = pub2.publish_assist(
+            publish_mode="immediate",
+            entry_mode="growth_plan",
+            ignore_local_quota=True,
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(res["status"], "GROWTH_PLAN_ENTRY_UNVERIFIED")
+        self.assertFalse(res["final_publish_clicked"])
+
+    def test_find_growth_plan_ocr_action_stops_when_no_video_anchor(self):
+        """P2 回归：仅识别到计划标题和多个「去发布」但缺少视频行锚点时，返回 None 拒绝盲点。"""
+        ambiguous_items = [
+            ("新人成长计划", 539, 244),
+            ("图文投稿任务", 320, 720),
+            ("去发布", 919, 752),
+            ("随拍打卡任务", 320, 920),
+            ("去发布", 919, 952),
+        ]
+        self.assertIsNone(dsp.find_growth_plan_ocr_action(ambiguous_items))
 
 
 if __name__ == "__main__":

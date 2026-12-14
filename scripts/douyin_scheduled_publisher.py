@@ -1237,17 +1237,16 @@ def find_growth_plan_ocr_action(
     ]
     has_growth_title = any("新人成长计划" in it[0] or "成长任务" in it[0] for it in items)
 
-    if go_pub_btns and (video_anchors or has_growth_title):
-        if video_anchors:
-            anchor_y = video_anchors[0][2]
-            best = min(go_pub_btns, key=lambda b: abs(b[2] - anchor_y))
-        else:
-            best = go_pub_btns[0]
+    if go_pub_btns and video_anchors:
+        anchor_y = video_anchors[0][2]
+        best = min(go_pub_btns, key=lambda b: abs(b[2] - anchor_y))
         return {
             "action": "TAP_GROWTH_PLAN_PUBLISH",
             "text": best[0],
             "center_xy": [best[1], best[2]],
         }
+    if go_pub_btns and has_growth_title:
+        return None
 
     gp_entry = next((it for it in items if "新人成长计划" in it[0]), None)
     if gp_entry:
@@ -2282,11 +2281,16 @@ class DouyinScheduledPublisher:
             xml = self.dump_xml(f"_nav_{idx}.xml")
             screen = detect_douyin_publish_screen(xml)
             if screen == "PUBLISH_PAGE":
+                growth_plan_used = "TAP_GROWTH_PLAN_PUBLISH" in steps
+                if mode == "growth_plan" and not allow_entry_fallback and not growth_plan_used:
+                    raise RuntimeError(
+                        "GROWTH_PLAN_ENTRY_UNVERIFIED: 已落至发布页但未确认经过「新人成长计划 → 去发布」入口，按 fail-closed 阻断"
+                    )
                 return {
                     "screen": "PUBLISH_PAGE",
                     "entry_mode": mode,
                     "effective_entry_mode": active_mode,
-                    "growth_plan_used": "TAP_GROWTH_PLAN_PUBLISH" in steps,
+                    "growth_plan_used": growth_plan_used,
                     "steps": steps,
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 }
@@ -2783,13 +2787,26 @@ class DouyinScheduledPublisher:
                     )
                 except RuntimeError as nav_err:
                     step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
-                    err_code = (
-                        "GROWTH_PLAN_ENTRY_UNAVAILABLE"
-                        if "GROWTH_PLAN_ENTRY_UNAVAILABLE" in str(nav_err)
-                        else "NAVIGATE_FAILED"
-                    )
-                    return fail_closed(err_code, str(nav_err), batch_id=batch_id, entry_mode=entry_mode)
+                    msg = str(nav_err)
+                    if "GROWTH_PLAN_ENTRY_UNVERIFIED" in msg:
+                        err_code = "GROWTH_PLAN_ENTRY_UNVERIFIED"
+                    elif "GROWTH_PLAN_ENTRY_UNAVAILABLE" in msg:
+                        err_code = "GROWTH_PLAN_ENTRY_UNAVAILABLE"
+                    else:
+                        err_code = "NAVIGATE_FAILED"
+                    return fail_closed(err_code, msg, batch_id=batch_id, entry_mode=entry_mode)
                 step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
+                if (
+                    str(entry_mode or "").strip().lower() == "growth_plan"
+                    and not allow_entry_fallback
+                    and not bool(nav_res.get("growth_plan_used"))
+                ):
+                    return fail_closed(
+                        "GROWTH_PLAN_ENTRY_UNVERIFIED",
+                        "导航返回发布页但未证实经过「新人成长计划 → 去发布」入口（growth_plan_used=False），按 fail-closed 阻断",
+                        batch_id=batch_id,
+                        entry_mode=entry_mode,
+                    )
                 record(
                     "NAVIGATED_TO_PUBLISH_PAGE",
                     entry_mode=nav_res.get("entry_mode", entry_mode),
