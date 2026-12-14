@@ -1140,6 +1140,8 @@ class TestGrowthPlanEntryNavigation(unittest.TestCase):
             '<node clickable="true" bounds="[0,239][357,596]" /></hierarchy>',
             '<hierarchy><node text="下一步" bounds="[820,2100][1040,2220]" />'
             '<node text="选择" bounds="[40,2100][180,2220]" /></hierarchy>',
+            '<hierarchy><node text="剪辑" bounds="[900,400][1000,460]" />'
+            '<node text="下一步" bounds="[820,2100][1040,2220]" /></hierarchy>',
             '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" />'
             '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
         ])
@@ -1162,12 +1164,15 @@ class TestGrowthPlanEntryNavigation(unittest.TestCase):
                 "TAP_ECOMMERCE_GROWTH_PLAN",
                 "TAP_GROWTH_PLAN_PUBLISH",
                 "TAP_ALBUM_FIRST_VIDEO",
+                # V4.3.2：预览页「下一步」灰显，必须先点左下角「选择」再点「下一步」
+                "TAP_PREVIEW_SELECT",
                 "TAP_EDITOR_NEXT",
             ],
         )
         self.assertEqual(taps[2], (200, 1228))
         self.assertEqual(taps[3], (919, 752))
         self.assertEqual(taps[4], (178, 417))
+        self.assertEqual(taps[5], (110, 2160))
 
     def test_growth_plan_unavailable_fails_closed_by_default(self):
         pub = dsp.DouyinScheduledPublisher("adb", "mock", backend="adb")
@@ -1227,6 +1232,246 @@ class TestGrowthPlanEntryNavigation(unittest.TestCase):
             ("去发布", 919, 952),
         ]
         self.assertIsNone(dsp.find_growth_plan_ocr_action(ambiguous_items))
+
+
+class TestV432UiSpeedup(unittest.TestCase):
+    """V4.3.2 实盘 UI 修复：预览页先「选择」、新版封面文案、短标题 10 字上限、剪贴板弹窗、两段下滑定时发布。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tz_bj = dt.timezone(dt.timedelta(hours=8))
+
+    def test_navigate_preview_page_taps_select_before_next(self):
+        """成长计划相册视频预览页：未勾选「选择」时「下一步」灰显，必须先点「选择」再点「下一步」。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node content-desc="首页，按钮" bounds="[57,2192][149,2255]" /><node content-desc="拍摄，按钮" bounds="[427,2161][642,2291]" /></hierarchy>',
+                '<hierarchy><node text="分段拍" bounds="[268,1677][463,1801]" /><node text="相册" bounds="[762,1986][955,2035]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="全部" bounds="[67,266][149,321]" /><node text="视频" bounds="[283,266][365,321]" /><node text="图片" bounds="[499,266][581,321]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node text="下一步" bounds="[820,2100][1020,2200]" /></hierarchy>',
+                # 真机 _nav_5.xml.._nav_19.xml 预览页：左下角「选择」+ 灰显「下一步」
+                '<hierarchy><node text="选择" bounds="[138,2197][220,2252]" /><node text="下一步" bounds="[766,2153][1047,2274]" /></hierarchy>',
+                '<hierarchy><node text="剪辑" bounds="[900,400][1000,460]" /><node text="下一步" bounds="[766,2153][1047,2274]" /></hierarchy>',
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.navigate_to_publish_page(pause_range=(0.0, 0.0))
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(
+            res["steps"],
+            [
+                "TAP_HOME_SHOOT",
+                "TAP_CAMERA_ALBUM",
+                "TAP_ALBUM_VIDEO_TAB",
+                "TAP_ALBUM_FIRST_VIDEO",
+                "TAP_ALBUM_NEXT",
+                "TAP_PREVIEW_SELECT",
+                "TAP_EDITOR_NEXT",
+            ],
+        )
+        self.assertEqual(taps[5], (179, 2224))
+        self.assertEqual(taps[6], (906, 2213))
+
+    def test_detect_and_apply_cover_supports_new_ai_cover_copy_and_plus_album(self):
+        """新版抖音「AI智能封面 / AI 编辑封面」发布页与封面页「+ 相册」入口必须可识别可点击。"""
+        pub_xml = (
+            '<hierarchy><node content-desc="" text="AI智能封面" bounds="[414,610][667,687]" />'
+            '<node text="添加标签" bounds="[132,1781][296,1834]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(pub_xml), "PUBLISH_PAGE")
+        ai_edit_xml = (
+            '<hierarchy><node text="AI 编辑封面" bounds="[414,610][667,687]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        self.assertEqual(dsp.detect_douyin_publish_screen(ai_edit_xml), "PUBLISH_PAGE")
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                pub_xml,
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="+ 相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" /><node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>',
+                '<hierarchy><node text="保存" bounds="[860,112][1036,189]" /><node text="+ 相册" bounds="[959,1388][1015,1426]" /><node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>',
+                '<hierarchy><node text="AI智能封面" bounds="[414,610][667,687]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.apply_custom_cover_from_album(pause_range=(0.0, 0.0))
+        self.assertTrue(res["cover_applied"])
+        self.assertEqual(
+            res["steps"],
+            ["TAP_EDIT_COVER", "TAP_COVER_ALBUM", "TAP_COVER_FIRST_IMAGE", "TAP_COVER_SAVE"],
+        )
+        # 首击落在「AI智能封面」中心，第二击落在「+ 相册」中心
+        self.assertEqual(taps[0], (540, 648))
+        self.assertEqual(taps[1], (987, 1407))
+
+    def test_sanitize_short_title_caps_at_ten_chars(self):
+        """短标题硬上限 10 字：纯函数干净截断，未超限时原样返回。"""
+        self.assertEqual(dsp.SHORT_TITLE_MAX_CHARS, 10)
+        self.assertEqual(dsp.sanitize_short_title("立领腰带中长大衣"), "立领腰带中长大衣")
+        self.assertEqual(dsp.sanitize_short_title("  立领腰带中长大衣  "), "立领腰带中长大衣")
+        long_title = "冬季加厚立领腰带中长款双面呢大衣女"
+        capped = dsp.sanitize_short_title(long_title)
+        self.assertEqual(len(capped), 10)
+        self.assertEqual(capped, "冬季加厚立领腰带中长")
+        self.assertEqual(len(dsp.sanitize_short_title("一二三四五六七八九十，")), 10)
+        self.assertEqual(dsp.sanitize_short_title("一二三四五六七八九十，"), "一二三四五六七八九十")
+        self.assertEqual(dsp.sanitize_short_title(long_title, max_chars=4), "冬季加厚")
+
+    def test_set_short_title_marks_truncated_and_keeps_original(self):
+        """set_short_title 合规审计通过后自动收敛到 10 字，并回传 truncated / original_short_title。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub.tap = lambda x, y, wait=0.0, **kw: None
+        pub.dismiss_keyboard_safe = lambda wait=0.8: None
+        pub.input_chinese_text = lambda text, clear_first=False: {"input_method": "adbkeyboard_b64", "text": text}
+        pub.dump_xml = lambda name: (
+            '<hierarchy><node class="android.widget.EditText" bounds="[44,781][1058,867]" /></hierarchy>'
+        )
+        long_title = "冬季加厚立领腰带中长款双面呢大衣女"
+        res = pub.set_short_title(long_title)
+        self.assertTrue(res["accepted"])
+        self.assertEqual(res["short_title"], "冬季加厚立领腰带中长")
+        self.assertEqual(len(res["short_title"]), 10)
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["original_short_title"], long_title)
+
+        # 未超限时零改动、truncated=False（保持既有合规短标题行为）
+        res_ok = pub.set_short_title("立领腰带中长大衣")
+        self.assertEqual(res_ok["short_title"], "立领腰带中长大衣")
+        self.assertFalse(res_ok["truncated"])
+
+        # 违规文案仍然拒绝写入
+        res_bad = pub.set_short_title("到手只要¥89.9")
+        self.assertFalse(res_bad["accepted"])
+        self.assertTrue(res_bad["violations"])
+
+    def test_find_clipboard_popup_dismiss_node_pure_function(self):
+        """剪贴板口令识别弹窗：需同时命中识别特征与关闭按钮，否则返回 None。"""
+        popup_xml = (
+            '<hierarchy><node text="检测到剪贴板商品口令" bounds="[100,900][980,960]" />'
+            '<node text="暂不" bounds="[120,1500][400,1560]" />'
+            '<node text="去看看" bounds="[600,1500][960,1560]" /></hierarchy>'
+        )
+        node = dsp.find_clipboard_popup_dismiss_node(popup_xml)
+        self.assertIsNotNone(node)
+        self.assertEqual(node["text"], "暂不")
+        self.assertEqual(node["center_xy"], [260, 1530])
+
+        # 只有剪贴板特征、无关闭按钮 → None
+        self.assertIsNone(
+            dsp.find_clipboard_popup_dismiss_node(
+                '<hierarchy><node text="发现商品" bounds="[100,900][980,960]" /></hierarchy>'
+            )
+        )
+        # 只有「取消」、无剪贴板特征（发布页常态）→ None，绝不乱点
+        self.assertIsNone(
+            dsp.find_clipboard_popup_dismiss_node(
+                '<hierarchy><node text="取消" bounds="[44,112][220,189]" /></hierarchy>'
+            )
+        )
+        self.assertIsNone(dsp.find_clipboard_popup_dismiss_node(""))
+
+    def test_publish_assist_dismisses_clipboard_popup_before_sku_lookup(self):
+        """publish_assist 选品查 SKU 前命中剪贴板弹窗时自动关闭并记录 CLIPBOARD_POPUP_DISMISSED。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub._backend.close = mock.Mock()
+        pub.launch_cloned_douyin = lambda: None
+        pub.check_quota_limit_on_screen = lambda *a, **kw: None
+        pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="检测到剪贴板商品口令" bounds="[100,900][980,960]" />'
+                '<node text="暂不" bounds="[120,1500][400,1560]" /></hierarchy>',
+                '<hierarchy><node text="选品车" bounds="[40,300][300,360]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        res = pub.publish_assist(
+            sku_id="DY26651", publish_mode="immediate", auto_navigate=False, ignore_local_quota=True
+        )
+        self.assertTrue(any(s["state"] == "CLIPBOARD_POPUP_DISMISSED" for s in res["states"]))
+        self.assertEqual(taps[0], (260, 1530))
+        # 弹窗关闭后重新抓取 UI 树再查 SKU（未命中则 fail-closed）
+        self.assertEqual(res["status"], "NO_IN_STOCK_SKU")
+        self.assertFalse(res["final_publish_clicked"])
+
+    def test_open_and_dial_schedule_picker_two_stage_swipe_from_publish_page(self):
+        """从发布页进入：先上滑露出「高级设置」并点开，再在弹窗内上滑露出「定时发布」。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        swipes = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        pub.swipe = lambda x1, y1, x2, y2, duration_ms=350, wait=0.8, **kw: swipes.append((x1, y1, x2, y2))
+        pub.dial_schedule_picker = lambda target_dt, out_png: {
+            "locked": True,
+            "target_datetime": target_dt.strftime("%Y-%m-%d %H:%M"),
+        }
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>',
+                '<hierarchy><node text="编辑封面" bounds="[502,626][634,671]" /><node text="高级设置" bounds="[40,1900][300,1960]" /></hierarchy>',
+                '<hierarchy><node text="高级设置" bounds="[40,1900][300,1960]" /><node text="保存草稿" bounds="[40,1700][300,1760]" /></hierarchy>',
+                '<hierarchy><node text="高级设置" bounds="[40,1900][300,1960]" /><node text="定时发布" bounds="[40,1500][300,1560]" /></hierarchy>',
+                '<hierarchy><node text="发布时间（北京时区）" bounds="[100,1400][980,1460]" /><node text="确定" bounds="[860,2300][1020,2360]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        target = dt.datetime(2026, 12, 15, 11, 45, tzinfo=self.tz_bj)
+        res = pub.open_and_dial_schedule_picker(target, out_png="picker.png", swipe_settle_sec=0.0)
+        self.assertTrue(res["locked"])
+        self.assertEqual(
+            swipes,
+            [(540, 1850, 540, 950), (540, 2050, 540, 1150)],
+        )
+        self.assertEqual(taps[0], (170, 1930))
+        self.assertEqual(taps[1], (170, 1530))
+
+    def test_open_and_dial_schedule_picker_backward_compatible_without_extra_swipe(self):
+        """向后兼容：首帧已见「定时发布」或滚轮已打开时零额外滑动、行为与原实现一致。"""
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        swipes = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        pub.swipe = lambda *a, **kw: swipes.append(a)
+        pub.dial_schedule_picker = lambda target_dt, out_png: {"locked": True}
+        xml_seq = iter(
+            [
+                '<hierarchy><node text="高级设置" bounds="[40,1900][300,1960]" /><node text="定时发布" bounds="[40,1500][300,1560]" /></hierarchy>',
+                '<hierarchy><node text="发布时间（北京时区）" bounds="[100,1400][980,1460]" /><node text="确定" bounds="[860,2300][1020,2360]" /></hierarchy>',
+            ]
+        )
+        pub.dump_xml = lambda name: next(xml_seq)
+        target = dt.datetime(2026, 12, 15, 20, 20, tzinfo=self.tz_bj)
+        res = pub.open_and_dial_schedule_picker(target, out_png="picker.png", swipe_settle_sec=0.0)
+        self.assertTrue(res["locked"])
+        self.assertEqual(swipes, [])
+        self.assertEqual(taps, [(170, 1530)])
+
+        # 首帧滚轮已打开：直接进入拨轮，零滑动零点击
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps2 = []
+        swipes2 = []
+        pub2.tap = lambda x, y, wait=0.0, **kw: taps2.append((x, y))
+        pub2.swipe = lambda *a, **kw: swipes2.append(a)
+        pub2.dial_schedule_picker = lambda target_dt, out_png: {"locked": True}
+        pub2.dump_xml = lambda name: (
+            '<hierarchy><node text="发布时间（北京时区）" bounds="[100,1400][980,1460]" /></hierarchy>'
+        )
+        pub2.open_and_dial_schedule_picker(target, out_png="picker.png", swipe_settle_sec=0.0)
+        self.assertEqual(swipes2, [])
+        self.assertEqual(taps2, [])
 
 
 if __name__ == "__main__":

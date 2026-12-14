@@ -298,6 +298,8 @@ OUT_OF_STOCK_KEYWORDS: Tuple[str, ...] = (
 SKU_CARD_Y_TOLERANCE = 160
 # 「选品车」空态时需切换的 Tab 名称（V4.2：优先「专属高佣」高佣池，回退我的橱窗）
 SKU_TAB_SWITCH_LABELS: Tuple[str, ...] = ("专属高佣", "我的橱窗")
+# 抖音短标题硬上限（V4.3.2：超长直接截断，避免输入框截断导致正文与预期不一致）
+SHORT_TITLE_MAX_CHARS = 10
 
 
 def _node_center_y(bounds: Optional[Tuple[int, int, int, int]]) -> Optional[int]:
@@ -434,6 +436,19 @@ def detect_quota_limit_prompt(text_or_xml: str) -> Optional[str]:
         if kw in s:
             return kw
     return None
+
+
+def sanitize_short_title(short_title: str, max_chars: int = SHORT_TITLE_MAX_CHARS) -> str:
+    """去首尾空白并把短标题干净截断到 `<= max_chars` 字（同时剥掉截断处的尾随标点）。
+
+    抖音短标题硬上限 10 字，超长会被输入框静默截断或提交失败，故统一在此收敛；
+    未超限时原样返回（仅去首尾空白），保证既有合规短标题零改动。
+    """
+    text = str(short_title or "").strip()
+    limit = max(1, int(max_chars))
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip(" \t，,、;；:：-—_/|")
 
 
 def resolve_picker_delta(cur: int, tgt: int, wrap: int = 0) -> int:
@@ -1110,6 +1125,30 @@ def find_ui_node_by_text(
     return None
 
 
+CLIPBOARD_POPUP_SIGNALS = ("剪贴板", "发现商品", "商品口令", "检测到复制")
+CLIPBOARD_POPUP_DISMISS_TEXTS = ("暂不", "忽略", "取消", "关闭", "知道了")
+
+
+def find_clipboard_popup_dismiss_node(xml_text: str) -> Optional[Dict[str, Any]]:
+    """识别「检测到剪贴板商品口令」识别弹窗并返回其关闭/忽略按钮坐标（无弹窗返回 None）。
+
+    仅当 XML 同时命中剪贴板识别特征与关闭按钮文案时才返回节点，避免把发布页
+    常态的「取消 / 关闭」误判成弹窗而乱点。关闭文案按「暂不 > 忽略 > 取消 > 关闭 > 知道了」
+    优先级逐个查找，保证优先选择最不打扰的忽略动作。
+    """
+    tokens = _extract_xml_tokens(xml_text)
+    if not tokens:
+        return None
+    joined = "\n".join(tokens)
+    if not any(sig in joined for sig in CLIPBOARD_POPUP_SIGNALS):
+        return None
+    for text in CLIPBOARD_POPUP_DISMISS_TEXTS:
+        node = find_ui_node_by_text(xml_text, (text,))
+        if node:
+            return node
+    return None
+
+
 def is_schedule_picker_open(ocr_texts: Sequence[str], xml_text: str = "") -> bool:
     """校验「发布时间（北京时区）」定时滚轮弹窗是否已真实弹起（不误匹配高级设置页静态文案）。"""
     joined = "\n".join(str(t or "") for t in (ocr_texts or [])) + "\n" + str(xml_text or "")
@@ -1155,8 +1194,8 @@ def detect_douyin_publish_screen(xml_text: str) -> str:
     if has_any("保存") and has_any("智能封面", "隐藏元素", "文字样式", "点击输入文字", "相册"):
         return "COVER_EDITOR"
 
-    # 4. 发布页（含「编辑封面 / 修改封面」或「发作品」+「添加标签 / 添加作品描述」）
-    if has_any("编辑封面", "修改封面") or (
+    # 4. 发布页（含「编辑封面 / 修改封面 / AI 编辑封面 / AI智能封面」或「发作品」+「添加标签 / 添加作品描述」）
+    if has_any("编辑封面", "修改封面", "AI 编辑封面", "AI智能封面") or (
         has_any("发作品") and has_any("添加标签", "添加作品描述", "限时日常", "添加标题")
     ):
         return "PUBLISH_PAGE"
@@ -2003,13 +2042,21 @@ class DouyinScheduledPublisher:
         return None
 
     def set_short_title(self, short_title: str) -> Dict[str, Any]:
-        """合规审计通过后直接填入短标题（零等待 AI 生成），审计不过则拒绝写入。"""
-        title = str(short_title or "").strip()
-        if not title:
+        """合规审计通过后按 10 字上限收敛并直接填入短标题（零等待 AI 生成），审计不过则拒绝写入。"""
+        original_title = str(short_title or "").strip()
+        if not original_title:
             raise ValueError("短标题不能为空")
-        violations = audit_publish_copy_compliance(title, "")
+        violations = audit_publish_copy_compliance(original_title, "")
         if violations:
-            return {"accepted": False, "short_title": title, "violations": violations}
+            return {
+                "accepted": False,
+                "short_title": original_title,
+                "original_short_title": original_title,
+                "truncated": False,
+                "violations": violations,
+            }
+        title = sanitize_short_title(original_title, SHORT_TITLE_MAX_CHARS)
+        truncated = title != original_title
         edit_node = None
         xml = self.dump_xml("_short_title_entry.xml")
         try:
@@ -2028,7 +2075,14 @@ class DouyinScheduledPublisher:
         self.tap(edit_node["center_xy"][0], edit_node["center_xy"][1], wait=0.8)
         input_result = self.input_chinese_text(title, clear_first=True)
         self.dismiss_keyboard_safe(wait=0.8)
-        return {"accepted": True, "short_title": title, "violations": [], **input_result}
+        return {
+            "accepted": True,
+            "short_title": title,
+            "original_short_title": original_title,
+            "truncated": truncated,
+            "violations": [],
+            **input_result,
+        }
 
     def read_edittext_text(self) -> str:
         """读取当前页面可见 EditText 的文本内容（用于发布前正文终审）。"""
@@ -2272,6 +2326,7 @@ class DouyinScheduledPublisher:
         steps: List[str] = []
         video_tab_clicked = False
         thumbnail_clicked = False
+        preview_selected = False
         growth_plan_unavailable_hits = 0
         budget_sec = max(float(step_timeout_sec) * 5.0, 40.0)
 
@@ -2361,6 +2416,15 @@ class DouyinScheduledPublisher:
                 self._human_pause(pause_range)
                 continue
             if screen == "VIDEO_EDITOR":
+                # 成长计划相册视频预览页：未勾选左下角「选择」时「下一步」灰显，必须先点「选择」再点「下一步」
+                if not preview_selected:
+                    sel_node = find_ui_node_by_text(xml, ("选择",), y_range=(2000, 2340), exact=True)
+                    if sel_node:
+                        self.tap(sel_node["center_xy"][0], sel_node["center_xy"][1], wait=0.0)
+                        steps.append("TAP_PREVIEW_SELECT")
+                        preview_selected = True
+                        self._human_pause(pause_range)
+                        continue
                 nxt = self._find_node_with_ocr_fallback(
                     xml, ("下一步",), shot_name=f"_nav_{idx}.png", y_range=(1800, 2400)
                 ) or self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
@@ -2431,7 +2495,9 @@ class DouyinScheduledPublisher:
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     }
                 btn = self._find_node_with_ocr_fallback(
-                    xml, ("编辑封面", "修改封面"), shot_name=f"_cover_{idx}.png"
+                    xml,
+                    ("编辑封面", "修改封面", "AI 编辑封面", "AI智能封面", "选封面"),
+                    shot_name=f"_cover_{idx}.png",
                 )
                 if not btn:
                     raise RuntimeError("发布页未找到「编辑封面/修改封面」按钮")
@@ -2453,7 +2519,9 @@ class DouyinScheduledPublisher:
                     self._human_pause(pause_range)
                     continue
                 alb_btn = self._find_node_with_ocr_fallback(
-                    xml, ("相册",), shot_name=f"_cover_{idx}.png", exact=True
+                    xml, ("相册", "+ 相册"), shot_name=f"_cover_{idx}.png", exact=True
+                ) or self._find_node_with_ocr_fallback(
+                    xml, ("+ 相册", "相册"), shot_name=f"_cover_{idx}.png"
                 )
                 if not alb_btn:
                     raise RuntimeError("封面编辑页未找到「相册」入口")
@@ -2541,6 +2609,29 @@ class DouyinScheduledPublisher:
 
         raise RuntimeError(f"打开商品标签页超时，已执行步骤={steps}")
 
+    def _reveal_advanced_settings_schedule(self, xml_text: str, *, settle_sec: float = 1.2) -> Optional[str]:
+        """发布页场景兜底：向上轻滑露出「高级设置」并点开，弹窗停稳后若仍无「定时发布」再在弹窗内上滑一次。
+
+        仅在首帧既未打开滚轮也未见「定时发布」，且当前处于发布页（或已存在「高级设置」）时介入；
+        其余场景返回 None，调用方保持原逻辑零额外滑动。
+        """
+        screen = detect_douyin_publish_screen(xml_text)
+        adv = find_ui_node_by_text(xml_text, ("高级设置",))
+        if screen != "PUBLISH_PAGE" and not adv:
+            return None
+        if not adv:
+            self.swipe(540, 1850, 540, 950, duration_ms=420, wait=max(0.4, float(settle_sec)))
+            xml_text = self.dump_xml("_adv_reveal_settings.xml")
+            adv = find_ui_node_by_text(xml_text, ("高级设置",))
+        if not adv:
+            return xml_text
+        self.tap(adv["center_xy"][0], adv["center_xy"][1], wait=max(0.8, float(settle_sec)))
+        sheet_xml = self.dump_xml("_adv_sheet_expanded.xml")
+        if find_ui_node_by_text(sheet_xml, ("定时发布",)):
+            return sheet_xml
+        self.swipe(540, 2050, 540, 1150, duration_ms=420, wait=max(0.4, float(settle_sec)))
+        return self.dump_xml("_adv_sheet_scrolled.xml")
+
     def open_and_dial_schedule_picker(
         self,
         target_dt: _dt.datetime,
@@ -2548,13 +2639,26 @@ class DouyinScheduledPublisher:
         *,
         swipe_settle_sec: float = 1.8,
     ) -> Dict[str, object]:
-        """在「高级设置」底部弹窗滑到底后，等待惯性停稳 → 点开「定时发布」→ 确认出现「发布时间（北京时区）」再启动拨轮。"""
+        """在「高级设置」底部弹窗滑到底后，等待惯性停稳 → 点开「定时发布」→ 确认出现「发布时间（北京时区）」再启动拨轮。
+
+        V4.3.2：兼容直接从发布页进入的场景——首帧未见「定时发布」时先上滑露出「高级设置」并点开，
+        再在弹窗内上滑露出「定时发布」；若首帧已可见「定时发布」或滚轮已打开，则完全保持原行为零额外滑动。
+        """
         time.sleep(max(0.0, float(swipe_settle_sec)))
+        first_xml = self.dump_xml("_adv_sheet_1.xml")
+        if not is_schedule_picker_open([], xml_text=first_xml) and not find_ui_node_by_text(
+            first_xml, ("定时发布",)
+        ):
+            revealed = self._reveal_advanced_settings_schedule(first_xml, settle_sec=swipe_settle_sec)
+            if revealed:
+                first_xml = revealed
         for attempt in range(2):
-            xml = self.dump_xml(f"_adv_sheet_{attempt + 1}.xml")
+            xml = first_xml if attempt == 0 else self.dump_xml(f"_adv_sheet_{attempt + 1}.xml")
             if is_schedule_picker_open([], xml_text=xml):
                 break
-            sched_node = find_ui_node_by_text(xml, ("定时发布",), y_range=(900, 2250))
+            sched_node = find_ui_node_by_text(xml, ("定时发布",), y_range=(900, 2250)) or find_ui_node_by_text(
+                xml, ("定时发布",)
+            )
             if sched_node:
                 self.tap(sched_node["center_xy"][0], sched_node["center_xy"][1], wait=1.5)
             else:
@@ -2845,6 +2949,13 @@ class DouyinScheduledPublisher:
             if sku_id:
                 t_step = time.monotonic()
                 sku_xml = self.dump_xml("_assist_sku.xml")
+                # V4.3.2：新版抖音在选品前会弹出「检测到剪贴板商品口令」识别浮层，需先关闭再查 SKU
+                popup_dismiss = find_clipboard_popup_dismiss_node(sku_xml)
+                if popup_dismiss:
+                    self.tap(popup_dismiss["center_xy"][0], popup_dismiss["center_xy"][1], wait=0.0)
+                    record("CLIPBOARD_POPUP_DISMISSED", text=popup_dismiss.get("text", ""))
+                    self._human_pause(pause_range)
+                    sku_xml = self.dump_xml("_assist_sku_after_popup.xml")
                 matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
                 if not matches:
                     tab_target = find_sku_tab_switch_target(sku_xml)
@@ -2899,7 +3010,12 @@ class DouyinScheduledPublisher:
                         batch_id=batch_id,
                         violations=title_result.get("violations", []),
                     )
-                record("SHORT_TITLE_FILLED", short_title=short_title)
+                record(
+                    "SHORT_TITLE_FILLED",
+                    short_title=title_result.get("short_title", short_title),
+                    truncated=bool(title_result.get("truncated")),
+                    original_short_title=title_result.get("original_short_title", short_title),
+                )
 
             if hashtag_count > 0:
                 cur_xml = self.dump_xml("_assist_before_hashtags.xml")
