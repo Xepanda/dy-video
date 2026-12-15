@@ -414,20 +414,71 @@ def _find_sku_tab_bar_bottom_y(texts: Sequence[Tuple[str, Tuple[int, int, int, i
     return max(bottoms) if bottoms else None
 
 
+def _xml_has_active_sku_search_query(xml_text: str, sku_id: str, max_y2: int) -> bool:
+    """确认当前页面顶部搜索框确实处于针对目标 SKU 的检索结果态（防未搜索 Tab 误挂）。"""
+    target_sku = normalize_sku_token(sku_id)
+    if not target_sku or not xml_text:
+        return False
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(target_sku)}(?![A-Z0-9])")
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip()
+        if not txt or not pattern.search(normalize_sku_token(txt)):
+            continue
+        cls = node.attrib.get("class") or ""
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if "EditText" in cls:
+            return True
+        if b and b[3] <= max_y2:
+            return True
+    return False
+
+
+def _count_result_commerce_card_rows(
+    texts: Sequence[Tuple[str, Tuple[int, int, int, int]]],
+    min_y1: int,
+) -> int:
+    """按纵向聚类统计结果列表区内的全部商品卡片总数（含未截断卡片）。"""
+    anchor_ys = sorted(
+        _node_center_y(b) or 0
+        for txt, b in texts
+        if b[1] >= min_y1 and any(kw in txt for kw in ("到手价", "月销", "赚"))
+    )
+    if not anchor_ys:
+        return 0
+    clusters = 1
+    prev_y = anchor_ys[0]
+    for y in anchor_ys[1:]:
+        if y - prev_y > SKU_CARD_Y_TOLERANCE:
+            clusters += 1
+            prev_y = y
+    return clusters
+
+
 def _extract_price_values(texts: Sequence[str]) -> List[float]:
-    """从卡片邻近文本中提取价格数值（兼容 ¥199 / ￥199.5 / 到手价 199）。"""
+    """从卡片邻近文本中提取商品售价（忽略「赚￥xx」佣金，兼容拆行「到手价」+「520」）。"""
     prices: List[float] = []
+    has_price_label = any("到手价" in t for t in texts)
     for t in texts:
-        for m in re.finditer(r"[¥￥]\s*(\d+(?:\.\d+)?)", t):
+        cleaned = re.sub(r"赚\s*[¥￥]?\s*\d+(?:\.\d+)?", "", t)
+        for m in re.finditer(r"[¥￥]\s*(\d+(?:\.\d+)?)", cleaned):
             try:
                 prices.append(float(m.group(1)))
             except ValueError:
                 continue
-        if not any(ch in t for ch in "¥￥"):
-            m = re.search(r"到手价\s*(\d+(?:\.\d+)?)", t)
+        if not any(ch in cleaned for ch in "¥￥"):
+            m = re.search(r"到手价\s*(\d+(?:\.\d+)?)", cleaned)
             if m:
                 try:
                     prices.append(float(m.group(1)))
+                except ValueError:
+                    pass
+            elif has_price_label and re.fullmatch(r"\d+(?:\.\d{1,2})?", cleaned.strip()):
+                try:
+                    prices.append(float(cleaned.strip()))
                 except ValueError:
                     pass
     return prices
@@ -440,9 +491,9 @@ def find_unique_truncated_search_card_in_xml(
     expected_price: Optional[float] = None,
     brand_hints: Sequence[str] = (),
 ) -> Optional[Dict[str, Any]]:
-    """搜索结果标题被省略号截断时的安全兜底：仅当结果列表恰好 1 张截断卡片且各项核验通过才返回。
+    """搜索结果标题被省略号截断时的安全兜底：仅当确认已搜目标 SKU 且结果区全局唯一卡片通过核验才返回。
 
-    严格 Fail-Closed：0 张或 >=2 张截断卡片一律返回 None；无库存 / 价格不符 / 品牌提示词未命中同样拒绝。
+    严格 Fail-Closed：未证实搜索框含目标 SKU、结果列表总卡片数 != 1、无库存、价格不符或品牌提示词未命中均返回 None。
     """
     if not str(sku_id or "").strip() or not xml_text:
         return None
@@ -451,6 +502,10 @@ def find_unique_truncated_search_card_in_xml(
         return None
     tab_y2 = _find_sku_tab_bar_bottom_y(texts)
     min_y1 = (tab_y2 + 1) if tab_y2 is not None else SKU_RESULT_LIST_MIN_Y
+    if not _xml_has_active_sku_search_query(xml_text, sku_id, max_y2=min_y1):
+        return None
+    if _count_result_commerce_card_rows(texts, min_y1) != 1:
+        return None
 
     cards: List[Tuple[str, Tuple[int, int, int, int], List[str]]] = []
     for txt, b in texts:
@@ -461,7 +516,7 @@ def find_unique_truncated_search_card_in_xml(
         cy = (b[1] + b[3]) // 2
         neighbour_texts = [
             t for t, bb in texts
-            if bb != b and abs((_node_center_y(bb) or 0) - cy) <= SKU_CARD_Y_TOLERANCE
+            if bb != b and -60 <= ((_node_center_y(bb) or 0) - cy) <= 240
         ]
         signal_hits = sum(
             1 for kw in ("到手价", "月销", "赚", "库存") if any(kw in t for t in neighbour_texts)

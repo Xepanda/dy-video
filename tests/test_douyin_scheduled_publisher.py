@@ -1724,8 +1724,8 @@ class TestDouyinPublisherV433Fixes(unittest.TestCase):
         self.assertEqual(matches[0]["title"], "YR26199 秋冬长款羽绒服")
         self.assertTrue(matches[0]["in_stock"])
 
-        # 唯一省略号截断卡片：正例命中
-        trunc_ok_xml = (
+        # 唯一省略号截断卡片：必须顶部搜索框含目标 SKU 且全局仅 1 张商品卡才命中
+        trunc_unsearched_xml = (
             '<hierarchy>'
             '<node text="选品车" bounds="[40,420][180,470]" />'
             '<node text="CONCISETXM【唐小木】冬季加厚…" bounds="[260,600][980,680]" />'
@@ -1734,34 +1734,57 @@ class TestDouyinPublisherV433Fixes(unittest.TestCase):
             '<node text="赚 ¥25.0" bounds="[660,700][840,740]" />'
             '</hierarchy>'
         )
+        # 未搜索 Tab（无搜索框目标 SKU）严禁误挂
+        self.assertIsNone(
+            dsp.find_unique_truncated_search_card_in_xml(
+                trunc_unsearched_xml, "YR26199", expected_price=199.0, brand_hints=["CONCISETXM", "唐小木"]
+            )
+        )
+
+        trunc_ok_xml = (
+            '<hierarchy>'
+            '<node class="android.widget.EditText" text="YR26199" bounds="[217,184][383,224]" />'
+            '<node text="选品车" bounds="[40,320][180,365]" />'
+            '<node text="CONCISETXM【唐小木】.." bounds="[521,444][1018,488]" />'
+            '<node text="到手价" bounds="[396,595][491,627]" />'
+            '<node text="520" bounds="[397,639][487,675]" />'
+            '<node text="月销" bounds="[793,593][863,630]" />'
+            '<node text="11% 赚￥57.2" bounds="[555,641][730,674]" />'
+            '<node text="库存" bounds="[957,593][1025,630]" />'
+            '</hierarchy>'
+        )
         hit = dsp.find_unique_truncated_search_card_in_xml(
-            trunc_ok_xml, "YR26199", expected_price=199.0, brand_hints=["CONCISETXM", "唐小木"]
+            trunc_ok_xml, "YR26199", expected_price=520.0, brand_hints=["CONCISETXM", "唐小木"]
         )
         self.assertIsNotNone(hit)
         self.assertEqual(hit["matched_by"], "unique_truncated_card")
 
-        # 价格不符 / 品牌未命中 / 无库存 / 多卡 fail-closed 返回 None
+        # 佣金 57.2 不得被误当售价，价格不符 / 品牌未命中 / 无库存 / 多卡(含未截断第二卡) 全部 fail-closed
+        self.assertIsNone(
+            dsp.find_unique_truncated_search_card_in_xml(trunc_ok_xml, "YR26199", expected_price=57.2)
+        )
         self.assertIsNone(
             dsp.find_unique_truncated_search_card_in_xml(trunc_ok_xml, "YR26199", expected_price=299.0)
         )
         self.assertIsNone(
             dsp.find_unique_truncated_search_card_in_xml(trunc_ok_xml, "YR26199", brand_hints=["不存在品牌"])
         )
-        soldout_xml = trunc_ok_xml.replace("赚 ¥25.0", "已售罄")
+        soldout_xml = trunc_ok_xml.replace("11% 赚￥57.2", "已售罄")
         self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(soldout_xml, "YR26199"))
 
-        two_cards_xml = (
+        mixed_two_cards_xml = (
             '<hierarchy>'
-            '<node text="选品车" bounds="[40,420][180,470]" />'
-            '<node text="商品A加厚…" bounds="[260,600][980,680]" />'
-            '<node text="到手价 ¥199" bounds="[260,700][460,740]" />'
-            '<node text="月销 100" bounds="[480,700][640,740]" />'
-            '<node text="商品B加厚…" bounds="[260,1000][980,1080]" />'
-            '<node text="到手价 ¥199" bounds="[260,1100][460,1140]" />'
-            '<node text="月销 200" bounds="[480,1100][640,1140]" />'
+            '<node class="android.widget.EditText" text="YR26199" bounds="[217,184][383,224]" />'
+            '<node text="选品车" bounds="[40,320][180,365]" />'
+            '<node text="CONCISETXM【唐小木】.." bounds="[260,500][980,580]" />'
+            '<node text="到手价 ¥520" bounds="[260,600][460,640]" />'
+            '<node text="月销 100" bounds="[480,600][640,640]" />'
+            '<node text="另一款完整标题外套" bounds="[260,960][980,1040]" />'
+            '<node text="到手价 ¥399" bounds="[260,1060][460,1100]" />'
+            '<node text="月销 200" bounds="[480,1060][640,1100]" />'
             '</hierarchy>'
         )
-        self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(two_cards_xml, "YR26199"))
+        self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(mixed_two_cards_xml, "YR26199"))
 
 
 if __name__ == "__main__":
