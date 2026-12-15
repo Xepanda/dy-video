@@ -382,7 +382,7 @@ def score_jiuyifang_candidates(candidates: List[Dict[str, Any]],
 # ---------------------------------------------------------------- CLI
 
 def _load_json(path: str) -> Any:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         return json.load(f)
 
 

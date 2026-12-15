@@ -296,6 +296,18 @@ OUT_OF_STOCK_KEYWORDS: Tuple[str, ...] = (
 )
 # 商品卡片区域判定：同一 SKU 标题与库存文本的纵向邻近容差（px）
 SKU_CARD_Y_TOLERANCE = 160
+# 商品卡片邻近电商信号词（用于区分真实商品卡片与「历史搜索」短标签）
+SKU_CARD_SIGNAL_KEYWORDS: Tuple[str, ...] = ("到手价", "月销", "赚", "库存", "佣金", "售罄", "抢光", "下架")
+# 结果列表区域兜底基线（无 Tab 栏时卡片 y1 必须不低于此值）
+SKU_RESULT_LIST_MIN_Y = 340
+# 截断卡片判定：标题含省略号且邻近至少命中 N 类电商信号
+TRUNCATED_CARD_MIN_SIGNAL_HITS = 2
+TRUNCATED_CARD_PRICE_TOLERANCE = 1.0
+# 「历史搜索」标题下方紧邻标签带的判定纵深（px）与短芯片文本长度上限
+HISTORY_CHIP_BAND_PX = 420
+HISTORY_CHIP_MAX_CHARS = 16
+# 商品列表 Tab 栏（选品车 / 我的橱窗 / 专属高佣）锚点文案
+SKU_TAB_BAR_KEYWORDS: Tuple[str, ...] = ("选品车", "我的橱窗", "专属高佣")
 # 「选品车」空态时需切换的 Tab 名称（V4.2：优先「专属高佣」高佣池，回退我的橱窗）
 SKU_TAB_SWITCH_LABELS: Tuple[str, ...] = ("专属高佣", "我的橱窗")
 # 抖音短标题硬上限（V4.3.2：超长直接截断，避免输入框截断导致正文与预期不一致）
@@ -316,18 +328,16 @@ def _is_out_of_stock_text(text: str) -> bool:
     return False
 
 
-def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str, Any]]:
-    """在抖音商品列表中找出全部精确命中 SKU 的卡片节点，并按邻近文本判定各卡片是否有库存。"""
-    target_sku = normalize_sku_token(sku_id)
-    if not target_sku or not xml_text:
-        return []
+def _collect_sku_card_texts(xml_text: str) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+    """提取可参与商品卡片匹配的文本节点（跳过空文本、无尺寸 bounds 与 EditText 输入框）。"""
+    texts: List[Tuple[str, Tuple[int, int, int, int]]] = []
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return []
-
-    texts: List[Tuple[str, Tuple[int, int, int, int]]] = []
+        return texts
     for node in root.iter("node"):
+        if "EditText" in (node.attrib.get("class") or ""):
+            continue
         txt = (node.attrib.get("text") or "").strip()
         if not txt:
             continue
@@ -335,6 +345,30 @@ def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str
         if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
             continue
         texts.append((txt, b))
+    return texts
+
+
+def _find_history_search_y(texts: Sequence[Tuple[str, Tuple[int, int, int, int]]]) -> Optional[int]:
+    """定位「历史搜索」标题节点中心 Y（不存在返回 None）。"""
+    for txt, b in texts:
+        if "历史搜索" in txt:
+            return _node_center_y(b)
+    return None
+
+
+def _has_card_signal(texts: Sequence[str]) -> bool:
+    return any(any(kw in t for kw in SKU_CARD_SIGNAL_KEYWORDS) for t in texts)
+
+
+def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str, Any]]:
+    """在抖音商品列表中找出全部精确命中 SKU 的卡片节点，并按邻近文本判定各卡片是否有库存。"""
+    target_sku = normalize_sku_token(sku_id)
+    if not target_sku or not xml_text:
+        return []
+    texts = _collect_sku_card_texts(xml_text)
+    if not texts:
+        return []
+    hist_y = _find_history_search_y(texts)
 
     pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(target_sku)}(?![A-Z0-9])")
     matches: List[Dict[str, Any]] = []
@@ -350,7 +384,15 @@ def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str
             if t is not txt and bb != b
             and abs((_node_center_y(bb) or 0) - cy) <= SKU_CARD_Y_TOLERANCE
         ]
-        status_texts = [t for t, _ in neighbours if _is_out_of_stock_text(t)]
+        neighbour_texts = [t for t, _ in neighbours]
+        if (
+            hist_y is not None
+            and len(txt) <= HISTORY_CHIP_MAX_CHARS
+            and hist_y < cy <= hist_y + HISTORY_CHIP_BAND_PX
+            and not _has_card_signal(neighbour_texts)
+        ):
+            continue
+        status_texts = [t for t in neighbour_texts if _is_out_of_stock_text(t)]
         matches.append(
             {
                 "title": txt,
@@ -361,6 +403,168 @@ def find_all_exact_sku_nodes_in_xml(xml_text: str, sku_id: str) -> List[Dict[str
             }
         )
     return matches
+
+
+def _find_sku_tab_bar_bottom_y(texts: Sequence[Tuple[str, Tuple[int, int, int, int]]]) -> Optional[int]:
+    """若页面存在商品列表 Tab 栏（选品车 / 我的橱窗 / 专属高佣），返回其底边 Y。"""
+    bottoms = [
+        b[3] for txt, b in texts
+        if any(kw in txt for kw in SKU_TAB_BAR_KEYWORDS) and len(txt) <= 12
+    ]
+    return max(bottoms) if bottoms else None
+
+
+def _xml_has_active_sku_search_query(xml_text: str, sku_id: str, max_y2: int) -> bool:
+    """确认当前页面顶部搜索框确实处于针对目标 SKU 的检索结果态（防未搜索 Tab 误挂）。"""
+    target_sku = normalize_sku_token(sku_id)
+    if not target_sku or not xml_text:
+        return False
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(target_sku)}(?![A-Z0-9])")
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip()
+        if not txt or not pattern.search(normalize_sku_token(txt)):
+            continue
+        cls = node.attrib.get("class") or ""
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if "EditText" in cls:
+            return True
+        if b and b[3] <= max_y2:
+            return True
+    return False
+
+
+def _count_result_commerce_card_rows(
+    texts: Sequence[Tuple[str, Tuple[int, int, int, int]]],
+    min_y1: int,
+) -> int:
+    """按纵向聚类统计结果列表区内的全部商品卡片总数（含未截断卡片）。"""
+    anchor_ys = sorted(
+        _node_center_y(b) or 0
+        for txt, b in texts
+        if b[1] >= min_y1 and any(kw in txt for kw in ("到手价", "月销", "赚"))
+    )
+    if not anchor_ys:
+        return 0
+    clusters = 1
+    prev_y = anchor_ys[0]
+    for y in anchor_ys[1:]:
+        if y - prev_y > SKU_CARD_Y_TOLERANCE:
+            clusters += 1
+            prev_y = y
+    return clusters
+
+
+def _extract_price_values(texts: Sequence[str]) -> List[float]:
+    """从卡片邻近文本中提取商品售价（忽略「赚￥xx」佣金，兼容拆行「到手价」+「520」）。"""
+    prices: List[float] = []
+    has_price_label = any("到手价" in t for t in texts)
+    for t in texts:
+        cleaned = re.sub(r"赚\s*[¥￥]?\s*\d+(?:\.\d+)?", "", t)
+        for m in re.finditer(r"[¥￥]\s*(\d+(?:\.\d+)?)", cleaned):
+            try:
+                prices.append(float(m.group(1)))
+            except ValueError:
+                continue
+        if not any(ch in cleaned for ch in "¥￥"):
+            m = re.search(r"到手价\s*(\d+(?:\.\d+)?)", cleaned)
+            if m:
+                try:
+                    prices.append(float(m.group(1)))
+                except ValueError:
+                    pass
+            elif has_price_label and re.fullmatch(r"\d+(?:\.\d{1,2})?", cleaned.strip()):
+                try:
+                    prices.append(float(cleaned.strip()))
+                except ValueError:
+                    pass
+    return prices
+
+
+def find_unique_truncated_search_card_in_xml(
+    xml_text: str,
+    sku_id: str,
+    *,
+    expected_price: Optional[float] = None,
+    brand_hints: Sequence[str] = (),
+) -> Optional[Dict[str, Any]]:
+    """搜索结果标题被省略号截断时的安全兜底：仅当确认已搜目标 SKU 且结果区全局唯一卡片通过核验才返回。
+
+    严格 Fail-Closed：未证实搜索框含目标 SKU、结果列表总卡片数 != 1、无库存、价格不符或品牌提示词未命中均返回 None。
+    """
+    if not str(sku_id or "").strip() or not xml_text:
+        return None
+    texts = _collect_sku_card_texts(xml_text)
+    if not texts:
+        return None
+    tab_y2 = _find_sku_tab_bar_bottom_y(texts)
+    min_y1 = (tab_y2 + 1) if tab_y2 is not None else SKU_RESULT_LIST_MIN_Y
+    if not _xml_has_active_sku_search_query(xml_text, sku_id, max_y2=min_y1):
+        return None
+    if _count_result_commerce_card_rows(texts, min_y1) != 1:
+        return None
+
+    cards: List[Tuple[str, Tuple[int, int, int, int], List[str]]] = []
+    for txt, b in texts:
+        if b[1] < min_y1:
+            continue
+        if ".." not in txt and "…" not in txt:
+            continue
+        cy = (b[1] + b[3]) // 2
+        neighbour_texts = [
+            t for t, bb in texts
+            if bb != b and -60 <= ((_node_center_y(bb) or 0) - cy) <= 240
+        ]
+        signal_hits = sum(
+            1 for kw in ("到手价", "月销", "赚", "库存") if any(kw in t for t in neighbour_texts)
+        )
+        if signal_hits < TRUNCATED_CARD_MIN_SIGNAL_HITS:
+            continue
+        cards.append((txt, b, neighbour_texts))
+    if len(cards) != 1:
+        return None
+
+    title, bounds, neighbour_texts = cards[0]
+    out_of_stock_words = ("售罄", "下架", "无货", "抢光")
+    if any(
+        _is_out_of_stock_text(t) or any(w in t for w in out_of_stock_words)
+        for t in neighbour_texts
+    ):
+        return None
+    if expected_price is not None:
+        prices = _extract_price_values(neighbour_texts)
+        if not any(abs(p - float(expected_price)) <= TRUNCATED_CARD_PRICE_TOLERANCE for p in prices):
+            return None
+    hints = [str(h).strip() for h in (brand_hints or ()) if str(h).strip()]
+    if hints and not any(h in title for h in hints):
+        return None
+
+    x1, y1, x2, y2 = bounds
+    return {
+        "title": title,
+        "bounds": [x1, y1, x2, y2],
+        "checkbox_xy": [70, y1 + 125],
+        "in_stock": True,
+        "stock_texts": [],
+        "matched_by": "unique_truncated_card",
+    }
+
+
+def _brand_hints_from_title(title: str) -> List[str]:
+    """从已核实商品标题中提取品牌/品名提示词（英文品牌串与【】内品牌词）。"""
+    text = str(title or "").strip()
+    if not text:
+        return []
+    hints: List[str] = []
+    m = re.match(r"([A-Za-z][A-Za-z0-9]{2,})", text)
+    if m:
+        hints.append(m.group(1))
+    for m in re.finditer(r"[【\[]([^】\]]{2,12})[】\]]", text):
+        hints.append(m.group(1))
+    return hints
 
 
 def find_exact_sku_node_in_xml(xml_text: str, sku_id: str) -> Optional[Dict[str, object]]:
@@ -1195,7 +1399,10 @@ def detect_douyin_publish_screen(xml_text: str) -> str:
         return "PRODUCT_SEARCH"
 
     # 3. 发布页（须先于封面编辑页：新版发布页同含「AI智能封面」与「发布成功后将保存内容至本地」）
-    if has_any("编辑封面", "修改封面", "AI 编辑封面", "AI智能封面") or (
+    if has_any(
+        "编辑封面", "修改封面", "AI 编辑封面", "AI编辑封面", "AI修改封面", "AI 修改封面",
+        "AI智能封面",
+    ) or (
         has_any("发作品") and has_any("添加标签", "添加作品描述", "限时日常", "添加标题")
     ):
         return "PUBLISH_PAGE"
@@ -2045,7 +2252,7 @@ class DouyinScheduledPublisher:
             return {"text": txt, "center_xy": [cx, cy], "source": "ocr"}
         return None
 
-    def set_short_title(self, short_title: str) -> Dict[str, Any]:
+    def set_short_title(self, short_title: str, *, confirm_done: bool = True) -> Dict[str, Any]:
         """合规审计通过后按 10 字上限收敛并直接填入短标题（零等待 AI 生成），审计不过则拒绝写入。"""
         original_title = str(short_title or "").strip()
         if not original_title:
@@ -2079,12 +2286,33 @@ class DouyinScheduledPublisher:
         self.tap(edit_node["center_xy"][0], edit_node["center_xy"][1], wait=0.8)
         input_result = self.input_chinese_text(title, clear_first=True)
         self.dismiss_keyboard_safe(wait=0.8)
+
+        confirm_clicked = False
+        returned_to_publish_page = False
+        if confirm_done:
+            confirm_kw = ("完成编辑", "完成", "确定", "保存")
+            after_xml = self.dump_xml("_short_title_after.xml")
+            confirm_node = find_ui_node_by_text(
+                after_xml, confirm_kw, y_range=(1800, 2360), exact=True
+            ) or find_ui_node_by_text(after_xml, confirm_kw, y_range=(80, 280), exact=True)
+            if not confirm_node and "编辑商品信息" in after_xml:
+                confirm_node = self._find_node_with_ocr_fallback(
+                    after_xml, confirm_kw, shot_name="_short_title_after.png", exact=True
+                )
+            if confirm_node:
+                self.tap(confirm_node["center_xy"][0], confirm_node["center_xy"][1], wait=1.2)
+                confirm_clicked = True
+                confirmed_xml = self.dump_xml("_short_title_confirmed.xml")
+                returned_to_publish_page = detect_douyin_publish_screen(confirmed_xml) == "PUBLISH_PAGE"
+
         return {
             "accepted": True,
             "short_title": title,
             "original_short_title": original_title,
             "truncated": truncated,
             "violations": [],
+            "confirm_clicked": confirm_clicked,
+            "returned_to_publish_page": returned_to_publish_page,
             **input_result,
         }
 
@@ -2422,7 +2650,12 @@ class DouyinScheduledPublisher:
             if screen == "VIDEO_EDITOR":
                 # 成长计划相册视频预览页：未勾选左下角「选择」时「下一步」灰显，必须先点「选择」再点「下一步」
                 if not preview_selected:
-                    sel_node = find_ui_node_by_text(xml, ("选择",), y_range=(2000, 2340), exact=True)
+                    sel_node = find_ui_node_by_text(
+                        xml, ("选择",), y_range=(1980, 2360), exact=True
+                    ) or self._find_node_with_ocr_fallback(
+                        xml, ("选择",), shot_name=f"_nav_{idx}.png",
+                        y_range=(1980, 2360), exact=True,
+                    )
                     if sel_node:
                         self.tap(sel_node["center_xy"][0], sel_node["center_xy"][1], wait=0.0)
                         steps.append("TAP_PREVIEW_SELECT")
@@ -2464,6 +2697,19 @@ class DouyinScheduledPublisher:
                         self._human_pause(pause_range)
                         continue
             nxt = self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
+            if nxt and not preview_selected:
+                # 预览页 XML 未暴露「选择」节点而落入 UNKNOWN：先 OCR 兜底找未勾选「选择」，
+                # 避免死循环点击灰显「下一步」直到超时。
+                sel_fallback = self._find_node_with_ocr_fallback(
+                    xml, ("选择",), shot_name=f"_nav_{idx}.png",
+                    y_range=(1980, 2360), exact=True,
+                )
+                if sel_fallback:
+                    self.tap(sel_fallback["center_xy"][0], sel_fallback["center_xy"][1], wait=0.0)
+                    steps.append("TAP_PREVIEW_SELECT")
+                    preview_selected = True
+                    self._human_pause(pause_range)
+                    continue
             if nxt:
                 self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
                 steps.append("TAP_UNKNOWN_NEXT")
@@ -2500,7 +2746,8 @@ class DouyinScheduledPublisher:
                     }
                 btn = self._find_node_with_ocr_fallback(
                     xml,
-                    ("编辑封面", "修改封面", "AI 编辑封面", "AI智能封面", "选封面"),
+                    ("编辑封面", "修改封面", "AI 编辑封面", "AI编辑封面", "AI修改封面",
+                     "AI 修改封面", "AI智能封面", "选封面"),
                     shot_name=f"_cover_{idx}.png",
                 )
                 if not btn:
@@ -2971,6 +3218,20 @@ class DouyinScheduledPublisher:
                             sku_xml = self.dump_xml("_assist_sku_tab.xml")
                             matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
                 in_stock = [m for m in matches if m["in_stock"]]
+                if not matches:
+                    trunc_card = find_unique_truncated_search_card_in_xml(
+                        sku_xml,
+                        sku_id,
+                        brand_hints=_brand_hints_from_title(verified_product_title),
+                    )
+                    if trunc_card:
+                        record(
+                            "SKU_TRUNCATED_CARD_FALLBACK",
+                            title=trunc_card["title"],
+                            bounds=trunc_card["bounds"],
+                        )
+                        matches = [trunc_card]
+                        in_stock = [trunc_card]
                 step_timings_ms["sku_match"] = int((time.monotonic() - t_step) * 1000)
                 if not matches:
                     return fail_closed(
