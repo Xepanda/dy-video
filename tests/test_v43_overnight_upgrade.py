@@ -966,3 +966,30 @@ def test_publish_assist_blocks_forbidden_pinned_comment():
     )
     assert res_bad["status"] == "PINNED_COMMENT_FORBIDDEN"
     assert res_bad["final_publish_clicked"] is False
+
+
+def test_jiuyifang_product_scorer_loads_utf8_bom_json(tmp_path):
+    """Windows PowerShell 5.1 默认写入的 UTF-8 BOM JSON 文件可被 jiuyifang_product_scorer 正常加载。"""
+    import json
+    from src.tools import jiuyifang_product_scorer as scorer
+
+    cand_path = tmp_path / "candidates_bom.json"
+    guid_path = tmp_path / "guidance_bom.json"
+    out_path = tmp_path / "scored_out.json"
+    cand_path.write_text(
+        json.dumps([{"sku": "YR26199", "title": "冬季加厚羽绒服", "price": 199}], ensure_ascii=False),
+        encoding="utf-8-sig",
+    )
+    guid_path.write_text(
+        json.dumps({"boost_categories": ["羽绒服"]}, ensure_ascii=False),
+        encoding="utf-8-sig",
+    )
+    loaded = scorer._load_json(str(cand_path))
+    assert isinstance(loaded, list) and loaded[0]["sku"] == "YR26199"
+    rc = scorer.main([
+        "--candidates", str(cand_path),
+        "--guidance", str(guid_path),
+        "--out", str(out_path),
+    ])
+    assert rc == 0
+    assert out_path.exists()

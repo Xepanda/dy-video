@@ -518,5 +518,98 @@ class TestV4FastCollector(unittest.TestCase):
         self.assertFalse(is_boxes_stuck([], ["a"]))
 
 
+class TestJiuyifangCollectorV433Fixes(unittest.TestCase):
+    @staticmethod
+    def _mock_addrinfo(ip_str: str):
+        return [(2, 1, 6, "", (ip_str, 0))]
+
+    def test_fake_ip_trusted_domain_and_ssrf_boundaries(self):
+        from scripts.jiuyifang_collector import (
+            _SafeHttpRedirectHandler,
+            _validate_public_http_url,
+            build_arg_parser,
+        )
+
+        # 1) 198.18.7.174 对 jyfcm.com 及子域默认放行，对陌生域名或伪造后缀默认拒绝
+        with patch("socket.getaddrinfo", return_value=self._mock_addrinfo("198.18.7.174")):
+            self.assertEqual(
+                _validate_public_http_url("https://jiuwang.jyfcm.com/a.mp4"),
+                "https://jiuwang.jyfcm.com/a.mp4",
+            )
+            self.assertEqual(
+                _validate_public_http_url("https://jyfcm.com/a.mp4"),
+                "https://jyfcm.com/a.mp4",
+            )
+            for bad in (
+                "https://unknown.example.com/a.mp4",
+                "https://evil-jyfcm.com/a.mp4",
+                "https://jyfcm.com.evil.com/a.mp4",
+            ):
+                with self.assertRaises(CollectorError):
+                    _validate_public_http_url(bad, allow_fake_ip=False)
+
+            # allow_fake_ip=True 仅放行 198.18.0.0/15
+            self.assertEqual(
+                _validate_public_http_url("https://unknown.example.com/a.mp4", allow_fake_ip=True),
+                "https://unknown.example.com/a.mp4",
+            )
+
+        # 2) 回环 / RFC1918 / 链路本地即使 allow_fake_ip=True 也无条件拒绝
+        for private_ip in ("127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.169.254"):
+            with patch("socket.getaddrinfo", return_value=self._mock_addrinfo(private_ip)):
+                with self.assertRaises(CollectorError):
+                    _validate_public_http_url("https://jiuwang.jyfcm.com/a.mp4", allow_fake_ip=True)
+
+        # 3) 重定向每一跳同样受 allow_fake_ip 与 SSRF 校验
+        import urllib.request
+        handler = _SafeHttpRedirectHandler(allow_fake_ip=False)
+        req = urllib.request.Request("https://jiuwang.jyfcm.com/start.mp4")
+        with patch("socket.getaddrinfo", return_value=self._mock_addrinfo("127.0.0.1")):
+            with self.assertRaises(CollectorError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+        with patch("socket.getaddrinfo", return_value=self._mock_addrinfo("198.18.7.174")):
+            with self.assertRaises(CollectorError):
+                handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/x.mp4")
+            redirected = handler.redirect_request(req, None, 302, "Found", {}, "https://cdn.jyfcm.com/x.mp4")
+            self.assertEqual(redirected.full_url, "https://cdn.jyfcm.com/x.mp4")
+
+        # 4) CLI 参数检查
+        ns = build_arg_parser().parse_args(["--allow-fake-ip", "--target-sku", "YR26199"])
+        self.assertTrue(ns.allow_fake_ip)
+        self.assertEqual(ns.target_sku, "YR26199")
+
+    def test_find_workbench_card_for_target_sku_word_boundary_and_scroll(self):
+        from scripts.jiuyifang_collector import JiuyifangCollector, find_workbench_card_for_target_sku
+
+        boxes = [
+            _box("款号 YR261990 羽绒服", 400, 1200),
+            _box("去剪辑", 900, 1400),
+            _box("款号 YR26199 羊绒大衣", 400, 1750),
+            _box("去剪辑", 900, 1950),
+        ]
+        hit = find_workbench_card_for_target_sku(boxes, "yr26199")
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit.cx, hit.cy), (900, 1950))
+        self.assertIsNone(find_workbench_card_for_target_sku(boxes, "YR261999"))
+
+        # 跨屏翻页定位与未找到 fail-closed
+        with tempfile.TemporaryDirectory() as td:
+            adb = AdbClient("adb", serial="mock", wireless_only=True)
+            adb.screen_w, adb.screen_h = 1080, 2400
+            adb.human_swipe = lambda *a, **kw: None
+            collector = JiuyifangCollector(adb=adb, ocr=object(), debug_dir=td)
+            collector.ensure_workbench_with_materials = lambda: [
+                _box("款号 OTHER111", 400, 1200),
+                _box("去剪辑", 900, 1400),
+            ]
+            # 连续两屏一致触底提前退出并抛 CollectorError
+            collector._capture_and_scan = lambda label: (
+                os.path.join(td, f"{label}.png"),
+                [_box("款号 OTHER111", 400, 1200), _box("去剪辑", 900, 1400)],
+            )
+            with self.assertRaises(CollectorError):
+                collector.collect_from_workbench(target_sku="YR26199")
+
+
 if __name__ == "__main__":
     unittest.main()

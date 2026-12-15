@@ -1580,5 +1580,189 @@ class TestPublishScreenPrecedence(unittest.TestCase):
         self.assertEqual(taps[0], (540, 648))
 
 
+class TestDouyinPublisherV433Fixes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_navigate_preview_select_ocr_fallback_in_video_editor_and_unknown(self):
+        # 1) VIDEO_EDITOR XML 未暴露「选择」，仅通过 OCR 命中后点击「选择」再进入 PUBLISH_PAGE
+        editor_no_sel_xml = (
+            '<hierarchy><node text="剪辑" bounds="[80,2000][200,2080]" />'
+            '<node text="下一步" bounds="[846,2190][970,2235]" /></hierarchy>'
+        )
+        pub_xml = (
+            '<hierarchy><node text="AI编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        xml_seq = iter([editor_no_sel_xml, pub_xml])
+        pub.dump_xml = lambda name: next(xml_seq)
+
+        def fake_ocr_fallback(xml, texts, shot_name="", y_range=None, exact=False):
+            if "选择" in texts:
+                return {"text": "选择", "center_xy": [179, 2225], "source": "ocr"}
+            return None
+
+        pub._find_node_with_ocr_fallback = fake_ocr_fallback
+        res = pub.navigate_to_publish_page(entry_mode="home_shoot", pause_range=(0.0, 0.0))
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(res["steps"], ["TAP_PREVIEW_SELECT"])
+        self.assertEqual(taps, [(179, 2225)])
+
+        # 2) UNKNOWN 分支：XML 仅暴露「下一步」导致落入 UNKNOWN，优先 OCR 点击「选择」而非死循环点下一步
+        unknown_next_xml = '<hierarchy><node text="下一步" bounds="[846,2190][970,2235]" /></hierarchy>'
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps2 = []
+        pub2.tap = lambda x, y, wait=0.0, **kw: taps2.append((x, y))
+        xml_seq2 = iter([unknown_next_xml, pub_xml])
+        pub2.dump_xml = lambda name: next(xml_seq2)
+
+        def fake_ocr_unknown(xml, texts, shot_name="", y_range=None, exact=False):
+            if "下一步" in texts:
+                return {"text": "下一步", "center_xy": [908, 2212], "source": "xml"}
+            if "选择" in texts:
+                return {"text": "选择", "center_xy": [179, 2225], "source": "ocr"}
+            return None
+
+        pub2._find_node_with_ocr_fallback = fake_ocr_unknown
+        res2 = pub2.navigate_to_publish_page(entry_mode="home_shoot", pause_range=(0.0, 0.0))
+        self.assertEqual(res2["screen"], "PUBLISH_PAGE")
+        self.assertEqual(res2["steps"], ["TAP_PREVIEW_SELECT"])
+        self.assertEqual(taps2, [(179, 2225)])
+
+    def test_cover_button_no_space_variants_detected_and_clicked(self):
+        for label in ("AI编辑封面", "AI修改封面", "AI 修改封面"):
+            xml = (
+                f'<hierarchy><node text="{label}" bounds="[502,626][634,671]" />'
+                '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+            )
+            self.assertEqual(dsp.detect_douyin_publish_screen(xml), "PUBLISH_PAGE")
+
+        pub_before = (
+            '<hierarchy><node text="AI编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        cover_xml = (
+            '<hierarchy><node text="取消" bounds="[44,112][220,189]" />'
+            '<node text="保存" bounds="[860,112][1036,189]" />'
+            '<node text="相册" bounds="[959,1388][1015,1426]" />'
+            '<node text="智能封面" bounds="[76,1856][220,1905]" /></hierarchy>'
+        )
+        album_xml = (
+            '<hierarchy><node text="所有照片" bounds="[305,104][493,225]" />'
+            '<node resource-id="com.ss.android.ugc.aweme:id/root_view" clickable="true" bounds="[0,349][357,706]" /></hierarchy>'
+        )
+        pub_after = (
+            '<hierarchy><node text="AI修改封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        seq = iter([pub_before, cover_xml, album_xml, cover_xml, pub_after])
+        pub.dump_xml = lambda name: next(seq)
+        res = pub.apply_custom_cover_from_album(pause_range=(0.0, 0.0))
+        self.assertTrue(res["cover_applied"])
+        self.assertEqual(res["screen"], "PUBLISH_PAGE")
+        self.assertEqual(taps[0], (568, 648))
+
+    def test_set_short_title_confirms_done_and_keeps_minimal_mock_compat(self):
+        entry_xml = '<hierarchy><node class="android.widget.EditText" bounds="[40,500][900,620]" /></hierarchy>'
+        after_xml = (
+            '<hierarchy><node text="编辑商品信息" bounds="[300,100][780,180]" />'
+            '<node text="完成编辑" bounds="[100,2050][980,2180]" /></hierarchy>'
+        )
+        confirmed_xml = (
+            '<hierarchy><node text="AI编辑封面" bounds="[502,626][634,671]" />'
+            '<node text="发作品" bounds="[743,2145][932,2266]" /></hierarchy>'
+        )
+
+        # 1) 完整路径：点击「完成编辑」并返回 PUBLISH_PAGE
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        pub.input_chinese_text = lambda text, clear_first=True: {"typed": text}
+        pub.dismiss_keyboard_safe = lambda wait=0.8: None
+        seq = iter([entry_xml, after_xml, confirmed_xml])
+        pub.dump_xml = lambda name: next(seq)
+        res = pub.set_short_title("宽松显瘦大衣")
+        self.assertTrue(res["accepted"])
+        self.assertTrue(res["confirm_clicked"])
+        self.assertTrue(res["returned_to_publish_page"])
+        self.assertIn((540, 2115), taps)
+
+        # 2) 仅返回 <EditText/> 的极简 mock：不得触发 screencap
+        pub_min = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub_min.tap = lambda x, y, wait=0.0, **kw: None
+        pub_min.input_chinese_text = lambda text, clear_first=True: {"typed": text}
+        pub_min.dismiss_keyboard_safe = lambda wait=0.8: None
+        pub_min.dump_xml = lambda name: entry_xml
+        pub_min.screencap = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不应调用 screencap"))
+        res_min = pub_min.set_short_title("宽松显瘦大衣")
+        self.assertTrue(res_min["accepted"])
+        self.assertFalse(res_min["confirm_clicked"])
+        self.assertFalse(res_min["returned_to_publish_page"])
+
+    def test_sku_matching_skips_edittext_and_history_chips_and_truncated_fallback(self):
+        # 搜索框 EditText 与 历史搜索短标签 均不能命中，真实商品卡片正常命中
+        xml_search = (
+            '<hierarchy>'
+            '<node class="android.widget.EditText" text="YR26199" bounds="[120,120][860,210]" />'
+            '<node text="历史搜索" bounds="[40,260][220,310]" />'
+            '<node text="YR26199" bounds="[40,330][210,390]" />'
+            '<node text="选品车" bounds="[40,420][180,470]" />'
+            '<node text="YR26199 秋冬长款羽绒服" bounds="[260,600][980,680]" />'
+            '<node text="到手价 ¥299" bounds="[260,700][460,740]" />'
+            '<node text="库存 50" bounds="[500,700][680,740]" />'
+            '</hierarchy>'
+        )
+        matches = dsp.find_all_exact_sku_nodes_in_xml(xml_search, "YR26199")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["title"], "YR26199 秋冬长款羽绒服")
+        self.assertTrue(matches[0]["in_stock"])
+
+        # 唯一省略号截断卡片：正例命中
+        trunc_ok_xml = (
+            '<hierarchy>'
+            '<node text="选品车" bounds="[40,420][180,470]" />'
+            '<node text="CONCISETXM【唐小木】冬季加厚…" bounds="[260,600][980,680]" />'
+            '<node text="到手价 ¥199" bounds="[260,700][460,740]" />'
+            '<node text="月销 320" bounds="[480,700][640,740]" />'
+            '<node text="赚 ¥25.0" bounds="[660,700][840,740]" />'
+            '</hierarchy>'
+        )
+        hit = dsp.find_unique_truncated_search_card_in_xml(
+            trunc_ok_xml, "YR26199", expected_price=199.0, brand_hints=["CONCISETXM", "唐小木"]
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["matched_by"], "unique_truncated_card")
+
+        # 价格不符 / 品牌未命中 / 无库存 / 多卡 fail-closed 返回 None
+        self.assertIsNone(
+            dsp.find_unique_truncated_search_card_in_xml(trunc_ok_xml, "YR26199", expected_price=299.0)
+        )
+        self.assertIsNone(
+            dsp.find_unique_truncated_search_card_in_xml(trunc_ok_xml, "YR26199", brand_hints=["不存在品牌"])
+        )
+        soldout_xml = trunc_ok_xml.replace("赚 ¥25.0", "已售罄")
+        self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(soldout_xml, "YR26199"))
+
+        two_cards_xml = (
+            '<hierarchy>'
+            '<node text="选品车" bounds="[40,420][180,470]" />'
+            '<node text="商品A加厚…" bounds="[260,600][980,680]" />'
+            '<node text="到手价 ¥199" bounds="[260,700][460,740]" />'
+            '<node text="月销 100" bounds="[480,700][640,740]" />'
+            '<node text="商品B加厚…" bounds="[260,1000][980,1080]" />'
+            '<node text="到手价 ¥199" bounds="[260,1100][460,1140]" />'
+            '<node text="月销 200" bounds="[480,1100][640,1140]" />'
+            '</hierarchy>'
+        )
+        self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(two_cards_xml, "YR26199"))
+
+
 if __name__ == "__main__":
     unittest.main()

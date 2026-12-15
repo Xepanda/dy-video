@@ -687,6 +687,28 @@ def is_boxes_stuck(prev_texts: Sequence[str], cur_texts: Sequence[str]) -> bool:
     return bool(prev_texts) and list(prev_texts) == list(cur_texts)
 
 
+def find_workbench_card_for_target_sku(boxes: Sequence[OcrBox], target_sku: str) -> Optional[OcrBox]:
+    """在「工作台 → 有素材」当前屏按精确 SKU 锚定对应商品卡片的「去剪辑」按钮。
+
+    每张卡片以「去剪辑」按钮为锚点，取其上方 `(max(900, btn.cy - 360), btn.cy)` 区域 OCR 文本，
+    使用严格词边界正则匹配目标 SKU（大小写不敏感）；未命中返回 None。
+    """
+    target = re.sub(r"\s+", "", (target_sku or "").upper())
+    if not target:
+        return None
+    pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(target)}(?![A-Z0-9])")
+    for btn in find_all_text(boxes, "去剪辑", y_range=(1250, 2260)):
+        y_lo = max(900, btn.cy - 360)
+        card_text = "\n".join(
+            re.sub(r"\s+", "", (b.text or "").upper())
+            for b in boxes
+            if y_lo <= b.cy <= btn.cy
+        )
+        if pattern.search(card_text):
+            return btn
+    return None
+
+
 def _file_sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -863,8 +885,24 @@ def parse_ui_xml_for_any_url(xml_text: str) -> Optional[str]:
     return found[-1]
 
 
-def _validate_public_http_url(url: str) -> str:
-    """校验直链必须为公网 http/https URL，拒绝回环/内网/链路本地/元数据 IP（防 SSRF）。"""
+FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+TRUSTED_FAKE_IP_HOST_SUFFIXES = ("jyfcm.com",)
+
+
+def _is_trusted_fake_ip_host(host: str) -> bool:
+    """严格域后缀匹配（仅 `h == suffix` 或 `h.endswith("." + suffix)`），禁止宽松子串匹配。"""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    return any(h == s or h.endswith("." + s) for s in TRUSTED_FAKE_IP_HOST_SUFFIXES)
+
+
+def _validate_public_http_url(url: str, *, allow_fake_ip: bool = False) -> str:
+    """校验直链必须为公网 http/https URL，拒绝回环/内网/链路本地/元数据 IP（防 SSRF）。
+
+    OpenClash Fake-IP 网段 198.18.0.0/15 仅对可信域名（jyfcm.com 及其子域）或显式
+    `allow_fake_ip=True` 放行；其余所有非公网网段无论是否开启 allow_fake_ip 一律拒绝。
+    """
     clean_url = (url or "").strip()
     parsed = urllib.parse.urlparse(clean_url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
@@ -877,12 +915,19 @@ def _validate_public_http_url(url: str) -> str:
         raise CollectorError(f"直链域名解析失败 ({host}): {exc}") from exc
     if not addr_infos:
         raise CollectorError(f"直链域名未解析到有效地址: {host}")
+    trusted_fake = _is_trusted_fake_ip_host(host)
     for info in addr_infos:
         ip_str = info[4][0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError as exc:
             raise CollectorError(f"直链解析到非法 IP ({ip_str}): {host}") from exc
+        if ip_obj.version == 4 and ip_obj in FAKE_IP_NETWORK:
+            if trusted_fake or allow_fake_ip:
+                continue
+            raise CollectorError(
+                f"拒绝访问 Fake-IP 非可信域名地址（防 SSRF）: {host} -> {ip_str}"
+            )
         if (
             ip_obj.is_private
             or ip_obj.is_loopback
@@ -900,8 +945,12 @@ class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     max_redirections = 5
 
+    def __init__(self, *, allow_fake_ip: bool = False) -> None:
+        super().__init__()
+        self.allow_fake_ip = bool(allow_fake_ip)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        safe_target = _validate_public_http_url(newurl)
+        safe_target = _validate_public_http_url(newurl, allow_fake_ip=self.allow_fake_ip)
         return super().redirect_request(req, fp, code, msg, headers, safe_target)
 
 
@@ -911,9 +960,10 @@ def download_video_direct_http(
     timeout: int = 300,
     *,
     max_bytes: int = MAX_DIRECT_DOWNLOAD_BYTES,
+    allow_fake_ip: bool = False,
 ) -> Dict[str, Any]:
     """通过官方复制直链在 PC 端原子流式下载视频并执行 ffprobe 校验（含 SSRF/重定向/上限/总耗时门禁）。"""
-    clean_url = _validate_public_http_url(url)
+    clean_url = _validate_public_http_url(url, allow_fake_ip=allow_fake_ip)
     os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
     tmp_path = f"{local_path}.part"
     wall_timeout = max(30, int(timeout))
@@ -930,7 +980,7 @@ def download_video_direct_http(
                 )
             },
         )
-        opener = urllib.request.build_opener(_SafeHttpRedirectHandler())
+        opener = urllib.request.build_opener(_SafeHttpRedirectHandler(allow_fake_ip=allow_fake_ip))
         total_written = 0
         expected_len: Optional[int] = None
         with opener.open(req, timeout=min(60, wall_timeout)) as resp, open(tmp_path, "wb") as out_f:
@@ -1787,6 +1837,7 @@ class JiuyifangCollector:
         clean_phone: bool = False,
         fetch_product_info: bool = True,
         download_mode: str = "auto",
+        allow_fake_ip: bool = False,
     ) -> None:
         self.adb = adb
         self.ocr = ocr
@@ -1794,6 +1845,7 @@ class JiuyifangCollector:
         self.clean_phone = clean_phone
         self.fetch_product_info = fetch_product_info
         self.download_mode = (download_mode or "auto").strip().lower()
+        self.allow_fake_ip = bool(allow_fake_ip)
         os.makedirs(self.debug_dir, exist_ok=True)
         self._shot_seq = 0
 
@@ -2042,6 +2094,7 @@ class JiuyifangCollector:
                 direct_url,
                 local_target,
                 timeout=max(180, self.adb.safety.download_timeout_sec),
+                allow_fake_ip=self.allow_fake_ip,
             )
             print(
                 f"  [OK] 直链校验通过: {export_filename} | {info['width']}x{info['height']} "
@@ -2298,15 +2351,54 @@ class JiuyifangCollector:
         skip_skus: Optional[Sequence[str]] = None,
         account_policy: str = "main_first",
         account_tab: Optional[str] = None,
+        target_sku: Optional[str] = None,
     ) -> Dict[str, Any]:
         """从「工作台」开始走完单商品完整闭环：加橱窗 → 复制链接 → 去剪辑 → 主号优先/多账号评估 → 下载片段 → 拉取并生成 job_spec.json。"""
         skip_sku_set = {str(s).strip().upper() for s in (skip_skus or []) if str(s).strip()}
         boxes = self.ensure_workbench_with_materials()
 
-        # 若目标商品索引不在首屏可见范围，缓慢上滑商品列表将其完整滚入视野
+        normalized_target = re.sub(r"\s+", "", (target_sku or "").upper())
         visible_idx = product_index
         go_edit_btns = find_all_text(boxes, "去剪辑", y_range=(1250, 2260))
-        if product_index > 0:
+        target_edit: Optional[OcrBox] = None
+        if normalized_target:
+            # 精确 OCR 锚定：当前屏命中即锁定；未命中则缓慢上滑逐屏重扫，最多 max_scrolls 屏
+            target_edit = find_workbench_card_for_target_sku(boxes, normalized_target)
+            if target_edit is None:
+                w, h = self.adb.screen_w, self.adb.screen_h
+                prev_fingerprint: Optional[str] = None
+                max_scrolls = 12
+                for scroll_i in range(max_scrolls):
+                    fingerprint = "|".join(
+                        sorted(
+                            f"{b.text.strip()}@{b.cy // 40}"
+                            for b in boxes
+                            if b.text.strip()
+                        )
+                    )
+                    if prev_fingerprint is not None and fingerprint == prev_fingerprint:
+                        print(f"  [SKU-ANCHOR] 连续 2 屏卡片文本一致，判定已触底提前退出（第 {scroll_i} 次翻页）")
+                        break
+                    prev_fingerprint = fingerprint
+                    self.adb.human_swipe(
+                        int(w * 0.5), int(h * 0.84), int(w * 0.5), int(h * 0.55),
+                        dur_ms=720, wait_min=2.5, wait_max=3.3,
+                        label=f"上滑查找目标 SKU={normalized_target}({scroll_i + 1})",
+                    )
+                    _, boxes = self._capture_and_scan(f"workbench_sku_anchor_{scroll_i + 1}")
+                    target_edit = find_workbench_card_for_target_sku(boxes, normalized_target)
+                    if target_edit is not None:
+                        break
+            if target_edit is None:
+                raise CollectorError(f"在「工作台 → 有素材」未找到目标 SKU={normalized_target}")
+            go_edit_btns = find_all_text(boxes, "去剪辑", y_range=(1250, 2260))
+            for idx_btn, btn in enumerate(go_edit_btns):
+                if btn.cx == target_edit.cx and btn.cy == target_edit.cy:
+                    visible_idx = idx_btn
+                    break
+
+        # 若目标商品索引不在首屏可见范围，缓慢上滑商品列表将其完整滚入视野
+        if not normalized_target and product_index > 0:
             w, h = self.adb.screen_w, self.adb.screen_h
             for step in range(product_index):
                 self.adb.human_swipe(
@@ -2319,7 +2411,8 @@ class JiuyifangCollector:
 
         if not go_edit_btns:
             raise CollectorError("在「工作台 → 有素材」未找到商品卡片的「去剪辑」按钮")
-        target_edit = go_edit_btns[min(visible_idx, len(go_edit_btns) - 1)]
+        if target_edit is None:
+            target_edit = go_edit_btns[min(visible_idx, len(go_edit_btns) - 1)]
         row_y = (target_edit.cy - 60, target_edit.cy + 60)
 
         # 前置 SKU 去重（工作台卡片区域若已可见 SKU 且在 skip_skus 中，免点击直接跳过）
@@ -2791,6 +2884,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-auto-wifi", action="store_true", help="禁止从 USB 自动切换至 Wi-Fi ADB")
     p.add_argument("--no-wake", action="store_true", help="跳过采集前自动亮屏/锁屏前置检查")
     p.add_argument("--product-index", type=int, default=0, help="工作台当前屏商品索引（0-based）")
+    p.add_argument(
+        "--target-sku",
+        default=None,
+        help="按精确 SKU（如 YR26199）在「工作台 → 有素材」跨屏 OCR 锚定目标商品卡片（优先于 --product-index）",
+    )
     p.add_argument("--livestream-index", type=int, default=0, help="直播列表场次索引（0-based）")
     p.add_argument(
         "--account-policy",
@@ -2831,6 +2929,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="视频下载通道：auto=默认 <120MB 走微信相册、≥120MB 或微信超时自动切换官方「复制链接」PC 直链；direct=始终走直链；wechat=仅走微信相册",
     )
     p.add_argument("--ignore-clock-check", action="store_true", help="忽略手机时钟偏差检查")
+    p.add_argument(
+        "--allow-fake-ip",
+        action="store_true",
+        help="允许直链下载放行 OpenClash Fake-IP 网段 (198.18.0.0/15)；默认仅自动放行 jyfcm.com 及其子域",
+    )
     p.add_argument(
         "--debug-dir",
         default=os.path.join(PROJECT_ROOT, "output", "collector_debug"),
@@ -2889,6 +2992,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         clean_phone=args.clean_phone,
         fetch_product_info=not args.no_fetch_product,
         download_mode=args.download_mode,
+        allow_fake_ip=args.allow_fake_ip,
     )
 
     if args.mode == "inspect":
@@ -2933,6 +3037,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         skip_showcase=args.skip_showcase,
         account_policy=args.account_policy,
         account_tab=args.account_tab,
+        target_sku=args.target_sku,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
