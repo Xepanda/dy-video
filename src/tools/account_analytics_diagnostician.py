@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-account_analytics_diagnostician.py - 短视频数据分析与反哺诊断引擎（V4.3）
+account_analytics_diagnostician.py - 短视频数据分析与反哺诊断引擎（V4.4）
 ========================================================================
-输入抖音作品列表 + 粉丝画像 + 久一坊订单列表，自动计算核心诊断指标，
-输出按权重排序（P0/P1/P2）的根因诊断列表，并产出**标准化**
-`next_batch_guidance.json`——可直接作为
+输入抖音作品列表 + 粉丝画像 + 久一坊/百应订单列表（+ 可选 7 日趋势、
+罗盘漏斗、流量来源），自动计算核心诊断指标，输出按权重排序（P0/P1/P2）
+的根因诊断列表，并产出**标准化** `next_batch_guidance.json`——可直接作为
 `src/tools/jiuyifang_product_scorer.py --guidance` 的输入，形成闭环反哺。
 
 核心指标：
@@ -14,10 +14,12 @@ account_analytics_diagnostician.py - 短视频数据分析与反哺诊断引擎�
   · 五维互动率（点赞/评论/转发/收藏/净增粉）
   · 按品类 / 价格带的 GPM（千次播放成交额）与退款率
   · 老粉画像错配指数
+  · 电商转化漏斗（CTR / CVR / 净 GPM / 引流 GMV）
+  · 涨粉效率、留存趋势、流量来源与四维体检卡
 
 CLI:
   python -m src.tools.account_analytics_diagnostician \
-      --input <json> --out-md <md> --out-guidance <json>
+      --input <json> --out-md <md> --out-guidance <json> [--mode ecommerce|ip]
 """
 
 from __future__ import annotations
@@ -57,6 +59,17 @@ FAN_MISMATCH_BLOCK = 0.60
 #: GPM 告警阈值（元/千次播放）
 GPM_WARN = 20.0
 
+#: 电商漏斗阈值
+PRODUCT_CTR_HIGH = 0.05
+PRODUCT_CTR_LOW = 0.03
+CLICK_TO_PAY_CVR_LOW = 0.03
+
+#: IP 模式阈值
+IP_NEW_FANS_PER_1K_LOW = 5.0
+IP_SEARCH_SHARE_LOW = 0.15
+IP_SAVE_RATE_LOW = 0.005
+IP_COMMENT_RATE_LOW = 0.002
+
 #: 价格带划分
 PRICE_BANDS: Tuple[Tuple[str, float, float], ...] = (
     ("¥0-79", 0.0, 79.99),
@@ -95,6 +108,21 @@ def _price_band(price: float) -> str:
 
 def _mean(values: List[float]) -> float:
     return (sum(values) / len(values)) if values else 0.0
+
+
+def _fmt_opt_pct(value: Any) -> str:
+    return "-" if value is None else f"{_num(value):.2%}"
+
+
+def _fmt_opt_num(value: Any) -> str:
+    return "-" if value is None else f"{_num(value):.2f}"
+
+
+def _fmt_signed(value: Any, pct: bool = False) -> str:
+    if value is None:
+        return "-"
+    v = _num(value)
+    return f"{v:+.2%}" if pct else f"{v:+.2f}"
 
 
 #: 实盘 schema 的键名别名（`2026-12-13_tangxiaomu_input.json` 用 videos / jiuyifang_orders / audience_profile）
@@ -321,6 +349,222 @@ def compute_gpm(works: List[Dict[str, Any]],
     }
 
 
+def compute_growth_metrics(works: List[Dict[str, Any]],
+                           account_summary: Dict[str, Any] = None) -> Dict[str, Any]:
+    """涨粉效率：千次播放净涨粉 / 千次播放吸粉 / 主页访问率。"""
+    summary = account_summary or {}
+    total_plays = sum(_num(w.get("plays")) for w in works or [])
+    net_fans = sum(_num(w.get("net_fans")) for w in works or [])
+    new_vals = [w.get("new_fans") for w in works or [] if w.get("new_fans") is not None]
+    if new_vals:
+        new_fans = sum(_num(v) for v in new_vals)
+    elif summary.get("new_fans_7d") is not None:
+        new_fans = _num(summary.get("new_fans_7d"))
+    elif summary.get("new_fans") is not None:
+        new_fans = _num(summary.get("new_fans"))
+    else:
+        new_fans = 0.0
+    profile_visits = sum(_num(w.get("profile_visits")) for w in works or [])
+    return {
+        "total_plays": total_plays,
+        "net_fans_total": net_fans,
+        "new_fans_total": new_fans,
+        "profile_visits_total": profile_visits,
+        "net_fans_per_1k_plays": round(_rate(net_fans, total_plays) * 1000.0, 4),
+        "new_fans_per_1k_plays": round(_rate(new_fans, total_plays) * 1000.0, 4),
+        "profile_visit_rate": round(_rate(profile_visits, total_plays), 6),
+    }
+
+
+def compute_retention_trend(daily_works: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """留存趋势：首 2 日 vs 末 2 日的 5s 完播 / 2s 跳出 / 平均播放时长变化量。"""
+    rows = [r for r in (daily_works or []) if isinstance(r, dict) and r.get("date")]
+    rows.sort(key=lambda r: str(r.get("date")))
+    if not rows:
+        return {"days": 0, "direction": "unknown", "early": {}, "late": {}, "delta": {}}
+    if len(rows) <= 2:
+        early_rows, late_rows = rows[:1], rows[-1:]
+    else:
+        early_rows, late_rows = rows[:2], rows[-2:]
+
+    def _avg(part: List[Dict[str, Any]], field: str) -> Optional[float]:
+        vals = [_num(r[field]) for r in part if r.get(field) is not None]
+        return _mean(vals) if vals else None
+
+    fields = ("completion_5s_rate", "bounce_2s_rate", "avg_watch_sec")
+    early = {f: _avg(early_rows, f) for f in fields}
+    late = {f: _avg(late_rows, f) for f in fields}
+    delta: Dict[str, Optional[float]] = {}
+    for f in fields:
+        if early.get(f) is not None and late.get(f) is not None:
+            delta[f] = round(late[f] - early[f], 6)
+        else:
+            delta[f] = None
+
+    positive = 0
+    negative = 0
+    if delta["completion_5s_rate"] is not None:
+        if delta["completion_5s_rate"] > 0.01:
+            positive += 1
+        elif delta["completion_5s_rate"] < -0.01:
+            negative += 1
+    if delta["bounce_2s_rate"] is not None:
+        if delta["bounce_2s_rate"] < -0.01:
+            positive += 1
+        elif delta["bounce_2s_rate"] > 0.01:
+            negative += 1
+    if delta["avg_watch_sec"] is not None:
+        if delta["avg_watch_sec"] > 0.3:
+            positive += 1
+        elif delta["avg_watch_sec"] < -0.3:
+            negative += 1
+    if positive >= 2 and positive > negative:
+        direction = "improving"
+    elif negative >= 2 and negative > positive:
+        direction = "deteriorating"
+    else:
+        direction = "flat"
+    return {
+        "days": len(rows),
+        "early_dates": [str(r.get("date")) for r in early_rows],
+        "late_dates": [str(r.get("date")) for r in late_rows],
+        "early": early,
+        "late": late,
+        "delta": delta,
+        "direction": direction,
+    }
+
+
+def compute_traffic_sources(traffic_sources: Any) -> Dict[str, Any]:
+    """流量来源占比（推荐 / 搜索 / 关注）。"""
+    items: List[Dict[str, Any]] = []
+    if isinstance(traffic_sources, dict):
+        for name, share in traffic_sources.items():
+            items.append({"source": str(name), "share": _num(share)})
+    elif isinstance(traffic_sources, list):
+        for row in traffic_sources:
+            if isinstance(row, dict):
+                items.append(dict(row))
+    if not items:
+        return {}
+    total_share = sum(_num(i.get("share")) for i in items)
+    if total_share > 1.0 + 1e-6:
+        for i in items:
+            i["share"] = round(_num(i.get("share")) / total_share, 6)
+
+    def _share(token: str) -> Optional[float]:
+        hit = [i for i in items if token in str(i.get("source") or "")]
+        if not hit:
+            return None
+        return round(sum(_num(i.get("share")) for i in hit), 6)
+
+    return {
+        "items": items,
+        "recommend_share": _share("推荐"),
+        "search_share": _share("搜索"),
+        "follow_share": _share("关注"),
+    }
+
+
+def compute_ecommerce_funnel(works: List[Dict[str, Any]],
+                             orders: List[Dict[str, Any]],
+                             funnel_input: Dict[str, Any] = None) -> Dict[str, Any]:
+    """电商转化漏斗：CTR / CVR / 直接与引流 GMV / 净 GMV / 净 GPM / 综合 GPM。"""
+    fi = funnel_input or {}
+    exposure = fi.get("product_exposure")
+    clicks = fi.get("product_clicks")
+    if exposure is None:
+        exposure = sum(_num(w.get("product_exposure")) for w in works or []
+                       if w.get("product_exposure") is not None)
+    if clicks is None:
+        clicks = sum(_num(w.get("product_clicks")) for w in works or []
+                     if w.get("product_clicks") is not None)
+    exposure = _num(exposure) if exposure is not None else 0.0
+    clicks = _num(clicks) if clicks is not None else 0.0
+
+    product_ctr = fi.get("product_ctr")
+    if product_ctr is None:
+        if exposure > 0 and clicks > 0:
+            product_ctr = _rate(clicks, exposure)
+        else:
+            vals, has = _present_mean(works, "product_ctr")
+            product_ctr = _mean(vals) if has else None
+    else:
+        product_ctr = _num(product_ctr)
+
+    paid_count = sum(1 for o in orders or []
+                     if str(o.get("status") or "paid").lower() != "refunded")
+    click_to_pay_cvr = fi.get("click_to_pay_cvr")
+    if click_to_pay_cvr is None:
+        if clicks > 0 and orders:
+            click_to_pay_cvr = _rate(paid_count, clicks)
+        else:
+            vals, has = _present_mean(works, "click_to_pay_cvr")
+            click_to_pay_cvr = _mean(vals) if has else None
+    else:
+        click_to_pay_cvr = _num(click_to_pay_cvr)
+
+    direct_gmv = fi.get("direct_gmv")
+    if direct_gmv is None:
+        direct_gmv = sum(_num(w.get("direct_gmv")) for w in works or [])
+    drainage_gmv = fi.get("drainage_gmv")
+    if drainage_gmv is None:
+        drainage_gmv = sum(_num(w.get("drainage_gmv")) for w in works or [])
+    live_drainage_gmv = fi.get("live_drainage_gmv")
+    if live_drainage_gmv is None:
+        live_drainage_gmv = sum(_num(w.get("live_drainage_gmv")) for w in works or [])
+    direct_gmv = _num(direct_gmv)
+    drainage_gmv = _num(drainage_gmv)
+    live_drainage_gmv = _num(live_drainage_gmv)
+
+    total_plays = sum(_num(w.get("plays")) for w in works or [])
+    if total_plays <= 0:
+        total_plays = _num(fi.get("views"))
+
+    net_paid_gmv = sum(_num(o.get("gmv")) for o in orders or []
+                       if str(o.get("status") or "paid").lower() != "refunded")
+    if not orders and fi.get("net_paid_gmv") is not None:
+        net_paid_gmv = _num(fi.get("net_paid_gmv"))
+
+    net_gpm = round(_rate(net_paid_gmv, total_plays) * 1000.0, 2)
+    comprehensive_gpm = round(_rate(net_paid_gmv + drainage_gmv, total_plays) * 1000.0, 2)
+    if fi.get("net_gpm") is not None:
+        net_gpm = round(_num(fi.get("net_gpm")), 2)
+    if fi.get("comprehensive_gpm") is not None:
+        comprehensive_gpm = round(_num(fi.get("comprehensive_gpm")), 2)
+
+    hero_videos = []
+    for w in works or []:
+        if _num(w.get("drainage_gmv")) > 0:
+            hero_videos.append({
+                "title": str(w.get("title") or ""),
+                "video_id": w.get("video_id"),
+                "published_at": w.get("published_at"),
+                "drainage_gmv": round(_num(w.get("drainage_gmv")), 2),
+                "direct_gmv": round(_num(w.get("direct_gmv")), 2),
+                "plays": _num(w.get("plays")),
+            })
+    hero_videos.sort(key=lambda v: -v["drainage_gmv"])
+
+    return {
+        "views": round(total_plays, 2),
+        "product_exposure": round(exposure, 2),
+        "product_clicks": round(clicks, 2),
+        "product_ctr": round(product_ctr, 6) if product_ctr is not None else None,
+        "click_to_pay_cvr": (round(click_to_pay_cvr, 6)
+                             if click_to_pay_cvr is not None else None),
+        "direct_gmv": round(direct_gmv, 2),
+        "drainage_gmv": round(drainage_gmv, 2),
+        "live_drainage_gmv": round(live_drainage_gmv, 2),
+        "total_attributed_gmv": round(direct_gmv + drainage_gmv, 2),
+        "net_paid_gmv": round(net_paid_gmv, 2),
+        "net_gpm": net_gpm,
+        "comprehensive_gpm": comprehensive_gpm,
+        "drainage_gmv_total": round(drainage_gmv, 2),
+        "drainage_hero_videos": hero_videos,
+    }
+
+
 def compute_fan_mismatch(fan_profile: Dict[str, Any]) -> Dict[str, Any]:
     """老粉画像错配指数（0~1，越高越错配）。
 
@@ -358,8 +602,99 @@ def _diag(priority: str, code: str, title: str, detail: str,
             "actions": actions}
 
 
-def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """按权重产出 P0/P1/P2 根因诊断列表。"""
+def _funnel_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """电商漏斗分支：高点击低转化 / 低商品点击 / 引流爆品。"""
+    fm = metrics.get("ecommerce_funnel") or {}
+    out: List[Dict[str, Any]] = []
+    ctr = fm.get("product_ctr")
+    cvr = fm.get("click_to_pay_cvr")
+    if ctr is not None and cvr is not None:
+        ctr, cvr = _num(ctr), _num(cvr)
+        if ctr >= PRODUCT_CTR_HIGH and cvr < CLICK_TO_PAY_CVR_LOW:
+            out.append(_diag(
+                "P1", "HIGH_CTR_LOW_CVR",
+                "商品点击高但支付转化偏低（客单/信任承接瓶颈）",
+                f"商品点击率 {ctr:.2%}（≥{PRODUCT_CTR_HIGH:.0%}）但点击支付转化率 "
+                f"{cvr:.2%}（<{CLICK_TO_PAY_CVR_LOW:.0%}）",
+                max(0.0, 1.0 - cvr / max(CLICK_TO_PAY_CVR_LOW, 1e-6)),
+                ["用低客单刚需款引流进橱窗承接，再导流高客单主推款",
+                 "口播前置尺码/版型真话，降低下单顾虑与退款"]))
+    if ctr is not None and _num(ctr) < PRODUCT_CTR_LOW:
+        ctr = _num(ctr)
+        out.append(_diag(
+            "P1", "LOW_PRODUCT_CTR", "商品点击率偏低（内容种草与商品脱节）",
+            f"商品点击率 {ctr:.2%}（告警 {PRODUCT_CTR_LOW:.0%}）",
+            max(0.0, (PRODUCT_CTR_LOW - ctr) / PRODUCT_CTR_LOW),
+            ["前 10s 强化上身对比与细节特写",
+             "画面加商品锚点引导（挂车贴片/口播指路小黄车）"]))
+    heroes = fm.get("drainage_hero_videos") or []
+    if _num(fm.get("drainage_gmv_total")) > 0 and heroes:
+        out.append(_diag(
+            "P2", "DRAINAGE_HERO",
+            "存在引流爆品视频（短视频引流成交）",
+            f"引流成交金额 {_num(fm.get('drainage_gmv_total')):.2f} 元，"
+            f"共 {len(heroes)} 条视频引流成交，TOP1：{heroes[0].get('title', '')[:24]}",
+            0.2,
+            ["肯定“低客单引流进橱窗收割高客单”路径，复用该视频结构",
+             "在标题/口播中保留引流款的低门槛锚点"]))
+    return out
+
+
+def _ip_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """IP 模式分支：千次吸粉率 / 收藏率 / 评论率 / 搜索占比 / 整体完播。"""
+    gm = metrics.get("growth") or {}
+    wm = metrics.get("works") or {}
+    ts = metrics.get("traffic") or {}
+    out: List[Dict[str, Any]] = []
+    fans_1k = _num(gm.get("new_fans_per_1k_plays"))
+    if gm.get("total_plays") and fans_1k < IP_NEW_FANS_PER_1K_LOW:
+        out.append(_diag(
+            "P1", "LOW_FANS_PER_1K", "千次播放吸粉率偏低",
+            f"千次播放吸粉 {fans_1k:.2f}（告警 {IP_NEW_FANS_PER_1K_LOW:g}）",
+            max(0.0, (IP_NEW_FANS_PER_1K_LOW - fans_1k) / IP_NEW_FANS_PER_1K_LOW),
+            ["结尾加关注理由与系列预告，形成追更动机",
+             "账号主页/置顶作品补足人设与作品导航"]))
+    eng = wm.get("engagement_rates") or {}
+    save_rate = _num(eng.get("save_rate"))
+    comment_rate = _num(eng.get("comment_rate"))
+    if wm.get("works_count") and save_rate < IP_SAVE_RATE_LOW:
+        out.append(_diag(
+            "P1", "LOW_SAVE_RATE", "收藏率偏低",
+            f"收藏率 {save_rate:.2%}（告警 {IP_SAVE_RATE_LOW:.1%}）",
+            max(0.0, (IP_SAVE_RATE_LOW - save_rate) / IP_SAVE_RATE_LOW),
+            ["把方法论/清单做成可截图收藏的干货卡点",
+             "口播明确提示“先收藏再看”"]))
+    if wm.get("works_count") and comment_rate < IP_COMMENT_RATE_LOW:
+        out.append(_diag(
+            "P2", "LOW_COMMENT_RATE", "评论率偏低",
+            f"评论率 {comment_rate:.2%}（告警 {IP_COMMENT_RATE_LOW:.1%}）",
+            max(0.0, (IP_COMMENT_RATE_LOW - comment_rate) / IP_COMMENT_RATE_LOW),
+            ["结尾抛一个有争议/可回答的问题",
+             "置顶评论补充延伸资料并引导讨论"]))
+    search_share = ts.get("search_share")
+    if search_share is not None and _num(search_share) < IP_SEARCH_SHARE_LOW:
+        search_share = _num(search_share)
+        out.append(_diag(
+            "P1", "LOW_SEARCH_SHARE", "搜索流量占比偏低",
+            f"搜索流量占比 {search_share:.1%}（告警 {IP_SEARCH_SHARE_LOW:.0%}）",
+            max(0.0, (IP_SEARCH_SHARE_LOW - search_share) / IP_SEARCH_SHARE_LOW),
+            ["标题/字幕嵌入垂类高频搜索词与型号关键词",
+             "做同名系列合集，累积搜索权重"]))
+    cr = _num(wm.get("completion_rate_avg"))
+    if 0 < cr < COMPLETION_WARN:
+        out.append(_diag(
+            "P1", "IP_COMPLETION", "整体完播率偏低",
+            f"完播均值 {cr:.1%}（告警 {COMPLETION_WARN:.0%}）",
+            1.0 - cr,
+            ["压缩到 30~60s，删掉无效铺垫",
+             "每 5~8s 设一个信息钩子/转折"]))
+    return out
+
+
+def build_diagnoses(metrics: Dict[str, Any],
+                    mode: str = "ecommerce") -> List[Dict[str, Any]]:
+    """按权重产出 P0/P1/P2 根因诊断列表（支持 ecommerce / ip 双模式）。"""
+    mode = mode if mode in ("ecommerce", "ip") else "ecommerce"
     wm = metrics.get("works") or {}
     om = metrics.get("orders") or {}
     fm = metrics.get("fan") or {}
@@ -390,7 +725,7 @@ def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
              "压缩气口，前 3 秒内至少 2 个切点"]))
 
     c5 = _num(wm.get("completion_5s_rate_avg"))
-    if 0 < c5 < COMPLETION_5S_WARN:
+    if mode == "ecommerce" and 0 < c5 < COMPLETION_5S_WARN:
         out.append(_diag(
             "P1", "COMPLETION_5S", "5 秒完播偏低",
             f"5s 完播均值 {c5:.1%}（告警 {COMPLETION_5S_WARN:.0%}）",
@@ -399,7 +734,7 @@ def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
              "L-cut 提前切入下一句，避免句间冷场"]))
 
     cr = _num(wm.get("completion_rate_avg"))
-    if 0 < cr < COMPLETION_WARN:
+    if mode == "ecommerce" and 0 < cr < COMPLETION_WARN:
         out.append(_diag(
             "P2", "COMPLETION", "整体完播偏低",
             f"完播均值 {cr:.1%}（告警 {COMPLETION_WARN:.0%}）",
@@ -408,7 +743,7 @@ def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
              "中段留一个核心论证长镜，避免平铺直叙"]))
 
     rr = _num(om.get("refund_rate"))
-    if rr >= REFUND_RATE_WARN:
+    if mode == "ecommerce" and rr >= REFUND_RATE_WARN:
         pri = "P0" if rr >= REFUND_RATE_BLOCK else "P1"
         out.append(_diag(
             pri, "REFUND", "退款率偏高",
@@ -429,7 +764,7 @@ def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
              "话题与标题向目标垂类收敛，减少泛流量拉偏人群"]))
 
     og = _num(gpm.get("overall_gpm"))
-    if 0 < og < GPM_WARN:
+    if mode == "ecommerce" and 0 < og < GPM_WARN:
         out.append(_diag(
             "P1", "LOW_GPM", "千次播放成交额偏低",
             f"整体 GPM {og:.2f} 元（告警 {GPM_WARN:g}）",
@@ -437,9 +772,25 @@ def build_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
             ["优先主推高 GPM 品类与价格带",
              "低 GPM 品类降权或暂停"]))
 
+    if mode == "ecommerce":
+        out.extend(_funnel_diagnoses(metrics))
+    else:
+        out.extend(_ip_diagnoses(metrics))
+
+    trend = metrics.get("retention_trend") or {}
+    if trend.get("direction") == "deteriorating":
+        out.append(_diag(
+            "P1", "RETENTION_DETERIORATING", "留存趋势恶化",
+            f"首 2 日 → 末 2 日：5s 完播 {trend['delta'].get('completion_5s_rate')}，"
+            f"2s 跳出 {trend['delta'].get('bounce_2s_rate')}，"
+            f"平均播放时长 {trend['delta'].get('avg_watch_sec')}",
+            0.5,
+            ["回看近期变差视频的片头与前 5s 结构差异",
+             "恢复上一版有效钩子结构并做 A/B"]))
+
     eng = (wm.get("engagement_rates") or {})
     weak = [k for k, v in eng.items() if _num(v) < 0.005]
-    if weak:
+    if weak and wm.get("works_count"):
         out.append(_diag(
             "P2", "WEAK_ENGAGEMENT", "互动率偏弱",
             "低于 0.5% 的互动维度：" + ", ".join(sorted(weak)),
@@ -537,6 +888,15 @@ def build_next_batch_guidance(metrics: Dict[str, Any],
     else:
         cover_style_reason = "无压流迹象：维持烫金模板封面"
 
+    funnel = metrics.get("ecommerce_funnel") or {}
+    drainage_heroes = funnel.get("drainage_hero_videos") or []
+    if "DRAINAGE_HERO" in codes:
+        hook_directives.append("复用引流爆品视频结构：低客单引流款锚点前置，导流橱窗高客单")
+    if "HIGH_CTR_LOW_CVR" in codes:
+        hook_directives.append("口播前置尺码/版型真话，降低下单顾虑")
+    if "LOW_PRODUCT_CTR" in codes:
+        hook_directives.append("前 10s 强化上身对比、细节特写与商品锚点引导")
+
     return {
         "boost_categories": sorted(set(boost_categories)),
         "penalize_skus": sorted(set(penalize_skus)),
@@ -546,46 +906,146 @@ def build_next_batch_guidance(metrics: Dict[str, Any],
         "recommended_cover_style_reason": cover_style_reason,
         "hook_directives": hook_directives,
         "tagging_directives": tagging_directives,
+        "drainage_hero_videos": drainage_heroes,
+        "drainage_gmv_total": funnel.get("drainage_gmv_total", 0.0),
         "source_metrics": {
             "zero_push_rate": wm.get("zero_push_rate"),
             "bounce_2s_rate_avg": wm.get("bounce_2s_rate_avg"),
             "refund_rate": om.get("refund_rate"),
             "overall_gpm": gpm.get("overall_gpm"),
             "fan_mismatch_index": (metrics.get("fan") or {}).get("index"),
+            "product_ctr": funnel.get("product_ctr"),
+            "click_to_pay_cvr": funnel.get("click_to_pay_cvr"),
+            "net_gpm": funnel.get("net_gpm"),
+            "comprehensive_gpm": funnel.get("comprehensive_gpm"),
+            "new_fans_per_1k_plays": (metrics.get("growth") or {}).get("new_fans_per_1k_plays"),
         },
     }
 
 
+# ---------------------------------------------------------------- 四维体检卡
+
+def _health(dimension: str, status: str, value: str, detail: str) -> Dict[str, Any]:
+    return {"dimension": dimension, "status": status, "value": value, "detail": detail}
+
+
+def build_health_card(metrics: Dict[str, Any], mode: str = "ecommerce") -> List[Dict[str, Any]]:
+    """四维体检卡：曝光度 / 播放量 / 粉丝增长 / 销量变现。"""
+    mode = mode if mode in ("ecommerce", "ip") else "ecommerce"
+    wm = metrics.get("works") or {}
+    om = metrics.get("orders") or {}
+    fm = metrics.get("ecommerce_funnel") or {}
+    gm = metrics.get("growth") or {}
+    ts = metrics.get("traffic") or {}
+    acct = metrics.get("account_summary") or {}
+    card: List[Dict[str, Any]] = []
+
+    if mode == "ecommerce":
+        ctr = fm.get("product_ctr")
+        if ctr is None:
+            card.append(_health("曝光度", "观察", "无数据", "缺少商品曝光/点击数据"))
+        else:
+            ctr = _num(ctr)
+            status = ("达标" if ctr >= PRODUCT_CTR_HIGH
+                      else "观察" if ctr >= PRODUCT_CTR_LOW else "告警")
+            detail = "商品曝光点击率"
+            if ts.get("search_share") is not None:
+                detail += f"；搜索流量占比 {_num(ts.get('search_share')):.1%}"
+            card.append(_health("曝光度", status, f"{ctr:.2%}", detail))
+    else:
+        search = ts.get("search_share")
+        if search is None:
+            search = acct.get("cover_ctr_7d")
+            label = "封面点击率（搜索占比缺失）"
+        else:
+            label = "搜索流量占比"
+        if search is None:
+            card.append(_health("曝光度", "观察", "无数据", "缺少流量来源数据"))
+        else:
+            search = _num(search)
+            status = ("达标" if search >= IP_SEARCH_SHARE_LOW
+                      else "观察" if search >= IP_SEARCH_SHARE_LOW / 2 else "告警")
+            card.append(_health("曝光度", status, f"{search:.1%}", label))
+
+    zr = _num(wm.get("zero_push_rate"))
+    plays = _num(wm.get("total_plays"))
+    if not wm.get("works_count"):
+        card.append(_health("播放量", "观察", "无数据", "缺少作品数据"))
+    else:
+        status = "达标" if zr < 0.10 else "观察" if zr < 0.30 else "告警"
+        card.append(_health("播放量", status, f"{plays:.0f}",
+                            f"零推流率 {zr:.1%}"))
+
+    if mode == "ip":
+        fans_1k = _num(gm.get("new_fans_per_1k_plays"))
+        status = ("达标" if fans_1k >= IP_NEW_FANS_PER_1K_LOW
+                  else "观察" if fans_1k >= IP_NEW_FANS_PER_1K_LOW / 2 else "告警")
+        card.append(_health("粉丝增长", status, f"{fans_1k:.2f}",
+                            "千次播放吸粉率"))
+    else:
+        net_1k = _num(gm.get("net_fans_per_1k_plays"))
+        status = "达标" if net_1k >= 2.0 else "观察" if net_1k >= 0.0 else "告警"
+        card.append(_health("粉丝增长", status, f"{net_1k:.2f}",
+                            "千次播放净涨粉"))
+
+    if mode == "ip":
+        eng = wm.get("engagement_rates") or {}
+        save_rate = _num(eng.get("save_rate"))
+        status = "达标" if save_rate >= IP_SAVE_RATE_LOW else "告警" if wm.get("works_count") else "观察"
+        card.append(_health("销量变现", "观察", f"收藏率 {save_rate:.2%}",
+                            "IP 模式不考核电商 GPM，改看内容沉淀"))
+    else:
+        net_gpm = _num(fm.get("net_gpm"))
+        status = "达标" if net_gpm >= GPM_WARN else "观察" if net_gpm > 0 else "告警"
+        card.append(_health("销量变现", status, f"{net_gpm:.2f}",
+                            f"净 GPM（净 GMV {_num(fm.get('net_paid_gmv')):.2f} 元，"
+                            f"退款率 {_num(om.get('refund_rate')):.1%}）"))
+    return card
+
+
 # ---------------------------------------------------------------- 主入口
 
-def diagnose_account_performance(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """短视频账号表现诊断主入口。
+def diagnose_account_performance(payload: Dict[str, Any],
+                                 mode: str = "ecommerce") -> Dict[str, Any]:
+    """短视频账号表现诊断主入口（V4.4）。
 
     payload 支持键：works / fan_profile / orders（均容错缺失），并兼容实盘
     schema 别名：works ← videos | douyin_videos；orders ← jiuyifang_orders；
-    fan_profile ← audience_profile；可选 account_summary（账号 7 日均值兜底）。
-    返回：metrics + diagnoses（P0/P1/P2）+ next_batch_guidance。
+    fan_profile ← audience_profile；可选 account_summary（账号 7 日均值兜底）、
+    daily_works_trend、daily_fans_trend、ecommerce_funnel、traffic_sources。
+    mode：ecommerce（默认）| ip。
+    返回：metrics + diagnoses（P0/P1/P2）+ next_batch_guidance + health_card。
     """
     payload = payload or {}
+    mode = mode if mode in ("ecommerce", "ip") else "ecommerce"
     works = _pick(payload, WORKS_KEY_ALIASES) or []
     orders = _pick(payload, ORDERS_KEY_ALIASES) or []
     fan_profile = _pick(payload, FAN_KEY_ALIASES) or {}
     account_summary = payload.get("account_summary") or {}
+    daily_works = payload.get("daily_works_trend") or []
+    funnel_input = payload.get("ecommerce_funnel") or {}
 
     metrics = {
+        "mode": mode,
         "works": compute_works_metrics(works, account_summary),
         "orders": compute_order_metrics(orders),
         "gpm": compute_gpm(works, orders),
         "fan": compute_fan_mismatch(fan_profile),
+        "growth": compute_growth_metrics(works, account_summary),
+        "retention_trend": compute_retention_trend(daily_works),
+        "traffic": compute_traffic_sources(payload.get("traffic_sources")),
+        "ecommerce_funnel": compute_ecommerce_funnel(works, orders, funnel_input),
     }
     if account_summary:
         metrics["account_summary"] = account_summary
-    diagnoses = build_diagnoses(metrics)
+    diagnoses = build_diagnoses(metrics, mode=mode)
     guidance = build_next_batch_guidance(metrics, diagnoses)
     return {
+        "mode": mode,
         "metrics": metrics,
         "diagnoses": diagnoses,
         "next_batch_guidance": guidance,
+        "health_card": build_health_card(metrics, mode=mode),
     }
 
 
@@ -601,8 +1061,19 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     diagnoses = result.get("diagnoses") or []
 
     lines: List[str] = []
-    lines.append("# 短视频账号数据分析与反哺诊断报告（V4.3）")
+    lines.append("# 短视频账号数据分析与反哺诊断报告（V4.4）")
     lines.append("")
+    card = result.get("health_card") or build_health_card(
+        metrics, result.get("mode") or metrics.get("mode") or "ecommerce")
+    if card:
+        lines.append("## 四维体检卡（曝光度 / 播放量 / 粉丝增长 / 销量变现）")
+        lines.append("")
+        lines.append("| 维度 | 状态 | 实测 | 说明 |")
+        lines.append("| --- | --- | --- | --- |")
+        for item in card:
+            lines.append(f"| {item.get('dimension')} | {item.get('status')} | "
+                         f"{item.get('value')} | {item.get('detail')} |")
+        lines.append("")
     lines.append("## 一、核心指标")
     lines.append("")
     lines.append("| 指标 | 实测 |")
@@ -621,6 +1092,66 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     lines.append(f"| 整体退款率 | {_num(om.get('refund_rate')):.1%} |")
     lines.append(f"| 老粉画像错配指数 | {_num(fan.get('index')):.2f} |")
     lines.append("")
+
+    fm = metrics.get("ecommerce_funnel") or {}
+    gm = metrics.get("growth") or {}
+    ts = metrics.get("traffic") or {}
+    trend = metrics.get("retention_trend") or {}
+    if fm or gm or ts or trend.get("days"):
+        lines.append("### V4.4 漏斗 / 涨粉 / 留存 / 流量来源")
+        lines.append("")
+        lines.append("| 指标 | 实测 |")
+        lines.append("| --- | --- |")
+        lines.append(f"| 商品点击率（CTR） | {_fmt_opt_pct(fm.get('product_ctr'))} |")
+        lines.append(f"| 点击支付转化率（CVR） | {_fmt_opt_pct(fm.get('click_to_pay_cvr'))} |")
+        lines.append(f"| 直接成交 GMV | {_num(fm.get('direct_gmv')):.2f} 元 |")
+        lines.append(f"| 引流成交 GMV | {_num(fm.get('drainage_gmv')):.2f} 元 |")
+        lines.append(f"| 归因总 GMV | {_num(fm.get('total_attributed_gmv')):.2f} 元 |")
+        lines.append(f"| 净成交 GMV（剔除退款） | {_num(fm.get('net_paid_gmv')):.2f} 元 |")
+        lines.append(f"| 净 GPM | {_num(fm.get('net_gpm')):.2f} 元/千次播放 |")
+        lines.append(f"| 综合 GPM（含引流） | {_num(fm.get('comprehensive_gpm')):.2f} 元/千次播放 |")
+        lines.append(f"| 千次播放净涨粉 | {_num(gm.get('net_fans_per_1k_plays')):.2f} |")
+        lines.append(f"| 千次播放吸粉 | {_num(gm.get('new_fans_per_1k_plays')):.2f} |")
+        lines.append(f"| 主页访问率 | {_num(gm.get('profile_visit_rate')):.2%} |")
+        lines.append(f"| 留存趋势方向 | {trend.get('direction', 'unknown')} |")
+        if ts:
+            lines.append(f"| 推荐流量占比 | {_fmt_opt_pct(ts.get('recommend_share'))} |")
+            lines.append(f"| 搜索流量占比 | {_fmt_opt_pct(ts.get('search_share'))} |")
+            lines.append(f"| 关注流量占比 | {_fmt_opt_pct(ts.get('follow_share'))} |")
+        lines.append("")
+
+    if trend.get("delta"):
+        lines.append("### 留存趋势（首 2 日 → 末 2 日）")
+        lines.append("")
+        lines.append("| 指标 | 早期 | 末期 | 变化 |")
+        lines.append("| --- | --- | --- | --- |")
+        early, late, delta = trend.get("early") or {}, trend.get("late") or {}, trend["delta"]
+        for key, label, pct in (("completion_5s_rate", "5s 完播率", True),
+                                ("bounce_2s_rate", "2s 跳出率", True),
+                                ("avg_watch_sec", "平均播放时长", False)):
+            e, l, d = early.get(key), late.get(key), delta.get(key)
+            if e is None and l is None:
+                continue
+            if pct:
+                lines.append(f"| {label} | {_fmt_opt_pct(e)} | {_fmt_opt_pct(l)} | "
+                             f"{_fmt_signed(d, pct=True)} |")
+            else:
+                lines.append(f"| {label} | {_fmt_opt_num(e)} | {_fmt_opt_num(l)} | "
+                             f"{_fmt_signed(d, pct=False)} |")
+        lines.append("")
+
+    heroes = fm.get("drainage_hero_videos") or []
+    if heroes:
+        lines.append("### 引流爆品视频（短视频引流成交）")
+        lines.append("")
+        lines.append("| 视频 | 引流成交 GMV | 直接成交 GMV | 播放量 |")
+        lines.append("| --- | --- | --- | --- |")
+        for h in heroes[:5]:
+            lines.append(f"| {str(h.get('title') or '')[:28]} | "
+                         f"{_num(h.get('drainage_gmv')):.2f} | "
+                         f"{_num(h.get('direct_gmv')):.2f} | "
+                         f"{_num(h.get('plays')):.0f} |")
+        lines.append("")
 
     eng = wm.get("engagement_rates") or {}
     if eng:
@@ -679,6 +1210,9 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     lines.append("- 话题/标签规范：")
     for t in guidance.get("tagging_directives") or []:
         lines.append(f"  - {t}")
+    if guidance.get("drainage_hero_videos"):
+        lines.append(f"- 引流爆品视频：{len(guidance['drainage_hero_videos'])} 条，"
+                     f"引流成交合计 ¥{_num(guidance.get('drainage_gmv_total')):.2f}")
     lines.append("")
     return "\n".join(lines)
 
@@ -686,17 +1220,20 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------- CLI
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="短视频数据分析与反哺诊断引擎（V4.3）")
+    ap = argparse.ArgumentParser(description="短视频数据分析与反哺诊断引擎（V4.4）")
     ap.add_argument("--input", required=True,
                     help="输入 JSON（works / fan_profile / orders）")
     ap.add_argument("--out-md", default=None, help="Markdown 报告输出路径")
     ap.add_argument("--out-guidance", default=None,
                     help="next_batch_guidance.json 输出路径")
+    ap.add_argument("--mode", choices=("ecommerce", "ip"), default=None,
+                    help="账号模式：ecommerce | ip（缺省沿用 payload.mode，默认 ecommerce）")
     args = ap.parse_args(argv)
 
     with open(args.input, "r", encoding="utf-8") as f:
         payload = json.load(f)
-    result = diagnose_account_performance(payload)
+    mode = args.mode or payload.get("mode") or "ecommerce"
+    result = diagnose_account_performance(payload, mode=mode)
 
     if args.out_md:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_md)), exist_ok=True)
