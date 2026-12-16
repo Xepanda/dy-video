@@ -1313,6 +1313,55 @@ def payload_mode(mode: Optional[str]) -> str:
     return mode if mode in ("ecommerce", "ip") else "ecommerce"
 
 
+def _normalize_sku_list(values: Any) -> List[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    seen = set()
+    out: List[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        sku = item.strip().upper()
+        if sku and sku not in seen:
+            seen.add(sku)
+            out.append(sku)
+    return out
+
+
+def merge_previous_guidance(current: Dict[str, Any],
+                            previous: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """合并历史 guidance 的高退款与降权 SKU 黑名单，防止滚动窗口丢失旧高退货款。"""
+    merged = dict(current or {})
+    if not isinstance(previous, dict):
+        return merged
+
+    prev_refund = _normalize_sku_list(previous.get("high_refund_skus"))
+    curr_refund = _normalize_sku_list(merged.get("high_refund_skus"))
+    all_refund = sorted(set(prev_refund) | set(curr_refund))
+
+    prev_penalize = _normalize_sku_list(previous.get("penalize_skus"))
+    curr_penalize = _normalize_sku_list(merged.get("penalize_skus"))
+    all_penalize = sorted(set(prev_penalize) | set(curr_penalize) | set(all_refund))
+
+    merged["high_refund_skus"] = all_refund
+    merged["penalize_skus"] = all_penalize
+    inherited = sorted((set(prev_refund) | set(prev_penalize)) - (set(curr_refund) | set(curr_penalize)))
+    if inherited:
+        merged["inherited_prev_skus"] = inherited
+    return merged
+
+
+def _load_guidance_json(path: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 # ---------------------------------------------------------------- CLI
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1336,6 +1385,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="串联一键出报告：调用 account_analytics_diagnostician 输出 Markdown")
     ap.add_argument("--guidance-out", default=None,
                     help="串联输出 next_batch_guidance.json 路径")
+    ap.add_argument("--merge-prev-guidance", default=None,
+                    help="可选历史 next_batch_guidance.json 路径：继承滚动窗口外的高退款/降权 SKU（允许与 --guidance-out 同路径）")
     return ap
 
 
@@ -1367,7 +1418,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.diagnose_out_md or args.guidance_out:
         from src.tools.account_analytics_diagnostician import (
             diagnose_account_performance, render_markdown_report)
+        prev_guidance = _load_guidance_json(args.merge_prev_guidance)
         result = diagnose_account_performance(payload, mode=args.mode)
+        if prev_guidance is not None:
+            result["next_batch_guidance"] = merge_previous_guidance(
+                result.get("next_batch_guidance") or {}, prev_guidance)
         if args.diagnose_out_md:
             md_dir = os.path.dirname(os.path.abspath(args.diagnose_out_md))
             os.makedirs(md_dir, exist_ok=True)

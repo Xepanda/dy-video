@@ -844,3 +844,60 @@ def test_non_finite_nan_inf_inputs_sanitized():
     assert diag["metrics"]["ecommerce_funnel"]["exposure_to_pay_rate"] is None
     assert diag["metrics"]["works"]["bounce_2s_rate_avg"] == 0.0
     assert diag["metrics"]["works"]["completion_5s_rate_avg"] == 0.0
+
+
+def test_merge_previous_guidance_preserves_older_high_refund_skus():
+    """跨周滚动合并：保留历史窗口外高退款/降权 SKU，不覆盖最新选品与封面策略。"""
+    previous = {
+        "high_refund_skus": ["yr26193", " ", 123],
+        "penalize_skus": ["YR26193", "OLD001"],
+        "boost_categories": ["历史过时品类"],
+        "recommended_cover_style": "gold_template",
+    }
+    current = {
+        "high_refund_skus": ["YR26199"],
+        "penalize_skus": ["YR26199"],
+        "boost_categories": ["雪地靴"],
+        "recommended_cover_style": "clean_natural",
+    }
+    merged = importer.merge_previous_guidance(current, previous)
+    assert merged["high_refund_skus"] == ["YR26193", "YR26199"]
+    assert merged["penalize_skus"] == ["OLD001", "YR26193", "YR26199"]
+    assert merged["inherited_prev_skus"] == ["OLD001", "YR26193"]
+    assert merged["boost_categories"] == ["雪地靴"]
+    assert merged["recommended_cover_style"] == "clean_natural"
+
+
+def test_cli_merge_prev_guidance_inplace_and_missing_safe(tmp_path):
+    """CLI --merge-prev-guidance 支持与 --guidance-out 同路径原地合并，且缺失/损坏文件不崩溃。"""
+    export_dir = _make_export_dir(tmp_path)
+    guidance_path = tmp_path / "next_batch_guidance.json"
+    guidance_path.write_text(
+        json.dumps({"high_refund_skus": ["YR26193"], "penalize_skus": ["YR26193"]}),
+        encoding="utf-8",
+    )
+    md_path = tmp_path / "diag.md"
+    rc = importer.main([
+        "--export-dir", export_dir,
+        "--diagnose-out-md", str(md_path),
+        "--guidance-out", str(guidance_path),
+        "--merge-prev-guidance", str(guidance_path),
+    ])
+    assert rc == 0
+    merged = json.loads(guidance_path.read_text(encoding="utf-8"))
+    assert merged["high_refund_skus"] == ["YR26193", "YR26199"]
+    assert "YR26193" in merged["penalize_skus"] and "YR26199" in merged["penalize_skus"]
+    assert "YR26193" in md_path.read_text(encoding="utf-8")
+
+    bad_prev = tmp_path / "broken.json"
+    bad_prev.write_text("{not valid json", encoding="utf-8")
+    out2 = tmp_path / "g2.json"
+    rc2 = importer.main([
+        "--export-dir", export_dir,
+        "--guidance-out", str(out2),
+        "--merge-prev-guidance", str(bad_prev),
+    ])
+    assert rc2 == 0
+    g2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert g2["high_refund_skus"] == ["YR26199"]
+
