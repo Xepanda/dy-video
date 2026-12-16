@@ -791,3 +791,56 @@ def test_cli_csv_fallback(tmp_path):
     payload = importer.build_payload(export_dir=str(export_dir))
     assert payload["import_meta"]["counts"]["daily_works_trend"] == 7
     assert payload["account_summary"]["total_plays_7d"] == pytest.approx(2122.0)
+
+
+def test_non_finite_nan_inf_inputs_sanitized():
+    """编程直传 NaN/Inf 时应安全降级，绝不向报告泄漏 nan/inf 字符串。"""
+    payload = {
+        "videos": [
+            {
+                "title": "异常浮点样本",
+                "plays": 0,
+                "likes": 0,
+                "completion_rate": float("nan"),
+                "bounce_2s_rate": float("inf"),
+                "completion_5s_rate": float("-inf"),
+                "avg_watch_sec": float("nan"),
+            }
+        ],
+        "jiuyifang_orders": [
+            {"sku": "B0807", "price": float("nan"), "gmv": 139.9, "status": "paid"}
+        ],
+        "ecommerce_funnel": {
+            "views": 0,
+            "product_exposure": 0,
+            "product_clicks": 0,
+            "product_ctr": float("nan"),
+            "click_to_pay_cvr": float("inf"),
+            "exposure_to_pay_rate": float("nan"),
+            "net_gpm": float("inf"),
+            "comprehensive_gpm": float("nan"),
+        },
+        "daily_works_trend": [
+            {
+                "date": "2026-12-15",
+                "completion_5s_rate": float("nan"),
+                "bounce_2s_rate": float("inf"),
+                "avg_watch_sec": float("-inf"),
+            }
+        ],
+        "account_summary": {
+            "total_plays_7d": float("nan"),
+            "net_fans_7d": float("inf"),
+            "new_fans_7d": float("nan"),
+        },
+        "audience_profile": {},
+    }
+    diag = diagnose_account_performance(payload, mode="ecommerce")
+    md = render_markdown_report(diag)
+    assert "nan" not in md.lower()
+    assert "inf" not in md.lower()
+    assert diag["metrics"]["ecommerce_funnel"]["product_ctr"] is None
+    assert diag["metrics"]["ecommerce_funnel"]["click_to_pay_cvr"] is None
+    assert diag["metrics"]["ecommerce_funnel"]["exposure_to_pay_rate"] is None
+    assert diag["metrics"]["works"]["bounce_2s_rate_avg"] == 0.0
+    assert diag["metrics"]["works"]["completion_5s_rate_avg"] == 0.0

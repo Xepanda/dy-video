@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -88,11 +89,19 @@ ENGAGEMENT_DIMS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def _num(value: Any, default: float = 0.0) -> float:
+def _opt_num(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        v = float(value)
     except (TypeError, ValueError):
-        return default
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    v = _opt_num(value)
+    return default if v is None else v
 
 
 def _rate(numerator: float, denominator: float) -> float:
@@ -149,12 +158,17 @@ def _pick(payload: Dict[str, Any], aliases) -> Any:
 
 
 def _present_mean(works: List[Dict[str, Any]], field: str) -> Tuple[List[float], bool]:
-    """只对**显式提供**该字段的作品求均值（缺失不得当 0 稀释）。
+    """只对**显式提供且为有限数值**的作品求均值（缺失或非有限值不得当 0 稀释）。
 
-    返回 (值列表, 是否有任何作品显式提供)。
+    返回 (值列表, 是否有任何作品显式提供有效有限值)。
     """
-    vals = [float(_num(w[field])) for w in works
-            if isinstance(w, dict) and w.get(field) is not None]
+    vals: List[float] = []
+    for w in works:
+        if not isinstance(w, dict):
+            continue
+        v = _opt_num(w.get(field))
+        if v is not None:
+            vals.append(v)
     return vals, bool(vals)
 
 
@@ -358,21 +372,20 @@ def compute_growth_metrics(works: List[Dict[str, Any]],
     summary = account_summary or {}
     works_plays = sum(_num(w.get("plays")) for w in works or [])
     works_net_fans = sum(_num(w.get("net_fans")) for w in works or [])
-    works_new_vals = [w.get("new_fans") for w in works or [] if w.get("new_fans") is not None]
-    works_new_fans = sum(_num(v) for v in works_new_vals) if works_new_vals else None
+    works_new_vals = [_opt_num(w.get("new_fans")) for w in works or []]
+    works_new_vals = [v for v in works_new_vals if v is not None]
+    works_new_fans = sum(works_new_vals) if works_new_vals else None
     works_profile_visits = sum(_num(w.get("profile_visits")) for w in works or [])
 
-    plays_7d = summary.get("total_plays_7d")
-    use_7d = (plays_7d is not None and _num(plays_7d) > 0
-              and (summary.get("net_fans_7d") is not None
-                   or summary.get("new_fans_7d") is not None))
+    plays_7d = _opt_num(summary.get("total_plays_7d"))
+    net_7d = _opt_num(summary.get("net_fans_7d"))
+    new_7d = _opt_num(summary.get("new_fans_7d"))
+    use_7d = plays_7d is not None and plays_7d > 0 and (net_7d is not None or new_7d is not None)
     if use_7d:
         period = "7d"
-        total_plays = _num(plays_7d)
-        net_fans = (None if summary.get("net_fans_7d") is None
-                    else _num(summary.get("net_fans_7d")))
-        new_fans = (None if summary.get("new_fans_7d") is None
-                    else _num(summary.get("new_fans_7d")))
+        total_plays = plays_7d
+        net_fans = net_7d
+        new_fans = new_7d
     else:
         period = "works"
         total_plays = works_plays
@@ -411,7 +424,7 @@ def compute_retention_trend(daily_works: List[Dict[str, Any]]) -> Dict[str, Any]
         early_rows, late_rows = rows[:2], rows[-2:]
 
     def _avg(part: List[Dict[str, Any]], field: str) -> Optional[float]:
-        vals = [_num(r[field]) for r in part if r.get(field) is not None]
+        vals = [v for r in part for v in (_opt_num(r.get(field)),) if v is not None]
         return _mean(vals) if vals else None
 
     fields = ("completion_5s_rate", "bounce_2s_rate", "avg_watch_sec")
@@ -505,27 +518,23 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
     exposure = _num(exposure) if exposure is not None else 0.0
     clicks = _num(clicks) if clicks is not None else 0.0
 
-    product_ctr = fi.get("product_ctr")
+    product_ctr = _opt_num(fi.get("product_ctr"))
     if product_ctr is None:
         if exposure > 0 and clicks > 0:
             product_ctr = _rate(clicks, exposure)
         else:
             vals, has = _present_mean(works, "product_ctr")
             product_ctr = _mean(vals) if has else None
-    else:
-        product_ctr = _num(product_ctr)
 
     paid_count = sum(1 for o in orders or []
                      if str(o.get("status") or "paid").lower() != "refunded")
-    click_to_pay_cvr = fi.get("click_to_pay_cvr")
+    click_to_pay_cvr = _opt_num(fi.get("click_to_pay_cvr"))
     if click_to_pay_cvr is None:
         if clicks > 0 and orders:
             click_to_pay_cvr = _rate(paid_count, clicks)
         else:
             vals, has = _present_mean(works, "click_to_pay_cvr")
             click_to_pay_cvr = _mean(vals) if has else None
-    else:
-        click_to_pay_cvr = _num(click_to_pay_cvr)
 
     direct_gmv = fi.get("direct_gmv")
     if direct_gmv is None:
@@ -565,10 +574,13 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
 
     net_gpm = round(_rate(net_paid_gmv, total_plays) * 1000.0, 2)
     comprehensive_gpm = round(_rate(comprehensive_gmv, total_plays) * 1000.0, 2)
-    if fi.get("net_gpm") is not None:
-        net_gpm = round(_num(fi.get("net_gpm")), 2)
-    if fi.get("comprehensive_gpm") is not None:
-        comprehensive_gpm = round(_num(fi.get("comprehensive_gpm")), 2)
+    fi_net_gpm = _opt_num(fi.get("net_gpm"))
+    if fi_net_gpm is not None:
+        net_gpm = round(fi_net_gpm, 2)
+    fi_comp_gpm = _opt_num(fi.get("comprehensive_gpm"))
+    if fi_comp_gpm is not None:
+        comprehensive_gpm = round(fi_comp_gpm, 2)
+    exp_to_pay = _opt_num(fi.get("exposure_to_pay_rate"))
 
     hero_videos = []
     for w in works or []:
@@ -590,8 +602,8 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
         "product_ctr": round(product_ctr, 6) if product_ctr is not None else None,
         "click_to_pay_cvr": (round(click_to_pay_cvr, 6)
                              if click_to_pay_cvr is not None else None),
-        "exposure_to_pay_rate": (round(_num(fi.get("exposure_to_pay_rate")), 6)
-                                 if fi.get("exposure_to_pay_rate") is not None else None),
+        "exposure_to_pay_rate": (round(exp_to_pay, 6)
+                                 if exp_to_pay is not None else None),
         "direct_gmv": round(direct_gmv, 2),
         "drainage_gmv": round(drainage_gmv, 2),
         "live_drainage_gmv": round(live_drainage_gmv, 2),
