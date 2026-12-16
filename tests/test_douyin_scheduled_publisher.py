@@ -1975,6 +1975,25 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
         self.assertEqual(pa_res["status"], "SKU_MISMATCH_ON_EDIT_PAGE")
         self.assertTrue(pa_res["removed_mismatched_product"])
 
+        # 编辑商品信息页 XML 未暴露 SKU 时，实机模式（serial != mock）通过 OCR 兜底核验通过，不得误删商品
+        xml_no_sku = (
+            '<hierarchy>'
+            '<node text="编辑商品信息" bounds="[397,123][681,166]" />'
+            '<node text="移除" bounds="[891,479][966,516]" />'
+            '<node class="android.widget.EditText" bounds="[94,607][900,680]" />'
+            '</hierarchy>'
+        )
+        pub_ocr = dsp.DouyinScheduledPublisher("adb", "192.0.2.1:5555", debug_dir=self.tmp.name, backend="adb")
+        taps_ocr = []
+        pub_ocr.tap = lambda x, y, wait=0.0, **kw: taps_ocr.append((x, y))
+        pub_ocr.input_chinese_text = lambda text, clear_first=True: {"typed": text}
+        pub_ocr.dismiss_keyboard_safe = lambda wait=0.8: None
+        pub_ocr.dump_xml = lambda name: xml_no_sku
+        pub_ocr._ocr_scan_items = lambda shot: [("招财鹅95鹅绒服YR26331", 500, 340)]
+        res_ocr = pub_ocr.set_short_title("招财鹅95鹅绒服", confirm_done=False, expected_sku_id="YR26331")
+        self.assertTrue(res_ocr["accepted"])
+        self.assertNotIn((928, 497), taps_ocr)
+
     def test_startup_popup_action_and_dismiss(self):
         promo_xml = (
             '<hierarchy>'

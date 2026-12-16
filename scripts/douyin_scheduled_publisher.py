@@ -2642,6 +2642,16 @@ class DouyinScheduledPublisher:
         xml = self.dump_xml("_short_title_entry.xml")
         if str(expected_sku_id or "").strip():
             sku_check = verify_product_edit_page_sku(xml, expected_sku_id)
+            if (
+                sku_check["is_edit_page"]
+                and not sku_check["matched"]
+                and not sku_check["found_skus"]
+                and self.serial != "mock"
+            ):
+                ocr_items = self._ocr_scan_items("_short_title_entry.png")
+                if ocr_items:
+                    ocr_joined = "\n".join(txt for txt, _cx, _cy in ocr_items)
+                    sku_check = verify_product_edit_page_sku(f"{xml}\n{ocr_joined}", expected_sku_id)
             if sku_check["is_edit_page"] and not sku_check["matched"]:
                 remove_node = find_ui_node_by_text(xml, ("移除",), exact=True)
                 removed = False
