@@ -241,6 +241,7 @@ def score_history_feedback(candidate: Dict[str, Any],
     """历史转化与退货反馈（15 分，结合 guidance 动态加减分）。"""
     guidance = guidance or {}
     sku = str(candidate.get("sku") or candidate.get("sku_id") or "").strip()
+    sku_norm = sku.upper()
     text = _text_of(candidate)
     reasons: List[str] = []
 
@@ -255,19 +256,19 @@ def score_history_feedback(candidate: Dict[str, Any],
         reasons.append(f"历史退款率 {refund:.2%} 扣分")
 
     boost_categories = [str(c) for c in (guidance.get("boost_categories") or [])]
-    penalize_skus = [str(s) for s in (guidance.get("penalize_skus") or [])]
-    high_refund_skus = [str(s) for s in (guidance.get("high_refund_skus") or [])]
+    penalize_skus = {str(s).strip().upper() for s in (guidance.get("penalize_skus") or []) if str(s).strip()}
+    high_refund_skus = {str(s).strip().upper() for s in (guidance.get("high_refund_skus") or []) if str(s).strip()}
 
     boosted = [c for c in boost_categories if c and c in text]
     if boosted:
         score += 3.0
         reasons.append(f"命中数据反哺 boost_categories：{boosted}")
 
-    if sku and sku in penalize_skus:
+    if sku_norm and sku_norm in penalize_skus:
         score -= 6.0
         reasons.append(f"SKU {sku} 在 penalize_skus 中，扣分")
 
-    if sku and sku in high_refund_skus:
+    if sku_norm and sku_norm in high_refund_skus:
         score -= 5.0
         reasons.append(f"SKU {sku} 在 high_refund_skus 中（高退款），扣分")
 
@@ -348,7 +349,8 @@ def score_jiuyifang_candidates(candidates: List[Dict[str, Any]],
         if d2["price"] >= 600.0 and _num(cand.get("historical_orders"), 0.0) <= 0:
             block_reasons.append("¥600+ 高客单且无历史出单支撑，拦截")
         sku = str(cand.get("sku") or cand.get("sku_id") or "").strip()
-        if sku and sku in [str(s) for s in (guidance.get("high_refund_skus") or [])]:
+        high_refund_set = {str(s).strip().upper() for s in (guidance.get("high_refund_skus") or []) if str(s).strip()}
+        if sku and sku.upper() in high_refund_set:
             block_reasons.append(f"SKU {sku} 高退款，拦截")
 
         recommend = (not block_reasons) and total >= 60.0

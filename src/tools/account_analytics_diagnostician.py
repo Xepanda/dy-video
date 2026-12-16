@@ -1273,6 +1273,8 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     lines.append(f"- 推荐加码品类：{guidance.get('boost_categories') or '无'}")
     lines.append(f"- 降权 SKU：{guidance.get('penalize_skus') or '无'}")
     lines.append(f"- 高退款 SKU：{guidance.get('high_refund_skus') or '无'}")
+    if guidance.get("inherited_prev_skus"):
+        lines.append(f"- 历史继承黑名单 SKU：{guidance.get('inherited_prev_skus')}")
     band = guidance.get("recommended_price_band") or {}
     lines.append(f"- 推荐价格带：{band.get('label')} "
                  f"（¥{band.get('min')}–¥{band.get('max')}）")

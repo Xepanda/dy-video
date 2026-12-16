@@ -1351,15 +1351,40 @@ def merge_previous_guidance(current: Dict[str, Any],
     return merged
 
 
-def _load_guidance_json(path: Optional[str]) -> Optional[Dict[str, Any]]:
-    if not path or not os.path.isfile(path):
-        return None
+def _write_text_atomic(path: str, text: str) -> None:
+    """同目录临时文件 + os.replace 原子写入，防止同路径原地覆写中途异常导致文件截断。"""
+    abs_path = os.path.abspath(path)
+    out_dir = os.path.dirname(abs_path)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _load_guidance_json(path: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if not path:
+        return None, None
+    if not os.path.isfile(path):
+        return None, f"历史 guidance 文件不存在（已忽略合并）：{path}"
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError, TypeError):
-        return None
+    except (OSError, ValueError, TypeError) as exc:
+        return None, f"历史 guidance 文件解析失败（已降级跳过合并，请人工核查）：{path} ({type(exc).__name__})"
+    if not isinstance(data, dict):
+        return None, f"历史 guidance 文件顶层非 JSON 对象（已降级跳过合并）：{path}"
+    return data, None
 
 
 # ---------------------------------------------------------------- CLI
@@ -1409,30 +1434,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                             mode=args.mode, account_name=args.account_name,
                             target_niche=args.target_niche)
 
+    prev_guidance, prev_warning = _load_guidance_json(args.merge_prev_guidance)
+    if prev_warning:
+        payload["import_meta"]["warnings"].append(prev_warning)
+        print(f"[WARN] {prev_warning}", file=sys.stderr)
+
     if args.output:
-        out_dir = os.path.dirname(os.path.abspath(args.output))
-        os.makedirs(out_dir, exist_ok=True)
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        _write_text_atomic(args.output, json.dumps(payload, ensure_ascii=False, indent=2))
 
     if args.diagnose_out_md or args.guidance_out:
         from src.tools.account_analytics_diagnostician import (
             diagnose_account_performance, render_markdown_report)
-        prev_guidance = _load_guidance_json(args.merge_prev_guidance)
         result = diagnose_account_performance(payload, mode=args.mode)
         if prev_guidance is not None:
             result["next_batch_guidance"] = merge_previous_guidance(
                 result.get("next_batch_guidance") or {}, prev_guidance)
         if args.diagnose_out_md:
-            md_dir = os.path.dirname(os.path.abspath(args.diagnose_out_md))
-            os.makedirs(md_dir, exist_ok=True)
-            with open(args.diagnose_out_md, "w", encoding="utf-8") as f:
-                f.write(render_markdown_report(result))
+            _write_text_atomic(args.diagnose_out_md, render_markdown_report(result))
         if args.guidance_out:
-            g_dir = os.path.dirname(os.path.abspath(args.guidance_out))
-            os.makedirs(g_dir, exist_ok=True)
-            with open(args.guidance_out, "w", encoding="utf-8") as f:
-                json.dump(result["next_batch_guidance"], f, ensure_ascii=False, indent=2)
+            _write_text_atomic(
+                args.guidance_out,
+                json.dumps(result["next_batch_guidance"], ensure_ascii=False, indent=2),
+            )
 
     summary = {
         "schema_version": SCHEMA_VERSION,
