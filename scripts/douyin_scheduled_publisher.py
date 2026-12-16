@@ -104,6 +104,37 @@ class QuotaLimitExceededError(RuntimeError):
     """抖音当日可发布的购物车视频数量已达平台硬限额（需延期至次日优先补排）。"""
 
 
+class HumanVerificationRequiredError(RuntimeError):
+    """检测到抖音人机安全验证（滑块/拼图/点选），必须立即 Fail-Closed 中止一切自动操作。"""
+
+
+MIUI_WIRELESS_BANNER_KEYWORDS: Tuple[str, ...] = (
+    "已连接到无线调试",
+    "点按即可关闭无线调试",
+    "无线调试已连接",
+)
+
+HUMAN_VERIFICATION_STRONG_KEYWORDS: Tuple[str, ...] = (
+    "请完成安全验证",
+    "安全验证",
+    "拖拽到这里",
+    "向右滑动完成拼图",
+    "拖动滑块",
+    "完成拼图",
+    "请按顺序点击",
+    "最重的动物",
+    "旋转图片",
+    "验证后继续",
+    "滑块验证",
+)
+
+HUMAN_VERIFICATION_COMBO_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("滑动", "拼图"),
+    ("验证", "刷新"),
+    ("拖动", "验证"),
+)
+
+
 # 合规校验：润色后正文禁止出现价格数字或典型广告法极限词
 # 注：法定纺织品成分标注（如 100%绵羊毛/桑蚕丝/纯棉）按 GB/T 属于客观成分，不误判为功效绝对化用语
 _LEGAL_FABRIC_100_RE = re.compile(
@@ -640,6 +671,178 @@ def detect_quota_limit_prompt(text_or_xml: str) -> Optional[str]:
         if kw in s:
             return kw
     return None
+
+
+def detect_miui_wireless_banner(text: str) -> Optional[str]:
+    """检测 MIUI 顶部无线调试常驻通知横幅特征词，命中返回特征词，否则返回 None。"""
+    s = str(text or "")
+    for kw in MIUI_WIRELESS_BANNER_KEYWORDS:
+        if kw in s:
+            return kw
+    return None
+
+
+def detect_human_verification_prompt(text: str) -> Optional[str]:
+    """检测抖音人机安全验证弹窗（仅做检测与 Fail-Closed 熔断，严禁任何求解/点击/拖拽）。"""
+    s = str(text or "")
+    for kw in HUMAN_VERIFICATION_STRONG_KEYWORDS:
+        if kw in s:
+            return kw
+    for a, b in HUMAN_VERIFICATION_COMBO_PAIRS:
+        if a in s and b in s:
+            return f"{a}+{b}"
+    return None
+
+
+_PUBLISH_PLACEHOLDER_TEXTS = {"添加标题", "添加作品描述", "添加作品描述..", "添加作品描述..."}
+
+
+def _clean_edittext_value(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    if txt in _PUBLISH_PLACEHOLDER_TEXTS or txt.rstrip(".。") in ("添加标题", "添加作品描述"):
+        return ""
+    return txt
+
+
+def parse_publish_page_text_fields(xml_text: str) -> Dict[str, Any]:
+    """精准区分发布页「添加标题（<=18字）」与「添加作品描述（含#话题）」双 EditText，兼容单 EditText。"""
+    empty: Dict[str, Any] = {
+        "title_text": "",
+        "title_bounds": None,
+        "description_text": "",
+        "description_bounds": None,
+        "has_dual_fields": False,
+    }
+    if not xml_text:
+        return empty
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return empty
+
+    nodes: List[Dict[str, Any]] = []
+    for node in root.iter("node"):
+        if "EditText" not in (node.attrib.get("class") or ""):
+            continue
+        b = parse_bounds(node.attrib.get("bounds", ""))
+        if not b:
+            continue
+        raw_text = (node.attrib.get("text") or "").strip()
+        hint = (node.attrib.get("hint") or "").strip()
+        desc = (node.attrib.get("content-desc") or "").strip()
+        cy = (b[1] + b[3]) // 2
+        nodes.append({
+            "raw_text": raw_text,
+            "clean_text": _clean_edittext_value(raw_text),
+            "meta": f"{hint}\n{raw_text}\n{desc}",
+            "bounds": list(b),
+            "cy": cy,
+        })
+
+    if not nodes:
+        return empty
+    if len(nodes) == 1:
+        return {
+            "title_text": "",
+            "title_bounds": None,
+            "description_text": nodes[0]["clean_text"],
+            "description_bounds": nodes[0]["bounds"],
+            "has_dual_fields": False,
+        }
+
+    nodes.sort(key=lambda n: n["cy"])
+    title_node: Optional[Dict[str, Any]] = None
+    desc_node: Optional[Dict[str, Any]] = None
+
+    for n in nodes:
+        if "添加标题" in n["meta"] and title_node is None:
+            title_node = n
+        elif "添加作品描述" in n["meta"] and desc_node is None:
+            desc_node = n
+
+    if title_node is None:
+        for n in nodes:
+            if n is not desc_node and n["cy"] < 880:
+                title_node = n
+                break
+    if desc_node is None:
+        for n in reversed(nodes):
+            if n is not title_node and n["cy"] >= 850:
+                desc_node = n
+                break
+    if title_node is None and desc_node is not None and len(nodes) >= 2:
+        for n in nodes:
+            if n is not desc_node:
+                title_node = n
+                break
+    if desc_node is None and title_node is not None and len(nodes) >= 2:
+        for n in reversed(nodes):
+            if n is not title_node:
+                desc_node = n
+                break
+
+    has_dual = bool(title_node is not None and desc_node is not None and title_node is not desc_node)
+    return {
+        "title_text": title_node["clean_text"] if title_node else "",
+        "title_bounds": title_node["bounds"] if title_node else None,
+        "description_text": desc_node["clean_text"] if desc_node else "",
+        "description_bounds": desc_node["bounds"] if desc_node else None,
+        "has_dual_fields": has_dual,
+    }
+
+
+def audit_publish_title_and_description(
+    title_text: str,
+    description_text: str,
+    *,
+    max_title_chars: int = 18,
+    min_hashtags: int = 4,
+) -> Dict[str, Any]:
+    """校验发布页双输入框：标题不含 #话题且 <=18 字，描述框 #话题 >=4 且双方均零违规词。"""
+    title = str(title_text or "").strip()
+    desc = str(description_text or "").strip()
+    problems: List[str] = []
+    if "#" in title or count_hashtags(title) > 0:
+        problems.append("标题框误填 #话题，#话题 仅允许放在作品描述框")
+    if len(title) > int(max_title_chars):
+        problems.append(f"标题字数 {len(title)} > 上限 {int(max_title_chars)} 字")
+    desc_hashtags = count_hashtags(desc)
+    if desc_hashtags < max(1, int(min_hashtags)):
+        problems.append(f"作品描述 #话题 数量 {desc_hashtags} < 要求 {int(min_hashtags)}")
+    violations = audit_publish_copy_compliance(title, desc)
+    problems.extend(violations)
+    return {
+        "passed": not problems,
+        "title_text": title,
+        "title_char_count": len(title),
+        "max_title_chars": int(max_title_chars),
+        "description_text": desc,
+        "description_hashtag_count": desc_hashtags,
+        "min_hashtags": int(min_hashtags),
+        "violations": violations,
+        "problems": problems,
+    }
+
+
+def verify_product_edit_page_sku(text: str, expected_sku_id: str) -> Dict[str, Any]:
+    """在「编辑商品信息」页对完整 SKU 执行词边界强校验，防止截断卡片货不对板。"""
+    s = str(text or "")
+    is_edit_page = ("编辑商品信息" in s) or ("商品标题" in s)
+    sku = normalize_sku_token(expected_sku_id)
+    found_skus = sorted(
+        set(m.upper() for m in re.findall(r"(?<![A-Za-z0-9])[A-Za-z]{1,3}\d{4,6}(?![A-Za-z0-9])", s))
+    )
+    matched = False
+    if is_edit_page and sku:
+        matched = bool(
+            re.search(rf"(?<![A-Za-z0-9]){re.escape(sku)}(?![A-Za-z0-9])", s, re.IGNORECASE)
+        )
+    return {
+        "is_edit_page": is_edit_page,
+        "expected_sku": sku,
+        "matched": matched,
+        "found_skus": found_skus,
+    }
 
 
 def sanitize_short_title(short_title: str, max_chars: int = SHORT_TITLE_MAX_CHARS) -> str:
@@ -1353,6 +1556,56 @@ def find_clipboard_popup_dismiss_node(xml_text: str) -> Optional[Dict[str, Any]]
     return None
 
 
+STARTUP_PROMO_POPUP_SIGNALS: Tuple[str, ...] = (
+    "开启设置",
+    "获得更多点赞",
+    "发现通讯录",
+    "开启通知",
+    "青少年模式",
+    "推荐朋友",
+)
+STARTUP_PROMO_DISMISS_TEXTS: Tuple[str, ...] = (
+    "暂时不用",
+    "以后再说",
+    "暂不开启",
+    "我知道了",
+    "忽略",
+    "暂不",
+)
+
+
+def find_startup_popup_action(
+    xml_text: str, *, draft_policy: str = "save_draft"
+) -> Optional[Dict[str, Any]]:
+    """识别分身抖音启动后的推广/权限弹窗与「继续编辑作品吗？」草稿浮层，无明确弹窗信号返回 None。"""
+    policy = str(draft_policy or "save_draft").strip().lower()
+    if policy not in ("save_draft", "resume"):
+        raise ValueError(f"不支持的 draft_policy={draft_policy!r}，仅允许 save_draft 或 resume")
+    tokens = _extract_xml_tokens(xml_text)
+    if not tokens:
+        return None
+    joined = "\n".join(tokens)
+
+    if "继续编辑作品" in joined or "继续编辑" in joined:
+        save_node = find_ui_node_by_text(xml_text, ("存草稿",), exact=True) or find_ui_node_by_text(
+            xml_text, ("存草稿",)
+        )
+        resume_node = find_ui_node_by_text(xml_text, ("去编辑",), exact=True) or find_ui_node_by_text(
+            xml_text, ("去编辑",)
+        )
+        if policy == "save_draft" and save_node:
+            return {"action": "DISMISS_DRAFT_SAVE", **save_node}
+        if policy == "resume" and resume_node:
+            return {"action": "RESUME_DRAFT_EDIT", **resume_node}
+
+    if any(sig in joined for sig in STARTUP_PROMO_POPUP_SIGNALS):
+        for btn_text in STARTUP_PROMO_DISMISS_TEXTS:
+            btn = find_ui_node_by_text(xml_text, (btn_text,), exact=True)
+            if btn:
+                return {"action": "DISMISS_PROMO_POPUP", **btn}
+    return None
+
+
 def is_schedule_picker_open(ocr_texts: Sequence[str], xml_text: str = "") -> bool:
     """校验「发布时间（北京时区）」定时滚轮弹窗是否已真实弹起（不误匹配高级设置页静态文案）。"""
     joined = "\n".join(str(t or "") for t in (ocr_texts or [])) + "\n" + str(xml_text or "")
@@ -1643,21 +1896,45 @@ def mark_queue_item_scheduled(
     sku_id: str,
     scheduled_datetime: str,
     now: Optional[_dt.datetime] = None,
+    *,
+    upsert: bool = False,
+    video_path: str = "",
+    cover_path: str = "",
+    product_title: str = "",
 ) -> bool:
-    """排期成功后更新结转队列状态为 SCHEDULED（带排他锁防并发覆盖）。"""
+    """排期成功后更新结转队列状态为 SCHEDULED（带排他锁防并发覆盖；upsert=True 时新产直发自动登记）。"""
     sku = normalize_sku_token(sku_id)
     bj_now = resolve_beijing_now(now)
+    ts = bj_now.strftime("%Y-%m-%d %H:%M:%S")
     with _queue_file_lock(queue_path):
-        q = load_publish_queue(queue_path, strict=True)
+        q = load_publish_queue(queue_path, strict=not upsert)
         changed = False
         for it in q["items"]:
             if normalize_sku_token(str(it.get("sku_id") or "")) == sku:
                 it["status"] = "SCHEDULED"
                 it["scheduled_datetime"] = str(scheduled_datetime)
-                it["updated_at"] = bj_now.strftime("%Y-%m-%d %H:%M:%S")
+                if video_path:
+                    it["video_path"] = str(video_path).strip()
+                if cover_path:
+                    it["cover_path"] = str(cover_path).strip()
+                if product_title:
+                    it["product_title"] = str(product_title).strip()
+                it["updated_at"] = ts
                 changed = True
+        if not changed and upsert:
+            q["items"].append({
+                "sku_id": sku,
+                "status": "SCHEDULED",
+                "scheduled_datetime": str(scheduled_datetime),
+                "video_path": str(video_path or "").strip(),
+                "cover_path": str(cover_path or "").strip(),
+                "product_title": str(product_title or "").strip(),
+                "created_at": ts,
+                "updated_at": ts,
+            })
+            changed = True
         if changed:
-            q["updated_at"] = bj_now.strftime("%Y-%m-%d %H:%M:%S")
+            q["updated_at"] = ts
             save_publish_queue(queue_path, q)
     return changed
 
@@ -1915,6 +2192,7 @@ class DouyinScheduledPublisher:
         self.debug_dir = Path(debug_dir)
         self.debug_dir.mkdir(parents=True, exist_ok=True)
         self._ocr = None
+        self._last_verify_copy_xml = ""
         self._backend = FastPhoneBackend(adb_path, serial, requested=backend)
         self.backend = self._backend.requested
 
@@ -1969,7 +2247,93 @@ class DouyinScheduledPublisher:
         dy = random.choice((-1, 1)) * random.randint(min_px, max_px)
         return max(0, int(x) + dx), max(0, int(y) + dy)
 
-    def tap(self, x: int, y: int, wait: float = 1.5, *, jitter: bool = True) -> None:
+    def dismiss_wireless_banner_if_needed(self, *, shot_name: str = "_banner_guard.png") -> bool:
+        """检测 MIUI 顶部无线调试通知横幅并上滑划走，防止遮挡顶部控件误触。"""
+        dismissed = False
+        for _ in range(2):
+            xml = ""
+            try:
+                xml = self.dump_xml("_banner_guard.xml")
+            except Exception:
+                xml = ""
+            hit = detect_miui_wireless_banner(xml)
+            if not hit:
+                try:
+                    items = self._ocr_scan_items(shot_name)
+                except Exception:
+                    items = []
+                if items:
+                    top_text = "\n".join(txt for txt, _cx, cy in items if cy <= 350)
+                    full_text = "\n".join(txt for txt, _cx, _cy in items)
+                    hit = detect_miui_wireless_banner(top_text) or detect_miui_wireless_banner(full_text)
+            if not hit:
+                return dismissed
+            self.swipe(540, 210, 540, 20, duration_ms=180, wait=0.5, jitter=False)
+            dismissed = True
+        return dismissed
+
+    def check_human_verification_on_screen(self, xml_text: str = "", *, ocr_text: str = "") -> Optional[str]:
+        """人机安全验证 Fail-Closed 熔断探针：仅检测并立即抛错中止，严禁任何点击或拖拽。"""
+        combined = "\n".join(part for part in (xml_text, ocr_text) if part)
+        if not combined:
+            try:
+                combined = self.dump_xml("_human_verify_check.xml")
+            except Exception:
+                combined = ""
+        hit = detect_human_verification_prompt(combined)
+        if hit:
+            raise HumanVerificationRequiredError(
+                f"HUMAN_VERIFICATION_REQUIRED: 检测到抖音人机安全验证（{hit}），已立即中止一切自动点击，请人工手动完成验证"
+            )
+        return None
+
+    def clear_focused_input_human(self, *, fallback_backspaces: int = 0) -> Dict[str, Any]:
+        """拟人安全清空当前焦点输入框：优先 u2 clear_text / ADB_CLEAR_TEXT，退格兜底强制拟人间隔且 <=30 次。"""
+        if int(fallback_backspaces) <= 0:
+            if self._use_u2():
+                try:
+                    self._backend.device().clear_text()
+                    return {"method": "u2_clear_text", "backspaces": 0, "capped": False}
+                except Exception:
+                    pass
+            res = self.adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT", check=False)
+            if getattr(res, "returncode", 1) == 0:
+                return {"method": "adb_clear_text", "backspaces": 0, "capped": False}
+        capped = int(fallback_backspaces) > 30
+        count = min(30, max(0, int(fallback_backspaces)))
+        for _ in range(count):
+            self.keyevent(67, wait=0.0)
+            time.sleep(random.uniform(0.04, 0.09))
+        return {"method": "keyevent_del", "backspaces": count, "capped": capped}
+
+    def dismiss_startup_popups(
+        self, *, draft_policy: str = "save_draft", max_rounds: int = 3
+    ) -> List[Dict[str, Any]]:
+        """清理启动分身抖音后的推广/权限弹窗与「继续编辑作品吗？」草稿浮层。"""
+        actions: List[Dict[str, Any]] = []
+        for idx in range(max(1, int(max_rounds))):
+            try:
+                xml = self.dump_xml(f"_startup_popup_{idx}.xml")
+            except Exception:
+                break
+            act = find_startup_popup_action(xml, draft_policy=draft_policy)
+            if not act:
+                break
+            self.tap(act["center_xy"][0], act["center_xy"][1], wait=0.8)
+            actions.append(act)
+        return actions
+
+    def tap(
+        self,
+        x: int,
+        y: int,
+        wait: float = 1.5,
+        *,
+        jitter: bool = True,
+        guard_top_banner: bool = False,
+    ) -> None:
+        if guard_top_banner and int(y) < 350:
+            self.dismiss_wireless_banner_if_needed()
         tx, ty = self._jitter_xy(x, y) if jitter else (int(x), int(y))
         if self._use_u2():
             self._backend.device().click(tx, ty)
@@ -2252,7 +2616,13 @@ class DouyinScheduledPublisher:
             return {"text": txt, "center_xy": [cx, cy], "source": "ocr"}
         return None
 
-    def set_short_title(self, short_title: str, *, confirm_done: bool = True) -> Dict[str, Any]:
+    def set_short_title(
+        self,
+        short_title: str,
+        *,
+        confirm_done: bool = True,
+        expected_sku_id: str = "",
+    ) -> Dict[str, Any]:
         """合规审计通过后按 10 字上限收敛并直接填入短标题（零等待 AI 生成），审计不过则拒绝写入。"""
         original_title = str(short_title or "").strip()
         if not original_title:
@@ -2270,6 +2640,34 @@ class DouyinScheduledPublisher:
         truncated = title != original_title
         edit_node = None
         xml = self.dump_xml("_short_title_entry.xml")
+        if str(expected_sku_id or "").strip():
+            sku_check = verify_product_edit_page_sku(xml, expected_sku_id)
+            if (
+                sku_check["is_edit_page"]
+                and not sku_check["matched"]
+                and not sku_check["found_skus"]
+                and self.serial != "mock"
+            ):
+                ocr_items = self._ocr_scan_items("_short_title_entry.png")
+                if ocr_items:
+                    ocr_joined = "\n".join(txt for txt, _cx, _cy in ocr_items)
+                    sku_check = verify_product_edit_page_sku(f"{xml}\n{ocr_joined}", expected_sku_id)
+            if sku_check["is_edit_page"] and not sku_check["matched"]:
+                remove_node = find_ui_node_by_text(xml, ("移除",), exact=True)
+                removed = False
+                if remove_node:
+                    self.tap(remove_node["center_xy"][0], remove_node["center_xy"][1], wait=0.8)
+                    removed = True
+                return {
+                    "accepted": False,
+                    "sku_mismatch": True,
+                    "removed_mismatched_product": removed,
+                    "expected_sku": sku_check["expected_sku"],
+                    "found_skus": sku_check["found_skus"],
+                    "violations": [
+                        f"编辑商品信息页 SKU 不匹配: 期望 {sku_check['expected_sku']}，实际={sku_check['found_skus']}"
+                    ],
+                }
         try:
             root = ET.fromstring(xml)
             for node in root.iter("node"):
@@ -2300,7 +2698,12 @@ class DouyinScheduledPublisher:
                     after_xml, confirm_kw, shot_name="_short_title_after.png", exact=True
                 )
             if confirm_node:
-                self.tap(confirm_node["center_xy"][0], confirm_node["center_xy"][1], wait=1.2)
+                self.tap(
+                    confirm_node["center_xy"][0],
+                    confirm_node["center_xy"][1],
+                    wait=1.2,
+                    guard_top_banner=True,
+                )
                 confirm_clicked = True
                 confirmed_xml = self.dump_xml("_short_title_confirmed.xml")
                 returned_to_publish_page = detect_douyin_publish_screen(confirmed_xml) == "PUBLISH_PAGE"
@@ -2319,6 +2722,7 @@ class DouyinScheduledPublisher:
     def read_edittext_text(self) -> str:
         """读取当前页面可见 EditText 的文本内容（用于发布前正文终审）。"""
         xml = self.dump_xml("_verify_copy.xml")
+        self._last_verify_copy_xml = xml
         try:
             root = ET.fromstring(xml)
         except ET.ParseError:
@@ -2349,20 +2753,39 @@ class DouyinScheduledPublisher:
         V4.3：接入五维标签一致性审计（`five_dim_audit`）与合规置顶答疑评论生成
         （`pinned_comment`，命中违禁词即 fail-closed 判失败并写入 `problems`）。
         """
+        self._last_verify_copy_xml = ""
         body = self.read_edittext_text()
-        report = verify_publish_copy_text(body, min_hashtags=min_hashtags)
-        normalized = normalize_publish_topics(body, product_hint=product_hint)
+        fields = parse_publish_page_text_fields(self._last_verify_copy_xml)
+        has_dual = bool(fields.get("has_dual_fields"))
+        eval_body = fields["description_text"] if has_dual else body
+        report = verify_publish_copy_text(eval_body, min_hashtags=min_hashtags)
+        report["title_text"] = fields.get("title_text", "")
+        report["description_text"] = fields.get("description_text", "") if has_dual else body
+        report["has_dual_fields"] = has_dual
+        if has_dual:
+            dual_audit = audit_publish_title_and_description(
+                fields["title_text"],
+                fields["description_text"],
+                min_hashtags=min_hashtags,
+            )
+            report["dual_field_audit"] = dual_audit
+            if not dual_audit["passed"]:
+                report["passed"] = False
+                for prob in dual_audit["problems"]:
+                    if prob not in report["problems"]:
+                        report["problems"].append(prob)
+        normalized = normalize_publish_topics(eval_body, product_hint=product_hint)
         report["normalized"] = normalized
-        report["screen_text_found"] = bool(body)
+        report["screen_text_found"] = bool(body or (has_dual and (fields["title_text"] or fields["description_text"])))
         report["five_dim_audit"] = audit_five_dim_tag_consistency(
-            asr_text=asr_text or body,
-            ocr_text=ocr_text or product_hint or body,
-            title=body or product_hint,
-            hashtags=normalized.get("topics") or extract_topics(body),
+            asr_text=asr_text or eval_body,
+            ocr_text=ocr_text or product_hint or eval_body,
+            title=fields["title_text"] or eval_body or product_hint,
+            hashtags=normalized.get("topics") or extract_topics(eval_body),
             publish_time=publish_time,
             target_niche=target_niche,
         )
-        pinned_seed = str(product_hint or strip_topics(body)).strip()
+        pinned_seed = str(product_hint or strip_topics(eval_body)).strip()
         if pinned_seed:
             try:
                 report["pinned_comment"] = generate_pinned_comment(
@@ -2451,10 +2874,11 @@ class DouyinScheduledPublisher:
         paths = _batch_media_paths(batch_id)
         # Paths are built from a validated transfer ID, never a user-supplied path or glob.
         directory = DEFAULT_REMOTE_DRAFT_DIR
-        cmd = f'[ -d "{directory}" ] && [ ! -L "{directory}" ] && '
+        cmd = f'[ ! -L "{directory}" ] && ( [ ! -e "{directory}" ] || ( '
         cmd += ' && '.join(f'[ ! -L "{path}" ]' for path in paths)
         cmd += ' && rm -f -- ' + ' '.join(f'"{path}"' for path in paths)
         cmd += ' && ' + ' && '.join(f'[ ! -e "{path}" ] && [ ! -L "{path}" ]' for path in paths)
+        cmd += ' ) )'
         # 破坏性删除禁止在模糊断连后自动重试
         self.adb("shell", cmd, retry_on_disconnect=False)
         for path in paths:
@@ -2543,6 +2967,7 @@ class DouyinScheduledPublisher:
         pause_range: Tuple[float, float] = (1.2, 2.2),
         entry_mode: str = "home_shoot",
         allow_entry_fallback: bool = False,
+        draft_policy: str = "save_draft",
     ) -> Dict[str, Any]:
         """从分身抖音拟人自动导航至发布页。
 
@@ -2566,6 +2991,7 @@ class DouyinScheduledPublisher:
             if time.monotonic() - t0 > budget_sec:
                 break
             xml = self.dump_xml(f"_nav_{idx}.xml")
+            self.check_human_verification_on_screen(xml)
             screen = detect_douyin_publish_screen(xml)
             if screen == "PUBLISH_PAGE":
                 growth_plan_used = "TAP_GROWTH_PLAN_PUBLISH" in steps
@@ -2626,7 +3052,7 @@ class DouyinScheduledPublisher:
                     )
                     video_tab_clicked = True
                     if vtab:
-                        self.tap(vtab["center_xy"][0], vtab["center_xy"][1], wait=0.0)
+                        self.tap(vtab["center_xy"][0], vtab["center_xy"][1], wait=0.0, guard_top_banner=True)
                         steps.append("TAP_ALBUM_VIDEO_TAB")
                         self._human_pause(pause_range)
                         continue
@@ -2671,8 +3097,18 @@ class DouyinScheduledPublisher:
                 steps.append("TAP_EDITOR_NEXT")
                 self._human_pause(pause_range)
                 continue
+            popup_act = find_startup_popup_action(xml, draft_policy=draft_policy)
+            if popup_act:
+                self.tap(popup_act["center_xy"][0], popup_act["center_xy"][1], wait=0.0)
+                steps.append(popup_act["action"])
+                self._human_pause(pause_range)
+                continue
             if active_mode == "growth_plan":
                 ocr_items = self._ocr_scan_items(f"_nav_{idx}.png")
+                if ocr_items:
+                    self.check_human_verification_on_screen(
+                        ocr_text="\n".join(txt for txt, _, _ in ocr_items)
+                    )
                 gp_act = find_growth_plan_ocr_action(ocr_items)
                 if gp_act:
                     act_name = gp_act["action"]
@@ -2735,6 +3171,7 @@ class DouyinScheduledPublisher:
             if time.monotonic() - t0 > budget_sec:
                 break
             xml = self.dump_xml(f"_cover_{idx}.xml")
+            self.check_human_verification_on_screen(xml)
             screen = detect_douyin_publish_screen(xml)
             if screen == "PUBLISH_PAGE":
                 if album_cover_picked:
@@ -2765,7 +3202,7 @@ class DouyinScheduledPublisher:
                     )
                     if not save_btn:
                         raise RuntimeError("封面编辑页未找到「保存」按钮")
-                    self.tap(save_btn["center_xy"][0], save_btn["center_xy"][1], wait=0.0)
+                    self.tap(save_btn["center_xy"][0], save_btn["center_xy"][1], wait=0.0, guard_top_banner=True)
                     steps.append("TAP_COVER_SAVE")
                     self._human_pause(pause_range)
                     continue
@@ -2816,6 +3253,10 @@ class DouyinScheduledPublisher:
             if time.monotonic() - t0 > budget_sec:
                 break
             xml = self.dump_xml(f"_tag_{idx}.xml")
+            self.check_human_verification_on_screen(xml)
+            if detect_miui_wireless_banner(xml):
+                self.dismiss_wireless_banner_if_needed()
+                continue
             hit = detect_quota_limit_prompt(xml)
             if hit:
                 raise QuotaLimitExceededError(hit)
@@ -3058,6 +3499,7 @@ class DouyinScheduledPublisher:
         queue_path: str = DEFAULT_PUBLISH_QUEUE_PATH,
         daily_quota: int = 2,
         pause_range: Tuple[float, float] = (1.2, 2.2),
+        draft_policy: str = "save_draft",
     ) -> Dict[str, Any]:
         """单进程复用长连接与常驻 OCR 的发布辅助状态机（Fail-Closed，绝不自动点击最终「发布」）。
 
@@ -3096,6 +3538,7 @@ class DouyinScheduledPublisher:
                 **extra,
             }
 
+        batch_id = ""
         try:
             record("START", publish_mode=publish_mode, backend=self.backend, auto_navigate=auto_navigate)
 
@@ -3131,6 +3574,12 @@ class DouyinScheduledPublisher:
             step_timings_ms["launch"] = int((time.monotonic() - t_step) * 1000)
             record("CLONED_APP_LAUNCHED", user_id=self.user_id)
 
+            if self.serial != "mock":
+                self.dismiss_wireless_banner_if_needed()
+                popup_actions = self.dismiss_startup_popups(draft_policy=draft_policy)
+                if popup_actions:
+                    record("STARTUP_POPUPS_DISMISSED", actions=[a.get("action") for a in popup_actions])
+
             if auto_navigate:
                 t_step = time.monotonic()
                 try:
@@ -3139,7 +3588,10 @@ class DouyinScheduledPublisher:
                         pause_range=pause_range,
                         entry_mode=entry_mode,
                         allow_entry_fallback=allow_entry_fallback,
+                        draft_policy=draft_policy,
                     )
+                except HumanVerificationRequiredError:
+                    raise
                 except RuntimeError as nav_err:
                     step_timings_ms["navigate_to_publish_page"] = int((time.monotonic() - t_step) * 1000)
                     msg = str(nav_err)
@@ -3200,6 +3652,7 @@ class DouyinScheduledPublisher:
             if sku_id:
                 t_step = time.monotonic()
                 sku_xml = self.dump_xml("_assist_sku.xml")
+                self.check_human_verification_on_screen(sku_xml)
                 # V4.3.2：新版抖音在选品前会弹出「检测到剪贴板商品口令」识别浮层，需先关闭再查 SKU
                 popup_dismiss = find_clipboard_popup_dismiss_node(sku_xml)
                 if popup_dismiss:
@@ -3207,13 +3660,19 @@ class DouyinScheduledPublisher:
                     record("CLIPBOARD_POPUP_DISMISSED", text=popup_dismiss.get("text", ""))
                     self._human_pause(pause_range)
                     sku_xml = self.dump_xml("_assist_sku_after_popup.xml")
+                    self.check_human_verification_on_screen(sku_xml)
                 matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
                 if not matches:
                     tab_target = find_sku_tab_switch_target(sku_xml)
                     if tab_target:
                         record("SKU_TAB_SWITCHED", label=tab_target["label"])
                         if auto_navigate:
-                            self.tap(tab_target["center_xy"][0], tab_target["center_xy"][1], wait=0.0)
+                            self.tap(
+                                tab_target["center_xy"][0],
+                                tab_target["center_xy"][1],
+                                wait=0.0,
+                                guard_top_banner=True,
+                            )
                             self._human_pause(pause_range)
                             sku_xml = self.dump_xml("_assist_sku_tab.xml")
                             matches = find_all_exact_sku_nodes_in_xml(sku_xml, sku_id)
@@ -3266,8 +3725,29 @@ class DouyinScheduledPublisher:
 
             if short_title:
                 t_step = time.monotonic()
-                title_result = self.set_short_title(short_title)
+                import inspect
+                try:
+                    _st_params = inspect.signature(self.set_short_title).parameters
+                    _accepts_sku = ("expected_sku_id" in _st_params) or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _st_params.values()
+                    )
+                except (TypeError, ValueError):
+                    _accepts_sku = False
+                title_result = (
+                    self.set_short_title(short_title, expected_sku_id=sku_id)
+                    if (sku_id and _accepts_sku)
+                    else self.set_short_title(short_title)
+                )
                 step_timings_ms["short_title"] = int((time.monotonic() - t_step) * 1000)
+                if title_result.get("sku_mismatch"):
+                    return fail_closed(
+                        "SKU_MISMATCH_ON_EDIT_PAGE",
+                        f"编辑商品信息页完整 SKU 与目标 {sku_id} 不符，已中止并尝试移除",
+                        batch_id=batch_id,
+                        removed_mismatched_product=bool(title_result.get("removed_mismatched_product")),
+                        expected_sku=title_result.get("expected_sku", sku_id),
+                        found_skus=title_result.get("found_skus", []),
+                    )
                 if not title_result.get("accepted"):
                     return fail_closed(
                         "SHORT_TITLE_REJECTED",
@@ -3365,6 +3845,8 @@ class DouyinScheduledPublisher:
                 "step_timings_ms": step_timings_ms,
                 "final_publish_clicked": False,
             }
+        except HumanVerificationRequiredError as hv_err:
+            return fail_closed("HUMAN_VERIFICATION_REQUIRED", str(hv_err), batch_id=batch_id)
         finally:
             self._backend.close()
 
@@ -3388,6 +3870,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--copywriting", type=str, default="", help="队列登记时的文案文件路径（可选）")
     p.add_argument("--defer-reason", type=str, default="QUOTA_EXCEEDED", help="队列延期原因")
     p.add_argument("--scheduled-datetime", type=str, default="", help="排期完成后回写队列的时间（YYYY-MM-DD HH:MM）")
+    p.add_argument("--upsert", action="store_true", default=False, help="queue-mark-scheduled 未命中时自动追加新记录为 SCHEDULED")
     p.add_argument("--adb", type=str, default="", help="adb.exe 路径")
     p.add_argument("--serial", type=str, default="", help="目标无线 ADB 序列号（如 192.168.1.100:5555）")
     p.add_argument("--user", type=int, default=DEFAULT_DUAL_USER_ID, help="Android 用户 ID（MIUI 软件分身默认 999）")
@@ -3471,6 +3954,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="publish-assist 跳过本地 publish_queue.json 0 秒限额预检",
     )
+    p.add_argument(
+        "--draft-policy",
+        choices=("save_draft", "resume"),
+        default="save_draft",
+        help="启动分身抖音遇到「继续编辑作品吗？」草稿浮层时的处理策略：save_draft=点存草稿（默认），resume=点去编辑",
+    )
     return p
 
 
@@ -3523,7 +4012,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.action == "queue-mark-scheduled":
-        ok = mark_queue_item_scheduled(Path(args.queue_path), args.sku_id, args.scheduled_datetime)
+        ok = mark_queue_item_scheduled(
+            Path(args.queue_path),
+            args.sku_id,
+            args.scheduled_datetime,
+            upsert=args.upsert,
+            video_path=args.video,
+            cover_path=args.cover,
+            product_title=args.product_title,
+        )
         print(json.dumps({"status": "OK" if ok else "NOT_FOUND", "sku_id": args.sku_id}, ensure_ascii=False))
         return 0 if ok else 1
 
@@ -3631,6 +4128,7 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             ignore_local_quota=args.ignore_local_quota,
             queue_path=args.queue_path,
             daily_quota=args.daily_quota,
+            draft_policy=args.draft_policy,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") == "AWAITING_FINAL_CONFIRM" else 3
