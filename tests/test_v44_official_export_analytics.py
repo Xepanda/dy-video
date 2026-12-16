@@ -22,8 +22,8 @@ import openpyxl
 
 from scripts import import_douyin_exports as importer
 from src.tools.account_analytics_diagnostician import (
-    build_health_card, compute_retention_trend, diagnose_account_performance,
-    render_markdown_report)
+    build_health_card, compute_fan_mismatch, compute_retention_trend,
+    diagnose_account_performance, render_markdown_report)
 
 # ---------------------------------------------------------------- 官方真实表头
 
@@ -367,7 +367,7 @@ def test_currency_dash_and_percent_in_tables(tmp_path):
 
 
 def test_drainage_window_gmv_attribution(tmp_path):
-    """引流橱窗 GMV 归因到对应视频并汇总到 ecommerce_funnel。"""
+    """引流橱窗 GMV 归因到对应视频并汇总到 ecommerce_funnel（净 GPM / 综合 GPM 不双计）。"""
     export_dir = _make_export_dir(tmp_path)
     payload = importer.build_payload(export_dir=export_dir)
     funnel = payload["ecommerce_funnel"]
@@ -377,6 +377,74 @@ def test_drainage_window_gmv_attribution(tmp_path):
     assert funnel["net_paid_gmv"] == pytest.approx(139.9 + 899.9 + 139.9)
     assert funnel["refunded_orders"] == 1
     assert funnel["paid_orders"] == 3
+
+
+def test_comprehensive_gpm_not_double_counting_window_orders(tmp_path):
+    """[P1-2] 百应订单已含橱窗引流单时，comprehensive_gpm 基于 total_attributed_gmv，不双计。"""
+    export_dir = _make_export_dir(tmp_path)
+    payload = importer.build_payload(export_dir=export_dir)
+    funnel = payload["ecommerce_funnel"]
+    views = funnel["views"]
+    assert funnel["net_gpm"] == pytest.approx(funnel["net_paid_gmv"] / views * 1000.0, abs=0.01)
+    assert funnel["comprehensive_gpm"] == pytest.approx(
+        funnel["total_attributed_gmv"] / views * 1000.0, abs=0.01)
+    assert funnel["comprehensive_gpm"] != pytest.approx(
+        (funnel["net_paid_gmv"] + funnel["drainage_gmv"]) / views * 1000.0, abs=1.0)
+
+    result = diagnose_account_performance(payload, mode="ecommerce")
+    diag_funnel = result["metrics"]["ecommerce_funnel"]
+    assert diag_funnel["comprehensive_gpm"] == pytest.approx(funnel["comprehensive_gpm"], abs=0.01)
+    assert diag_funnel["net_gpm"] == pytest.approx(funnel["net_gpm"], abs=0.01)
+
+
+def test_exposure_to_pay_rate_percent_parsed_to_ratio():
+    """[P1-1] 罗盘文本 `曝光-成交率 0.14%` 必须解析成 0.0014，与 traffic_sources 一致。"""
+    text = "\n".join([
+        "短视频观看次数 2,830",
+        "66.84%",
+        "商品曝光次数 2,838",
+        "-",
+        "8.39%",
+        "商品点击次数 238",
+        "-",
+        "1.68%",
+        "成交订单数 4",
+        "-",
+        "曝光-成交率",
+        "0.14%",
+    ])
+    parsed = importer.parse_compass_review_text(text)
+    assert parsed["product_ctr"] == pytest.approx(0.0839)
+    assert parsed["click_to_pay_cvr"] == pytest.approx(0.0168)
+    assert parsed["exposure_to_pay_rate"] == pytest.approx(0.0014)
+    assert parsed["exposure_to_pay_rate"] < 0.01
+
+    inline = importer.parse_compass_review_text("曝光-成交率 0.14% 商品曝光成交转化率 0.14%")
+    assert inline["exposure_to_pay_rate"] == pytest.approx(0.0014)
+
+
+def test_exposure_to_pay_rate_flows_into_payload_funnel(tmp_path):
+    """[P1-1] 文本快照 → payload.ecommerce_funnel.exposure_to_pay_rate 保持 0.0014 口径。"""
+    export_dir = _make_export_dir(tmp_path)
+    review = "\n".join([
+        "短视频观看次数 2,830",
+        "商品曝光次数 2,838",
+        "8.39%",
+        "商品点击次数 238",
+        "1.68%",
+        "成交订单数 4",
+        "曝光-成交率",
+        "0.14%",
+    ])
+    with open(os.path.join(export_dir, "compass_video_review_text.txt"), "w",
+              encoding="utf-8") as f:
+        f.write(review)
+    payload = importer.build_payload(export_dir=export_dir)
+    funnel = payload["ecommerce_funnel"]
+    assert funnel["exposure_to_pay_rate"] == pytest.approx(0.0014)
+    assert funnel["product_ctr"] == pytest.approx(0.0839)
+    assert funnel["click_to_pay_cvr"] == pytest.approx(0.0168)
+    assert funnel["exposure_to_pay_rate"] < 0.01
 
 
 # ================================================================ 诊断引擎
@@ -471,13 +539,16 @@ def _works_7d_rows_dicts():
 
 
 def test_growth_metrics_and_health_card(tmp_path):
-    """涨粉效率指标 + 四维体检卡（达标 / 观察 / 告警）。"""
+    """涨粉效率指标（7 日同口径）+ 四维体检卡（达标 / 观察 / 告警）。"""
     payload = _diagnose_payload(tmp_path)
     payload["ecommerce_funnel"]["product_ctr"] = 0.0839
     result = diagnose_account_performance(payload, mode="ecommerce")
     growth = result["metrics"]["growth"]
+    assert growth["period"] == "7d"
+    assert growth["total_plays"] == pytest.approx(2122.0)
     assert growth["new_fans_per_1k_plays"] == pytest.approx(0.0)
-    assert growth["net_fans_per_1k_plays"] == pytest.approx(0.0)
+    assert growth["net_fans_per_1k_plays"] == pytest.approx(-1.0 / 2122.0 * 1000.0, abs=1e-3)
+    assert growth["net_fans_per_1k_plays"] <= growth["new_fans_per_1k_plays"]
     assert growth["profile_visit_rate"] == pytest.approx(16.0 / 1460.0, abs=1e-4)
 
     card = result["health_card"]
@@ -488,6 +559,87 @@ def test_growth_metrics_and_health_card(tmp_path):
     assert card[1]["status"] == "告警"
     md = render_markdown_report(result)
     assert "四维体检卡" in md
+
+
+def test_fan_efficiency_same_period_no_cross_period_mix(tmp_path):
+    """[P1-3] 作品 30 天汇总与 7 日账号口径不得混算，净涨粉效率不得超过吸粉效率。"""
+    payload = _diagnose_payload(tmp_path)
+    result = diagnose_account_performance(payload, mode="ecommerce")
+    growth = result["metrics"]["growth"]
+    assert growth["net_fans_per_1k_plays"] <= growth["new_fans_per_1k_plays"]
+    assert growth["net_fans_per_1k_plays"] < 0, "7 日净增为 -1，不得显示 0.39 的正值"
+
+    works_only = {
+        "videos": [
+            {"title": "A", "plays": 1000, "net_fans": 5},
+            {"title": "B", "plays": 1000, "net_fans": 1},
+        ],
+    }
+    g2 = diagnose_account_performance(works_only)["metrics"]["growth"]
+    assert g2["period"] == "works"
+    assert g2["net_fans_per_1k_plays"] == pytest.approx(3.0)
+    assert g2["new_fans_per_1k_plays"] is None
+    assert g2["net_fans_per_1k_plays"] <= g2["new_fans_per_1k_plays"] if g2[
+        "new_fans_per_1k_plays"] is not None else True
+
+    works_with_new = {
+        "videos": [
+            {"title": "A", "plays": 1000, "net_fans": 5, "new_fans": 6},
+            {"title": "B", "plays": 1000, "net_fans": 1, "new_fans": 2},
+        ],
+    }
+    g3 = diagnose_account_performance(works_with_new)["metrics"]["growth"]
+    assert g3["net_fans_per_1k_plays"] == pytest.approx(3.0)
+    assert g3["new_fans_per_1k_plays"] == pytest.approx(4.0)
+    assert g3["net_fans_per_1k_plays"] <= g3["new_fans_per_1k_plays"]
+
+
+def test_fan_mismatch_skips_missing_dimensions(tmp_path):
+    """[P1-4a] 缺失 female_ratio 等维度时不按 0 计入，错配指数不得虚高到 0.96。"""
+    payload = _diagnose_payload(tmp_path)
+    payload["audience_profile"] = {"age_over_50_ratio": 0.83,
+                                   "target_interest_ratio": 0.0}
+    result = diagnose_account_performance(payload, mode="ecommerce")
+    fm = result["metrics"]["fan"]
+    assert fm["index"] == pytest.approx((0.83 + 1.0) / 2, abs=1e-3)
+    assert "non_female" not in fm["components"]
+    assert set(fm["dimensions_used"]) == {"age_over_50", "non_target_interest"}
+    assert fm["index"] < 0.96
+
+    full = compute_fan_mismatch({"age_over_50_ratio": 0.5, "female_ratio": 0.55,
+                                 "target_interest_ratio": 0.3, "active_heavy_ratio": 0.3})
+    assert full["index"] == pytest.approx((0.5 + 0.45 + 0.7 + 0.7) / 4, abs=1e-4)
+    assert set(full["dimensions_used"]) == {
+        "age_over_50", "non_active_heavy", "non_female", "non_target_interest"}
+    assert compute_fan_mismatch({})["index"] == pytest.approx(0.0)
+
+
+def test_price_band_gpm_uses_backfilled_price_and_dash_when_no_plays(tmp_path):
+    """[P1-4b] 视频参考价回填后价格带不再全 0.00；仍无播放时渲染为 '-'。"""
+    payload = _diagnose_payload(tmp_path)
+    priced = {v.get("sku"): v.get("price") for v in payload["videos"] if v.get("price")}
+    assert priced.get("YR26199") == pytest.approx(520.0)
+    assert priced.get("B0807") == pytest.approx(139.9)
+
+    result = diagnose_account_performance(payload, mode="ecommerce")
+    gpm = result["metrics"]["gpm"]
+    assert gpm["by_price_band"]["¥600+"] is None, "无播放价格带 GPM 必须为 None"
+    assert gpm["by_price_band"]["¥80-299"] == pytest.approx(279.8 / 1100.0 * 1000.0, abs=0.01)
+    md = render_markdown_report(result)
+    band_section = md.split("### 按价格带成交与退款")[1].split("## 二")[0]
+    assert "| ¥600+ | 1.0 | 899.90 | 0.0% | - |" in band_section
+    assert "| ¥600+ | 1.0 | 899.90 | 0.0% | 0.00 |" not in band_section
+
+    with_plays = {
+        "videos": [
+            {"title": "A", "plays": 1000, "category": "羽绒服", "price": 699.9},
+        ],
+        "orders": [
+            {"sku": "YR26201", "category": "羽绒服", "gmv": 899.9, "status": "paid"},
+        ],
+    }
+    gpm2 = diagnose_account_performance(with_plays)["metrics"]["gpm"]
+    assert gpm2["by_price_band"]["¥600+"] == pytest.approx(899.9, abs=0.01)
 
 
 def test_ip_mode_suppresses_ecommerce_alarms(tmp_path):

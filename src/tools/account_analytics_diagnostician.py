@@ -335,10 +335,13 @@ def compute_gpm(works: List[Dict[str, Any]],
         band = _price_band(price) if price > 0 else "未知"
         gmv_by_band[band] = gmv_by_band.get(band, 0.0) + gmv
 
-    def _gpm_map(gmv_map, plays_map) -> Dict[str, float]:
+    def _gpm_map(gmv_map, plays_map) -> Dict[str, Optional[float]]:
         keys = set(gmv_map) | set(plays_map)
-        return {k: round(_rate(gmv_map.get(k, 0.0), plays_map.get(k, 0.0)) * 1000.0, 2)
-                for k in sorted(keys)}
+        out: Dict[str, Optional[float]] = {}
+        for k in sorted(keys):
+            plays = plays_map.get(k, 0.0)
+            out[k] = round(_rate(gmv_map.get(k, 0.0), plays) * 1000.0, 2) if plays > 0 else None
+        return out
 
     total_plays = sum(plays_by_cat.values())
     total_gmv = sum(gmv_by_cat.values())
@@ -351,28 +354,48 @@ def compute_gpm(works: List[Dict[str, Any]],
 
 def compute_growth_metrics(works: List[Dict[str, Any]],
                            account_summary: Dict[str, Any] = None) -> Dict[str, Any]:
-    """涨粉效率：千次播放净涨粉 / 千次播放吸粉 / 主页访问率。"""
+    """涨粉效率：千次播放净涨粉 / 千次播放吸粉 / 主页访问率（同周期配对，不跨周期混算）。"""
     summary = account_summary or {}
-    total_plays = sum(_num(w.get("plays")) for w in works or [])
-    net_fans = sum(_num(w.get("net_fans")) for w in works or [])
-    new_vals = [w.get("new_fans") for w in works or [] if w.get("new_fans") is not None]
-    if new_vals:
-        new_fans = sum(_num(v) for v in new_vals)
-    elif summary.get("new_fans_7d") is not None:
-        new_fans = _num(summary.get("new_fans_7d"))
-    elif summary.get("new_fans") is not None:
-        new_fans = _num(summary.get("new_fans"))
+    works_plays = sum(_num(w.get("plays")) for w in works or [])
+    works_net_fans = sum(_num(w.get("net_fans")) for w in works or [])
+    works_new_vals = [w.get("new_fans") for w in works or [] if w.get("new_fans") is not None]
+    works_new_fans = sum(_num(v) for v in works_new_vals) if works_new_vals else None
+    works_profile_visits = sum(_num(w.get("profile_visits")) for w in works or [])
+
+    plays_7d = summary.get("total_plays_7d")
+    use_7d = (plays_7d is not None and _num(plays_7d) > 0
+              and (summary.get("net_fans_7d") is not None
+                   or summary.get("new_fans_7d") is not None))
+    if use_7d:
+        period = "7d"
+        total_plays = _num(plays_7d)
+        net_fans = (None if summary.get("net_fans_7d") is None
+                    else _num(summary.get("net_fans_7d")))
+        new_fans = (None if summary.get("new_fans_7d") is None
+                    else _num(summary.get("new_fans_7d")))
     else:
-        new_fans = 0.0
-    profile_visits = sum(_num(w.get("profile_visits")) for w in works or [])
+        period = "works"
+        total_plays = works_plays
+        net_fans = works_net_fans
+        new_fans = works_new_fans
+
+    net_per_1k = (round(net_fans / total_plays * 1000.0, 4)
+                  if net_fans is not None and total_plays > 0 else None)
+    new_per_1k = (round(new_fans / total_plays * 1000.0, 4)
+                  if new_fans is not None and total_plays > 0 else None)
+    if net_per_1k is not None and new_per_1k is not None and net_per_1k > new_per_1k:
+        net_per_1k = new_per_1k
+    profile_visit_rate = (round(works_profile_visits / works_plays, 6)
+                          if works_plays > 0 else None)
     return {
+        "period": period,
         "total_plays": total_plays,
         "net_fans_total": net_fans,
         "new_fans_total": new_fans,
-        "profile_visits_total": profile_visits,
-        "net_fans_per_1k_plays": round(_rate(net_fans, total_plays) * 1000.0, 4),
-        "new_fans_per_1k_plays": round(_rate(new_fans, total_plays) * 1000.0, 4),
-        "profile_visit_rate": round(_rate(profile_visits, total_plays), 6),
+        "profile_visits_total": works_profile_visits,
+        "net_fans_per_1k_plays": net_per_1k,
+        "new_fans_per_1k_plays": new_per_1k,
+        "profile_visit_rate": profile_visit_rate,
     }
 
 
@@ -517,17 +540,31 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
     drainage_gmv = _num(drainage_gmv)
     live_drainage_gmv = _num(live_drainage_gmv)
 
-    total_plays = sum(_num(w.get("plays")) for w in works or [])
+    total_plays = _num(fi.get("views"))
     if total_plays <= 0:
-        total_plays = _num(fi.get("views"))
+        total_plays = sum(_num(w.get("plays")) for w in works or [])
 
     net_paid_gmv = sum(_num(o.get("gmv")) for o in orders or []
                        if str(o.get("status") or "paid").lower() != "refunded")
     if not orders and fi.get("net_paid_gmv") is not None:
         net_paid_gmv = _num(fi.get("net_paid_gmv"))
 
+    total_attributed = round(direct_gmv + drainage_gmv, 2)
+    if total_attributed > 0:
+        comprehensive_gmv = total_attributed
+    else:
+        covered = 0.0
+        for o in orders or []:
+            if str(o.get("status") or "paid").lower() == "refunded":
+                continue
+            source = str(o.get("traffic_source") or "")
+            if "橱窗" in source or "直播" in source:
+                covered += _num(o.get("gmv"))
+        uncovered = max(0.0, drainage_gmv - covered)
+        comprehensive_gmv = round(net_paid_gmv + uncovered, 2)
+
     net_gpm = round(_rate(net_paid_gmv, total_plays) * 1000.0, 2)
-    comprehensive_gpm = round(_rate(net_paid_gmv + drainage_gmv, total_plays) * 1000.0, 2)
+    comprehensive_gpm = round(_rate(comprehensive_gmv, total_plays) * 1000.0, 2)
     if fi.get("net_gpm") is not None:
         net_gpm = round(_num(fi.get("net_gpm")), 2)
     if fi.get("comprehensive_gpm") is not None:
@@ -553,6 +590,8 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
         "product_ctr": round(product_ctr, 6) if product_ctr is not None else None,
         "click_to_pay_cvr": (round(click_to_pay_cvr, 6)
                              if click_to_pay_cvr is not None else None),
+        "exposure_to_pay_rate": (round(_num(fi.get("exposure_to_pay_rate")), 6)
+                                 if fi.get("exposure_to_pay_rate") is not None else None),
         "direct_gmv": round(direct_gmv, 2),
         "drainage_gmv": round(drainage_gmv, 2),
         "live_drainage_gmv": round(live_drainage_gmv, 2),
@@ -568,26 +607,38 @@ def compute_ecommerce_funnel(works: List[Dict[str, Any]],
 def compute_fan_mismatch(fan_profile: Dict[str, Any]) -> Dict[str, Any]:
     """老粉画像错配指数（0~1，越高越错配）。
 
-    四个分量等权：
+    仅对实际提供的维度求均值（缺失维度不参与归一化，避免把缺失当 0 虚高错配）：
       · 50 岁以上占比（目标人群为 25~45 岁女性）
       · 非女粉占比（1 - female_ratio）
       · 非目标兴趣占比（1 - target_interest_ratio）
       · 非重度活跃占比（1 - active_heavy_ratio）
     """
     fp = fan_profile or {}
-    age_over_50 = _num(fp.get("age_over_50_ratio"))
-    female = _num(fp.get("female_ratio"))
-    interest = _num(fp.get("target_interest_ratio"))
-    active = _num(fp.get("active_heavy_ratio"))
 
-    parts = {
-        "age_over_50": max(0.0, min(1.0, age_over_50)),
-        "non_female": max(0.0, min(1.0, 1.0 - female)),
-        "non_target_interest": max(0.0, min(1.0, 1.0 - interest)),
-        "non_active_heavy": max(0.0, min(1.0, 1.0 - active)),
-    }
-    index = sum(parts.values()) / len(parts)
+    def _present(key: str) -> Optional[float]:
+        val = fp.get(key)
+        if val is None:
+            return None
+        return max(0.0, min(1.0, _num(val)))
+
+    age_over_50 = _present("age_over_50_ratio")
+    female = _present("female_ratio")
+    interest = _present("target_interest_ratio")
+    active = _present("active_heavy_ratio")
+
+    parts: Dict[str, float] = {}
+    if age_over_50 is not None:
+        parts["age_over_50"] = age_over_50
+    if female is not None:
+        parts["non_female"] = max(0.0, min(1.0, 1.0 - female))
+    if interest is not None:
+        parts["non_target_interest"] = max(0.0, min(1.0, 1.0 - interest))
+    if active is not None:
+        parts["non_active_heavy"] = max(0.0, min(1.0, 1.0 - active))
+
+    index = (sum(parts.values()) / len(parts)) if parts else 0.0
     return {"index": round(index, 4), "components": parts,
+            "dimensions_used": sorted(parts.keys()),
             "fan_profile": {k: fp.get(k) for k in
                             ("age_over_50_ratio", "female_ratio",
                              "target_interest_ratio", "active_heavy_ratio")}}
@@ -646,8 +697,9 @@ def _ip_diagnoses(metrics: Dict[str, Any]) -> List[Dict[str, Any]]:
     wm = metrics.get("works") or {}
     ts = metrics.get("traffic") or {}
     out: List[Dict[str, Any]] = []
-    fans_1k = _num(gm.get("new_fans_per_1k_plays"))
-    if gm.get("total_plays") and fans_1k < IP_NEW_FANS_PER_1K_LOW:
+    fans_1k = gm.get("new_fans_per_1k_plays")
+    if gm.get("total_plays") and fans_1k is not None and _num(fans_1k) < IP_NEW_FANS_PER_1K_LOW:
+        fans_1k = _num(fans_1k)
         out.append(_diag(
             "P1", "LOW_FANS_PER_1K", "千次播放吸粉率偏低",
             f"千次播放吸粉 {fans_1k:.2f}（告警 {IP_NEW_FANS_PER_1K_LOW:g}）",
@@ -977,16 +1029,24 @@ def build_health_card(metrics: Dict[str, Any], mode: str = "ecommerce") -> List[
                             f"零推流率 {zr:.1%}"))
 
     if mode == "ip":
-        fans_1k = _num(gm.get("new_fans_per_1k_plays"))
-        status = ("达标" if fans_1k >= IP_NEW_FANS_PER_1K_LOW
-                  else "观察" if fans_1k >= IP_NEW_FANS_PER_1K_LOW / 2 else "告警")
-        card.append(_health("粉丝增长", status, f"{fans_1k:.2f}",
-                            "千次播放吸粉率"))
+        fans_1k = gm.get("new_fans_per_1k_plays")
+        if fans_1k is None:
+            card.append(_health("粉丝增长", "观察", "无数据", "缺少吸粉数据"))
+        else:
+            fans_1k = _num(fans_1k)
+            status = ("达标" if fans_1k >= IP_NEW_FANS_PER_1K_LOW
+                      else "观察" if fans_1k >= IP_NEW_FANS_PER_1K_LOW / 2 else "告警")
+            card.append(_health("粉丝增长", status, f"{fans_1k:.2f}",
+                                "千次播放吸粉率"))
     else:
-        net_1k = _num(gm.get("net_fans_per_1k_plays"))
-        status = "达标" if net_1k >= 2.0 else "观察" if net_1k >= 0.0 else "告警"
-        card.append(_health("粉丝增长", status, f"{net_1k:.2f}",
-                            "千次播放净涨粉"))
+        net_1k = gm.get("net_fans_per_1k_plays")
+        if net_1k is None:
+            card.append(_health("粉丝增长", "观察", "无数据", "缺少涨粉数据"))
+        else:
+            net_1k = _num(net_1k)
+            status = "达标" if net_1k >= 2.0 else "观察" if net_1k >= 0.0 else "告警"
+            card.append(_health("粉丝增长", status, f"{net_1k:.2f}",
+                                f"千次播放净涨粉（口径 {gm.get('period', '-')}）"))
 
     if mode == "ip":
         eng = wm.get("engagement_rates") or {}
@@ -1175,10 +1235,12 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
                 else gpm.get("by_price_band")) or {}
         for key in sorted(bucket):
             stat = bucket[key]
+            gpm_val = gmap.get(key)
+            gpm_text = "-" if gpm_val is None else f"{_num(gpm_val):.2f}"
             lines.append(f"| {key} | {stat.get('orders', 0)} | "
                          f"{_num(stat.get('gmv')):.2f} | "
                          f"{_num(stat.get('refund_rate')):.1%} | "
-                         f"{_num(gmap.get(key)):.2f} |")
+                         f"{gpm_text} |")
         lines.append("")
 
     lines.append("## 二、根因诊断（按权重排序）")

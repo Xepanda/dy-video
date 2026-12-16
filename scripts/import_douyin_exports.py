@@ -542,6 +542,7 @@ def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) ->
             "order_type": str(raw.get("order_type") or "").strip() or None,
             "platform_subsidy": parse_number(raw.get("platform_subsidy")) or 0.0,
             "pay_subsidy": parse_number(raw.get("pay_subsidy")) or 0.0,
+            "product_quantity": parse_number(raw.get("product_quantity")) or 1.0,
             "author_nickname": str(raw.get("author_nickname") or "").strip() or None,
             "author_douyin_id": str(raw.get("author_douyin_id") or "").strip() or None,
             "source": "buyin",
@@ -650,6 +651,79 @@ def _apply_compass_fields(video: Dict[str, Any], compass: Dict[str, Any]) -> Non
             video[key] = 0.0
 
 
+def _title_bigrams(value: Any) -> set:
+    s = _norm_title(value)
+    s = HASHTAG_RE.sub(" ", s)
+    for token in ("CONCISETXM", "【唐小木】", "唐小木"):
+        s = s.replace(token, " ")
+    s = re.sub(r"[A-Za-z]+\d+", " ", s)
+    s = re.sub(r"\d+(?:\.\d+)?\s*(?:g|cm|斤|码|kg|ml)", " ", s)
+    s = re.sub(r"\d+", " ", s)
+    s = re.sub(r"[\s\W_]+", "", s)
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def backfill_video_prices(videos: List[Dict[str, Any]],
+                          orders: List[Dict[str, Any]]) -> int:
+    """用百应订单的 SKU/强标题匹配回填视频参考单价（仅补缺失，绝不覆盖已有值）。"""
+    if not videos or not orders:
+        return 0
+
+    sku_prices: Dict[str, float] = {}
+    for o in orders:
+        sku = str(o.get("sku") or "").strip().upper()
+        if not sku:
+            continue
+        quantity = o.get("product_quantity") or 1
+        try:
+            unit = float(o.get("gmv") or 0.0) / max(float(quantity), 1.0)
+        except (TypeError, ValueError):
+            continue
+        if unit > 0:
+            sku_prices[sku] = max(sku_prices.get(sku, 0.0), unit)
+
+    priced_orders: List[Tuple[set, float]] = []
+    category_prices: Dict[str, set] = {}
+    for o in orders:
+        gmv = o.get("gmv") or 0.0
+        grams = _title_bigrams(o.get("title"))
+        if gmv and grams:
+            priced_orders.append((grams, float(gmv)))
+        cat = str(o.get("category") or "")
+        if cat and gmv:
+            category_prices.setdefault(cat, set()).add(round(float(gmv), 2))
+
+    filled = 0
+    for video in videos:
+        if video.get("price"):
+            continue
+        price = None
+        sku = str(video.get("sku") or "").strip().upper()
+        if sku and sku in sku_prices:
+            price = sku_prices[sku]
+        elif priced_orders:
+            scored = []
+            for grams, gmv in priced_orders:
+                if not grams:
+                    continue
+                inter = len(grams & _title_bigrams(video.get("title")))
+                scored.append((inter / len(grams), gmv))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            if scored and scored[0][0] >= 0.6:
+                runner_up = scored[1][0] if len(scored) > 1 else 0.0
+                if scored[0][0] >= runner_up * 1.5:
+                    price = scored[0][1]
+        if price is None:
+            cat = str(video.get("category") or "")
+            candidates = category_prices.get(cat) or set()
+            if len(candidates) == 1:
+                price = next(iter(candidates))
+        if price:
+            video["price"] = round(float(price), 2)
+            filled += 1
+    return filled
+
+
 def merge_creator_and_compass(creator_videos: List[Dict[str, Any]],
                               compass_videos: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
     """按「发布时间精确到分钟 + 标题前缀归一化」合并两表，补全罗盘维度字段。"""
@@ -708,7 +782,7 @@ def _pct_line_after(lines: Sequence[str], label: str) -> Optional[float]:
             for j in range(i + 1, min(i + 6, len(lines))):
                 m = re.match(r"^([\d.]+)\s*%$", lines[j])
                 if m:
-                    return float(m.group(1)) / 100.0
+                    return round(float(m.group(1)) / 100.0, 6)
             return None
     return None
 
@@ -718,6 +792,17 @@ def _num_by_label(text: str, pattern: str) -> Optional[float]:
     if not m:
         return None
     return parse_number(m.group(1))
+
+
+def _rate_by_label(text: str, pattern: str) -> Optional[float]:
+    """按百分比口径解析比率字段：捕获的数字统一视为百分数并转 0~1 比率。"""
+    m = re.search(pattern, text)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if not raw.endswith("%"):
+        raw = raw + "%"
+    return round(parse_rate(raw), 6)
 
 
 def parse_compass_review_text(text: str) -> Dict[str, Any]:
@@ -731,17 +816,19 @@ def parse_compass_review_text(text: str) -> Dict[str, Any]:
     out["product_clicks"] = _num_by_label(text, r"商品点击次数\s*[:：]?\s*([\d,]+)")
     out["orders"] = _num_by_label(text, r"成交订单数\s*[:：]?\s*([\d,]+)")
 
-    ctr = _num_by_label(text, r"(?:商品曝光[-－—]?点击率|曝光[-－—]?点击率)\s*(?:\(CTR\))?\s*[:：]?\s*([\d.]+)\s*%")
+    ctr = _rate_by_label(
+        text, r"(?:商品曝光[-－—]?点击率|曝光[-－—]?点击率)\s*(?:\(CTR\))?\s*[:：]?\s*([\d.]+)\s*%")
     if ctr is None:
         ctr = _pct_line_after(lines, "商品曝光次数")
     out["product_ctr"] = ctr
 
-    cvr = _num_by_label(text, r"(?:点击[-－—]?成交转化率|商品点击支付转化率)\s*(?:\(CVR\))?\s*[:：]?\s*([\d.]+)\s*%")
+    cvr = _rate_by_label(
+        text, r"(?:点击[-－—]?成交转化率|商品点击支付转化率)\s*(?:\(CVR\))?\s*[:：]?\s*([\d.]+)\s*%")
     if cvr is None:
         cvr = _pct_line_after(lines, "商品点击次数")
     out["click_to_pay_cvr"] = cvr
 
-    out["exposure_to_pay_rate"] = _num_by_label(
+    out["exposure_to_pay_rate"] = _rate_by_label(
         text, r"(?:曝光[-－—]?成交率|商品曝光成交转化率)\s*[:：]?\s*([\d.]+)\s*%")
     out["direct_gmv"] = _num_by_label(text, r"(?<!引流)(?<!直播间)(?<!橱窗)(?<!其他)直接成交金额\s*[:：]?\s*¥?\s*([\d,]+(?:\.\d+)?)")
     out["settled_gmv"] = _num_by_label(text, r"结算有效成交金额\s*[:：]?\s*¥?\s*([\d,]+(?:\.\d+)?)")
@@ -941,6 +1028,18 @@ def build_account_summary(daily_works: List[Dict[str, Any]],
     return summary
 
 
+def _orders_drainage_covered(orders: List[Dict[str, Any]]) -> float:
+    """百应订单中已计入 net_paid_gmv 的橱窗/直播间引流订单金额，用于避免与引流 GMV 双计。"""
+    covered = 0.0
+    for o in orders or []:
+        if str(o.get("status") or "paid") == "refunded":
+            continue
+        source = str(o.get("traffic_source") or "")
+        if "橱窗" in source or "直播" in source:
+            covered += o.get("gmv") or 0.0
+    return round(covered, 2)
+
+
 def build_ecommerce_funnel(videos: List[Dict[str, Any]],
                            orders: List[Dict[str, Any]],
                            review: Dict[str, Any]) -> Dict[str, Any]:
@@ -987,9 +1086,14 @@ def build_ecommerce_funnel(videos: List[Dict[str, Any]],
                              if str(o.get("status") or "paid") != "refunded"), 2)
     refunded_orders = sum(1 for o in orders if str(o.get("status") or "paid") == "refunded")
     total_attributed = round((direct_gmv or 0.0) + (drainage_gmv or 0.0), 2)
+    if total_attributed > 0:
+        comprehensive_gmv = total_attributed
+    else:
+        covered = _orders_drainage_covered(orders)
+        uncovered = max(0.0, (drainage_gmv or 0.0) - covered)
+        comprehensive_gmv = round(net_paid_gmv + uncovered, 2)
     net_gpm = round(net_paid_gmv / views * 1000.0, 2) if views else None
-    comprehensive_gpm = (round((net_paid_gmv + (drainage_gmv or 0.0)) / views * 1000.0, 2)
-                         if views else None)
+    comprehensive_gpm = round(comprehensive_gmv / views * 1000.0, 2) if views else None
 
     return {
         "views": views,
@@ -1142,6 +1246,9 @@ def build_payload(export_dir: Optional[str] = None,
 
     videos, merge_warnings = merge_creator_and_compass(creator_videos, compass_videos)
     warnings.extend(merge_warnings)
+    price_filled = backfill_video_prices(videos, orders)
+    if price_filled:
+        warnings.append(f"已用百应订单 SKU/标题匹配回填 {price_filled} 条视频参考单价")
 
     review: Dict[str, Any] = {}
     review_path = files.get("compass_review_text")
