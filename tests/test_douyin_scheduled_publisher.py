@@ -1787,5 +1787,265 @@ class TestDouyinPublisherV433Fixes(unittest.TestCase):
         self.assertIsNone(dsp.find_unique_truncated_search_card_in_xml(mixed_two_cards_xml, "YR26199"))
 
 
+class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_miui_wireless_banner_detect_and_dismiss(self):
+        self.assertEqual(dsp.detect_miui_wireless_banner("已连接到无线调试"), "已连接到无线调试")
+        self.assertEqual(dsp.detect_miui_wireless_banner("点按即可关闭无线调试"), "点按即可关闭无线调试")
+        self.assertEqual(dsp.detect_miui_wireless_banner("无线调试已连接"), "无线调试已连接")
+        self.assertIsNone(dsp.detect_miui_wireless_banner("正常发布页面"))
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        swipes = []
+        pub.swipe = lambda x1, y1, x2, y2, duration_ms=350, wait=0.8, jitter=True: swipes.append(
+            (x1, y1, x2, y2, duration_ms, wait, jitter)
+        )
+        xml_seq = iter([
+            '<hierarchy><node text="已连接到无线调试" bounds="[40,40][900,120]" /></hierarchy>',
+            '<hierarchy><node text="发布" bounds="[40,100][200,160]" /></hierarchy>',
+        ])
+        pub.dump_xml = lambda name: next(xml_seq)
+        pub._ocr_scan_items = lambda shot_name: []
+        self.assertTrue(pub.dismiss_wireless_banner_if_needed())
+        self.assertEqual(swipes, [(540, 210, 540, 20, 180, 0.5, False)])
+
+        # OCR 兜底命中顶部区域
+        pub_ocr = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        swipes_ocr = []
+        pub_ocr.swipe = lambda x1, y1, x2, y2, duration_ms=350, wait=0.8, jitter=True: swipes_ocr.append((x1, y1, x2, y2))
+        pub_ocr.dump_xml = lambda name: "<hierarchy/>"
+        ocr_seq = iter([
+            [("点按即可关闭无线调试", 540, 180)],
+            [],
+        ])
+        pub_ocr._ocr_scan_items = lambda shot_name: next(ocr_seq)
+        self.assertTrue(pub_ocr.dismiss_wireless_banner_if_needed())
+        self.assertEqual(swipes_ocr, [(540, 210, 540, 20)])
+
+        # 无横幅不滑动
+        pub_clean = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub_clean.dump_xml = lambda name: "<hierarchy/>"
+        pub_clean._ocr_scan_items = lambda shot_name: []
+        self.assertFalse(pub_clean.dismiss_wireless_banner_if_needed())
+
+    def test_human_verification_fail_closed_and_clear_input_human(self):
+        self.assertEqual(dsp.detect_human_verification_prompt("请完成安全验证"), "请完成安全验证")
+        self.assertEqual(dsp.detect_human_verification_prompt("向右滑动完成拼图"), "向右滑动完成拼图")
+        self.assertEqual(dsp.detect_human_verification_prompt("请滑动拼图块"), "滑动+拼图")
+        self.assertEqual(dsp.detect_human_verification_prompt("点击刷新后完成验证"), "验证+刷新")
+        self.assertIsNone(dsp.detect_human_verification_prompt("刷新页面重试"))
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        with self.assertRaises(dsp.HumanVerificationRequiredError):
+            pub.check_human_verification_on_screen('<hierarchy><node text="拖动滑块" /></hierarchy>')
+
+        # publish_assist 命中人机验证立即返回 HUMAN_VERIFICATION_REQUIRED 且零后续点击
+        pub_assist = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub_assist.tap = lambda *a, **kw: taps.append(a)
+        pub_assist.launch_cloned_douyin = lambda: None
+        pub_assist.dump_xml = lambda name: '<hierarchy><node text="请完成安全验证" bounds="[100,200][500,300]" /></hierarchy>'
+        pub_assist.screencap = lambda name: Path(self.tmp.name) / name
+        res = pub_assist.publish_assist(ignore_local_quota=True, auto_navigate=True, pause_range=(0.0, 0.0))
+        self.assertEqual(res["status"], "HUMAN_VERIFICATION_REQUIRED")
+        self.assertFalse(res["final_publish_clicked"])
+        self.assertEqual(taps, [])
+
+        # clear_focused_input_human: 退格上限 <=30 且强制非零拟人间隔
+        pub_clr = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        key_calls = []
+        sleep_calls = []
+        pub_clr.keyevent = lambda code, wait=0.4: key_calls.append((code, wait))
+        with mock.patch("scripts.douyin_scheduled_publisher.time.sleep", side_effect=lambda s: sleep_calls.append(s)):
+            clr_res = pub_clr.clear_focused_input_human(fallback_backspaces=45)
+        self.assertEqual(clr_res["method"], "keyevent_del")
+        self.assertEqual(clr_res["backspaces"], 30)
+        self.assertTrue(clr_res["capped"])
+        self.assertEqual(len(key_calls), 30)
+        self.assertTrue(all(code == 67 for code, _ in key_calls))
+        self.assertEqual(len(sleep_calls), 30)
+        self.assertTrue(all(0.04 <= s <= 0.09 for s in sleep_calls))
+
+    def test_dual_publish_text_fields_parse_audit_and_single_field_compat(self):
+        dual_xml = (
+            '<hierarchy>'
+            '<node class="android.widget.EditText" hint="添加标题" text="显瘦绵羊毛大衣" bounds="[40,680][980,760]" />'
+            '<node class="android.widget.EditText" hint="添加作品描述.." text="秋冬通勤必入 #唐小木 #大衣 #女装 #穿搭" bounds="[40,860][980,1150]" />'
+            '</hierarchy>'
+        )
+        parsed = dsp.parse_publish_page_text_fields(dual_xml)
+        self.assertTrue(parsed["has_dual_fields"])
+        self.assertEqual(parsed["title_text"], "显瘦绵羊毛大衣")
+        self.assertEqual(parsed["description_text"], "秋冬通勤必入 #唐小木 #大衣 #女装 #穿搭")
+
+        ok_audit = dsp.audit_publish_title_and_description(parsed["title_text"], parsed["description_text"])
+        self.assertTrue(ok_audit["passed"])
+
+        bad_hashtag_title = dsp.audit_publish_title_and_description("标题带 #话题", "正文 #唐小木 #大衣 #女装 #穿搭")
+        self.assertFalse(bad_hashtag_title["passed"])
+
+        bad_long_title = dsp.audit_publish_title_and_description("一二三四五六七八九十一二三四五六七八九", "正文 #唐小木 #大衣 #女装 #穿搭")
+        self.assertFalse(bad_long_title["passed"])
+
+        # 占位符视为空字符串
+        placeholder_xml = (
+            '<hierarchy>'
+            '<node class="android.widget.EditText" text="添加标题" bounds="[40,680][980,760]" />'
+            '<node class="android.widget.EditText" text="添加作品描述.." bounds="[40,860][980,1150]" />'
+            '</hierarchy>'
+        )
+        parsed_ph = dsp.parse_publish_page_text_fields(placeholder_xml)
+        self.assertTrue(parsed_ph["has_dual_fields"])
+        self.assertEqual(parsed_ph["title_text"], "")
+        self.assertEqual(parsed_ph["description_text"], "")
+
+        # 单 EditText 向后兼容
+        single_xml = '<hierarchy><node class="android.widget.EditText" text="单框正文 #唐小木 #大衣 #女装 #穿搭" bounds="[40,780][980,1100]" /></hierarchy>'
+        parsed_single = dsp.parse_publish_page_text_fields(single_xml)
+        self.assertFalse(parsed_single["has_dual_fields"])
+        self.assertEqual(parsed_single["description_text"], "单框正文 #唐小木 #大衣 #女装 #穿搭")
+
+        # verify_publish_copy_on_screen 接入双框校验
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        bad_dual_xml = dual_xml.replace("显瘦绵羊毛大衣", "标题误填 #话题")
+        pub.dump_xml = lambda name: bad_dual_xml
+        rep = pub.verify_publish_copy_on_screen(min_hashtags=4)
+        self.assertTrue(rep["has_dual_fields"])
+        self.assertFalse(rep["passed"])
+        self.assertIn("dual_field_audit", rep)
+
+    def test_verify_product_edit_page_sku_and_auto_remove_mismatch(self):
+        edit_mismatch_xml = (
+            '<hierarchy>'
+            '<node text="编辑商品信息" bounds="[300,100][780,180]" />'
+            '<node text="商品标题" bounds="[40,300][240,360]" />'
+            '<node text="YR26999 错误款羽绒服" bounds="[40,380][980,450]" />'
+            '<node class="android.widget.EditText" text="短标题" bounds="[40,600][900,700]" />'
+            '<node text="移除" bounds="[100,2050][300,2180]" />'
+            '</hierarchy>'
+        )
+        chk = dsp.verify_product_edit_page_sku(edit_mismatch_xml, "YR26331")
+        self.assertTrue(chk["is_edit_page"])
+        self.assertFalse(chk["matched"])
+        self.assertEqual(chk["found_skus"], ["YR26999"])
+
+        chk_ok = dsp.verify_product_edit_page_sku(edit_mismatch_xml.replace("YR26999", "YR26331"), "YR26331")
+        self.assertTrue(chk_ok["matched"])
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        typed = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        pub.input_chinese_text = lambda *a, **kw: typed.append(a)
+        pub.dump_xml = lambda name: edit_mismatch_xml
+        res = pub.set_short_title("显瘦羽绒服", expected_sku_id="YR26331")
+        self.assertFalse(res["accepted"])
+        self.assertTrue(res["sku_mismatch"])
+        self.assertTrue(res["removed_mismatched_product"])
+        self.assertEqual(taps, [(200, 2115)])
+        self.assertEqual(typed, [])
+
+        # publish_assist 遇到 sku_mismatch 返回 SKU_MISMATCH_ON_EDIT_PAGE
+        pub2 = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        pub2.launch_cloned_douyin = lambda: None
+        pub2.check_quota_limit_on_screen = lambda *a, **kw: None
+        pub2.screencap = lambda name: Path(self.tmp.name) / name
+        sku_card_xml = (
+            '<hierarchy>'
+            '<node class="android.widget.EditText" text="YR26331" bounds="[217,184][383,224]" />'
+            '<node text="选品车" bounds="[40,320][180,365]" />'
+            '<node text="YR26331 冬季外套" bounds="[260,600][980,680]" />'
+            '<node text="到手价 ¥399" bounds="[260,700][460,740]" />'
+            '<node text="库存 20" bounds="[500,700][680,740]" />'
+            '</hierarchy>'
+        )
+        seq = iter([sku_card_xml, edit_mismatch_xml])
+        pub2.dump_xml = lambda name: next(seq)
+        pub2.tap = lambda *a, **kw: None
+        pa_res = pub2.publish_assist(
+            sku_id="YR26331",
+            short_title="显瘦羽绒服",
+            auto_navigate=False,
+            ignore_local_quota=True,
+            pause_range=(0.0, 0.0),
+        )
+        self.assertEqual(pa_res["status"], "SKU_MISMATCH_ON_EDIT_PAGE")
+        self.assertTrue(pa_res["removed_mismatched_product"])
+
+    def test_startup_popup_action_and_dismiss(self):
+        promo_xml = (
+            '<hierarchy>'
+            '<node text="开启设置获得更多点赞" bounds="[120,700][960,820]" />'
+            '<node text="暂时不用" bounds="[200,1200][500,1300]" />'
+            '</hierarchy>'
+        )
+        act_promo = dsp.find_startup_popup_action(promo_xml)
+        self.assertIsNotNone(act_promo)
+        self.assertEqual(act_promo["action"], "DISMISS_PROMO_POPUP")
+        self.assertEqual(act_promo["center_xy"], [350, 1250])
+
+        draft_xml = (
+            '<hierarchy>'
+            '<node text="继续编辑作品吗？" bounds="[150,800][930,900]" />'
+            '<node text="存草稿" bounds="[180,1250][480,1350]" />'
+            '<node text="去编辑" bounds="[600,1250][900,1350]" />'
+            '</hierarchy>'
+        )
+        act_save = dsp.find_startup_popup_action(draft_xml, draft_policy="save_draft")
+        self.assertEqual(act_save["action"], "DISMISS_DRAFT_SAVE")
+        self.assertEqual(act_save["center_xy"], [330, 1300])
+
+        act_resume = dsp.find_startup_popup_action(draft_xml, draft_policy="resume")
+        self.assertEqual(act_resume["action"], "RESUME_DRAFT_EDIT")
+        self.assertEqual(act_resume["center_xy"], [750, 1300])
+
+        normal_xml = '<hierarchy><node text="发布" bounds="[700,2100][950,2200]" /></hierarchy>'
+        self.assertIsNone(dsp.find_startup_popup_action(normal_xml))
+
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        taps = []
+        pub.tap = lambda x, y, wait=0.0, **kw: taps.append((x, y))
+        seq = iter([promo_xml, draft_xml, normal_xml])
+        pub.dump_xml = lambda name: next(seq)
+        actions = pub.dismiss_startup_popups(draft_policy="save_draft", max_rounds=3)
+        self.assertEqual([a["action"] for a in actions], ["DISMISS_PROMO_POPUP", "DISMISS_DRAFT_SAVE"])
+        self.assertEqual(taps, [(350, 1250), (330, 1300)])
+
+    def test_queue_mark_scheduled_upsert_and_cleanup_remote_batch_idempotent(self):
+        qpath = Path(self.tmp.name) / "publish_queue.json"
+        # upsert=False 时未命中仍返回 False
+        self.assertFalse(dsp.mark_queue_item_scheduled(qpath, "YR26331", "2026-12-17 11:45", upsert=False))
+
+        # upsert=True 时自动追加 SCHEDULED 记录
+        ok = dsp.mark_queue_item_scheduled(
+            qpath,
+            "YR26331",
+            "2026-12-17 11:45",
+            upsert=True,
+            video_path="out/a.mp4",
+            cover_path="out/a.jpg",
+            product_title="冬款羽绒服",
+        )
+        self.assertTrue(ok)
+        loaded = dsp.load_publish_queue(qpath, strict=True)
+        self.assertEqual(len(loaded["items"]), 1)
+        self.assertEqual(loaded["items"][0]["sku_id"], "YR26331")
+        self.assertEqual(loaded["items"][0]["status"], "SCHEDULED")
+        self.assertEqual(loaded["items"][0]["video_path"], "out/a.mp4")
+
+        # cleanup_remote_batch 生成的 shell 命令允许目录缺失幂等成功并保留符号链接拒绝
+        pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+        cmds = []
+        pub.adb = lambda *args, **kw: cmds.append(args)
+        pub.cleanup_remote_batch("test-00000000000000000000000000000000")
+        shell_cmd = cmds[0][1]
+        self.assertIn(f'[ ! -L "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
+        self.assertIn(f'[ ! -e "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
+        self.assertIn("rm -f --", shell_cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
