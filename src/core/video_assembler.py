@@ -16,6 +16,7 @@ video_assembler.py - FFmpeg 音画物理强锁组装引擎与动态图层合成
 import os
 import sys
 import json
+import math
 import time
 import threading
 import subprocess
@@ -391,7 +392,7 @@ def build_loudness_correction_filter(
     tp_max: float,
 ) -> str:
     """导出后闭环修正滤镜：按实测偏差做增益并用真峰值限幅兜底。"""
-    limiter = round(10 ** ((float(tp_max) - 0.4) / 20.0), 3)
+    limiter = round(10 ** ((float(tp_max) - 3.0) / 20.0), 3)
     return f"volume={float(delta_db):.2f}dB,alimiter=limit={limiter}:level=false"
 
 
@@ -407,7 +408,7 @@ def build_loudnorm_audio_spec(
     此时前置轻量 alimiter（-2.0 dBFS 削尖峰）并对 dynamic 目标 I 做 +0.5 LU 保守补偿，
     配合末端安全 alimiter 确保稳定落入目标容差内且不破峰值上限。
     """
-    limiter_limit = round(10 ** ((tp_max - 0.9) / 20.0), 3)
+    limiter_limit = round(10 ** ((tp_max - 3.0) / 20.0), 3)
     pre_filter = ""
     effective_target = float(target_lufs)
     linear_safe = False
@@ -419,6 +420,8 @@ def build_loudnorm_audio_spec(
         try:
             in_i = float(measured["input_i"])
             in_tp = float(measured["input_tp"])
+            if not (math.isfinite(in_i) and math.isfinite(in_tp)):
+                raise ValueError("非有限测量值")
             gain_needed = target_lufs - in_i
             tp_after_gain = in_tp + gain_needed
             linear_safe = tp_after_gain <= tp_max
@@ -1619,7 +1622,7 @@ class VideoAssembler:
         try:
             m0 = measure_ebur128_loudness(output_mp4_path)
             loudness_measurements.append({"pass": 0, **m0})
-            for pass_i in range(1, 3):
+            for pass_i in range(1, 4):
                 cur_i = m0.get("integrated_lufs")
                 cur_tp = m0.get("true_peak_dbtp")
                 if cur_i is None:
@@ -1628,10 +1631,10 @@ class VideoAssembler:
                 tp_ok = (cur_tp is None) or (float(cur_tp) <= tp_max)
                 if abs(delta) <= 0.6 and tp_ok:
                     break
-                if tp_ok and delta < 0:
-                    delta = max(delta, -3.0)
-                else:
-                    delta = max(-3.0, min(3.0, delta))
+                if not tp_ok and delta > 0:
+                    # 真峰值已超上限时不得继续加增益，先压回峰值再谈响度
+                    delta = -0.5
+                delta = max(-3.0, min(3.0, delta))
                 if abs(delta) < 0.2 and tp_ok:
                     break
                 tmp_fix = output_mp4_path + f".loudfix{pass_i}.mp4"

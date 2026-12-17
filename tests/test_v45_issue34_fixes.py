@@ -46,6 +46,19 @@ def test_loudnorm_dynamic_high_tp_adds_prelimiter_and_compensation():
     assert lin["pre_filter"] == ""
     assert "linear=true" in lin["loudnorm_params"]
 
+    # 静音素材测量为 -inf 时必须降级单遍模式，不得把 -inf 传进 loudnorm 导致 ffmpeg 报错
+    silent = build_loudnorm_audio_spec(
+        {"input_i": "-inf", "input_tp": "-inf", "input_lra": "0.0",
+         "input_thresh": "-inf", "target_offset": "0.0"},
+        target_lufs=-10.5,
+        tp_max=-0.5,
+    )
+    assert silent["measured_valid"] is False
+    assert "measured_I=" not in silent["loudnorm_params"]
+
+    # 末端限幅必须留足 AAC 编码过冲余量（-0.5 dBTP 目标 → 实测 limit 0.668）
+    assert spec["limiter_limit"] == pytest.approx(0.668, abs=0.002)
+
 
 def test_cleanup_remote_batch_uses_android13_flat_per_file_commands():
     """Issue #34 Item 5B：Android 13 mksh 不再使用脆弱嵌套子 shell，改逐文件校验删除。"""
