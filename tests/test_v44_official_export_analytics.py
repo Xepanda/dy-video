@@ -910,6 +910,62 @@ def test_cli_merge_prev_guidance_inplace_and_missing_safe(tmp_path, capsys):
     assert g2["high_refund_skus"] == ["YR26199"]
 
 
+def test_non_finite_importer_views_and_strict_json():
+    """P1 回归：导入器对 NaN/Inf 的 views/漏斗/汇总必须降级为 None，且输出严格 JSON。"""
+    assert importer.parse_number(float("nan")) is None
+    assert importer.parse_number(float("inf")) is None
+    assert importer.parse_number("1e999") is None
+    assert importer.parse_duration(float("nan")) is None
+    assert importer.parse_rate(float("nan")) is None
+
+    funnel = importer.build_ecommerce_funnel(
+        [], [], {"views": float("nan"), "product_exposure": float("inf"),
+                 "product_clicks": float("nan"), "product_ctr": float("nan"),
+                 "click_to_pay_cvr": float("inf"), "exposure_to_pay_rate": float("nan"),
+                 "direct_gmv": float("nan"), "drainage_gmv": float("inf")})
+    assert funnel["views"] == 0.0  # NaN views 回退到罗盘合计（无作品=0），不得保留 NaN
+    assert funnel["product_exposure"] is None
+    assert funnel["product_clicks"] is None
+    assert funnel["product_ctr"] is None
+    assert funnel["click_to_pay_cvr"] is None
+    assert funnel["exposure_to_pay_rate"] is None
+    assert funnel["direct_gmv"] == 0.0
+    assert funnel["drainage_gmv"] == 0.0
+    assert funnel["net_gpm"] is None
+    assert funnel["comprehensive_gpm"] is None
+
+    summary = importer.build_account_summary(
+        [{"date": "2026-12-15", "total_plays": float("nan"), "publish_count": float("inf"),
+          "completion_5s_rate": float("nan")}],
+        [{"date": "2026-12-15", "total_followers": float("nan"), "net_fans": float("inf")}],
+        {"cover_ctr_7d": float("nan"), "avg_watch_sec_7d": 5.0},
+    )
+    assert summary["total_plays_7d"] == 0.0
+    assert summary["net_fans_7d"] == 0.0
+    assert summary["cover_ctr_7d"] is None  # 总览 NaN 不得覆盖为 NaN，趋势缺值保持 None
+    assert summary["avg_watch_sec_7d"] == 5.0
+
+    payload = {
+        "ecommerce_funnel": {
+            "views": float("nan"),
+            "product_ctr": float("nan"),
+            "click_to_pay_cvr": float("inf"),
+            "net_gpm": float("nan"),
+        },
+        "account_summary": {"total_plays_7d": float("nan"), "net_fans_7d": float("inf")},
+        "traffic_sources": [{"source": "推荐", "share": float("nan"), "views": float("inf")}],
+        "audience_profile": {"female_ratio": float("nan"), "age_over_50_ratio": float("inf")},
+        "daily_works_trend": [{"date": "2026-12-15", "completion_5s_rate": float("nan")}],
+    }
+    diag = diagnose_account_performance(payload, mode="ecommerce")
+    strict = json.dumps(diag, ensure_ascii=False, allow_nan=False)
+    assert "NaN" not in strict and "Infinity" not in strict
+    assert diag["metrics"]["fan"]["dimensions_used"] == []
+    assert diag["metrics"]["fan"]["fan_profile"]["female_ratio"] is None
+    assert diag["metrics"]["traffic"]["items"][0]["share"] is None
+    assert diag["metrics"]["account_summary"]["total_plays_7d"] is None
+
+
 def test_scorer_blocks_lowercase_high_refund_sku_after_uppercase_merge():
     """大小写契约一致：guidance 大写化黑名单后，下游评分器对小写候选 SKU 仍强制拦截。"""
     from src.tools.jiuyifang_product_scorer import score_jiuyifang_candidates
@@ -933,3 +989,28 @@ def test_scorer_blocks_lowercase_high_refund_sku_after_uppercase_merge():
     assert any("高退款" in r for r in ranked[0]["block_reasons"])
     assert any("penalize_skus" in r for r in ranked[0]["breakdown"]["history_feedback"]["reasons"])
 
+
+
+def test_duplicate_exports_do_not_inflate_totals(tmp_path):
+    order = ["O1", "商品", "订单付款", 139.9]
+    _write_xlsx(tmp_path / "buyin_orders_test.xlsx",
+                ["订单号", "商品名称", "订单状态", "成交金额"],
+                [order, order, ["合计", "", "订单付款", 279.8]])
+    _write_xlsx(tmp_path / "creator_works_7d_test.xlsx", ["日期", "总播放量"],
+                [["2026/12/02", 100], ["2026-12-02 00:00", 100], ["合计", 200]])
+    data = importer.build_payload(export_dir=str(tmp_path))
+    assert data["ecommerce_funnel"]["net_paid_gmv"] == pytest.approx(139.9)
+    assert data["account_summary"]["total_plays_7d"] == 100
+    assert len(data["daily_works_trend"]) == 1
+
+
+def test_order_identity_and_ambiguous_exports():
+    headers = ["订单号", "子订单号", "商品ID", "成交金额"]
+    rows = [["A", "1", "P", 10], ["A", "2", "P", 10], ["B", "3", "P", 10]]
+    assert len(importer.parse_buyin_orders(headers, rows + rows)) == 3
+    with pytest.raises(ValueError, match="歧义"):
+        importer.parse_buyin_orders(headers, rows + [["A", "1", "P", 20]])
+    with pytest.raises(ValueError, match="歧义"):
+        importer.parse_buyin_orders(["商品名称", "成交金额"], [["商品", 10]] * 2)
+    with pytest.raises(ValueError, match="冲突"):
+        importer.parse_works_7d(["日期", "总播放量"], [["2026-12-01", 1], ["2026-12-01", 2]])

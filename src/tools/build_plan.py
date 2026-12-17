@@ -323,6 +323,17 @@ def build_blocks(segments: List[Dict[str, Any]],
 
         clean.append(dict(s, text=text))
 
+    # 需求 3：无任何商品语义类目命中的句子（如「他们坐船跟我们坐船有什么区别」）
+    # 与商品无关，不得借合并块夹带进入成片——逐句淘汰而不是只在块级判空。
+    semantic_clean: List[Dict[str, Any]] = []
+    for s in clean:
+        seg_cats = _classify(s.get("text", ""), prod_ctx=prod_ctx)
+        if not seg_cats:
+            rejected.append({**s, "reason": "无商品语义闲聊（无任何漏斗类目命中）"})
+            continue
+        semantic_clean.append(s)
+    clean = semantic_clean
+
     blocks: List[Dict[str, Any]] = []
     multi = any(s.get("source_file") for s in clean)
     if multi:
@@ -847,57 +858,293 @@ def _extract_product_context(spec_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_SAFE_CTA_CATEGORIES = (
+    "鹅绒服", "羽绒服", "雪地靴", "马丁靴", "针织衫", "打底衫", "阔腿裤",
+    "半身裙", "连衣裙", "牛仔裤", "毛衣", "开衫", "大衣", "外套", "卫衣",
+    "裤子", "半裙", "女鞋", "棉服",
+)
+
+
+def _clean_product_title_for_copy(text: str) -> str:
+    """剔除 SKU 码、品牌前缀、克重规格碎片，避免派生 Hook/CTA 出现 `120g12` 残词。"""
+    s = str(text or "").strip()
+    s = re.sub(r"(?i)\b[A-Za-z]{1,4}\d{3,6}\b", " ", s)
+    s = re.sub(r"CONCISETXM|【唐小木】|唐小木", " ", s)
+    s = re.sub(r"充绒[\s\d.gG克/+~-]+", " ", s)
+    s = re.sub(r"\b\d+(?:\.\d+)?\s*(?:g|G|克|cm|CM|mm)\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ·-_，,。")
+    return s
+
+
+def _extract_safe_category_noun(full_text: str) -> Optional[str]:
+    for kw in _SAFE_CTA_CATEGORIES:
+        if kw in full_text:
+            return kw
+    return None
+
+
 def _derive_hook_text(spec_data: Dict[str, Any]) -> str:
-    """Hook 标题卡文案派生（2026-10-26：消除爆款款硬编码，零硬编码泛化）。
+    """Hook 标题卡文案派生（V4.5：防半词/规格截断 + 人群/痛点钩子兜底）。
 
     优先级：spec.options.hook_card_text 显式指定
-          → 商品名两行拼接（title_line1 · title_line2）。
-    720×168 卡片 / 40px 字号下 16 字可完整展示。超长时避免单字斩断。
+          → 清洗规格噪声后的完整核心款名 + 卖点钩子（≤16 字，绝不截出 `充绒`/`120g12`）。
     """
     opts = spec_data.get("options", {}) or {}
     explicit = str(opts.get("hook_card_text") or "").strip()
     if explicit:
         return explicit[:16]
     product = spec_data.get("product", {}) or {}
-    l1 = str(product.get("title_line1") or "").strip()
-    l2 = str(product.get("title_line2") or "").strip()
+    raw_name = str(product.get("name") or "").strip()
+    l1 = _clean_product_title_for_copy(product.get("title_line1") or "")
+    l2 = _clean_product_title_for_copy(product.get("title_line2") or "")
+    full_clean = _clean_product_title_for_copy(raw_name or f"{l1} {l2}")
+    cat = _extract_safe_category_noun(f"{raw_name} {l1} {l2}")
+
+    if full_clean and len(full_clean.replace(" ", "")) <= 12:
+        core = full_clean.replace(" ", "")
+        if cat in ("鹅绒服", "羽绒服", "大衣", "外套"):
+            cand = f"{core}·显瘦不臃肿"
+            if len(cand) <= 16:
+                return cand
+        elif cat in ("雪地靴", "马丁靴", "女鞋"):
+            cand = f"{core}·保暖显腿直"
+            if len(cand) <= 16:
+                return cand
+        return core
     if l1 and l2:
-        full_joined = f"{l1}{l2}"
-        # 优先防半词截断：若原始商品名本身 <= 16 字，直接完整展示而非被 title_line1 劈断
-        if len(full_joined) <= 16:
-            return full_joined
-        combined = f"{l1} · {l2}"
-        if len(combined) <= 16:
-            return combined
-        if len(l1) <= 16:
-            return l1
-        return l1[:16]
-    if l1 or l2:
-        cand = l1 or l2
-        return cand[:16]
-    return "今晚必看爆款"
+        joined = f"{l1}{l2}".replace(" ", "")
+        if len(joined) <= 16:
+            return joined
+    if cat:
+        if cat in ("鹅绒服", "羽绒服"):
+            return f"显瘦不臃肿·实穿{cat}"[:16]
+        if cat in ("雪地靴", "马丁靴", "女鞋"):
+            return f"保暖显腿直·冬季{cat}"[:16]
+        return f"显瘦百搭·实穿{cat}"[:16]
+    if l1:
+        return l1.replace(" ", "")[:16]
+    return "显瘦实穿·冬季穿搭推荐"
 
 
 def _derive_cta_text(spec_data: Dict[str, Any]) -> str:
-    """片尾 CTA 文案派生（2026-10-26）：优先 spec.options.cta_text；
-    否则按商品名生成行动召唤。480×100 徽章 / 28px 字号下 14 字内。"""
+    """片尾 CTA 文案派生（V4.5：优先完整品类词，杜绝 `看120g12` / `看版羽绒服` 残词截断）。"""
     opts = spec_data.get("options", {}) or {}
     explicit = str(opts.get("cta_text") or "").strip()
     if explicit:
         return explicit[:14]
     product = spec_data.get("product", {}) or {}
-    l1 = str(product.get("title_line1") or "").strip()
-    l2 = str(product.get("title_line2") or "").strip()
-    name = l2 or l1
-    if name:
-        cand = f"戳左下方小黄车看{name}"
+    raw_all = " ".join(
+        str(product.get(k) or "").strip()
+        for k in ("name", "title", "title_line1", "title_line2")
+        if str(product.get(k) or "").strip()
+    )
+    cat = _extract_safe_category_noun(raw_all)
+    if cat:
+        cand = f"点左下角小黄车看同款{cat}"
         if len(cand) <= 14:
             return cand
-        for kw in ("毛衣", "开衫", "针织衫", "大衣", "外套", "羽绒服", "卫衣", "裤子", "半裙"):
-            if kw in name or kw in l1:
-                return f"戳左下方小黄车看{kw}"
-        return cand[:14]
-    return "戳左下方小黄车查看上身搭配"
+        return f"戳左下角小黄车看{cat}"[:14]
+    clean = _clean_product_title_for_copy(product.get("title_line1") or product.get("name") or "")
+    clean_compact = clean.replace(" ", "")
+    if clean_compact and len(f"戳左下角小黄车看{clean_compact}") <= 14:
+        return f"戳左下角小黄车看{clean_compact}"
+    return "点左下角小黄车看同款穿搭"
+
+
+def _split_text_by_ratio(text: str, ratio: float) -> Tuple[str, str]:
+    t = str(text or "")
+    if not t:
+        return "", ""
+    if len(t) == 1:
+        return t, ""
+    cut = int(round(len(t) * max(0.0, min(1.0, ratio))))
+    cut = max(1, min(len(t) - 1, cut))
+    return t[:cut], t[cut:]
+
+
+def _clip_segments(clip: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = clip.get("segments") or clip.get("text_segments") or []
+    segs: List[Dict[str, Any]] = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        try:
+            st = float(s.get("start", s.get("st", 0.0)))
+            ed = float(s.get("end", st))
+        except (TypeError, ValueError):
+            continue
+        if ed > st:
+            segs.append({"start": st, "end": ed, "text": str(s.get("text", "") or "")})
+    segs.sort(key=lambda x: x["start"])
+    return segs
+
+
+def _text_for_range(segs: List[Dict[str, Any]], st: float, ed: float) -> str:
+    parts = [
+        s["text"] for s in segs
+        if s["end"] > st + 0.02 and s["start"] < ed - 0.02 and s["text"]
+    ]
+    return "，".join(parts).strip("，")
+
+
+def _clip_visual_signature(clip: Dict[str, Any]) -> Tuple[Any, ...]:
+    return (
+        round(float(clip.get("zoom", 1.0) or 1.0), 3),
+        str(clip.get("effect", "none") or "none"),
+        str(clip.get("source_file", "") or ""),
+    )
+
+
+def _has_visual_change(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    if _clip_visual_signature(a) != _clip_visual_signature(b):
+        return True
+    try:
+        gap = float(b.get("st", 0.0)) - float(a.get("end", 0.0))
+        if abs(gap) > 0.05:
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _pick_alt_zoom(prev_zoom: float, z_max: float) -> float:
+    z_max = max(1.0, float(z_max or 1.35))
+    prev = float(prev_zoom or 1.0)
+    cands = sorted({round(min(z_max, max(1.0, c)), 3) for c in (1.0, 1.12, 1.3)})
+    feasible = [c for c in cands if abs(c - prev) >= 0.08]
+    if feasible:
+        return min(feasible, key=lambda c: abs(c - prev))
+    if prev >= (1.0 + z_max) / 2.0:
+        return 1.0
+    return round(min(z_max, prev + 0.12), 3)
+
+
+def enforce_opening_pacing_cuts(
+    clips: List[Dict[str, Any]],
+    constraints: Optional[Dict[str, Any]] = None,
+    *,
+    min_subclip_sec: float = 1.8,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """V4.5 开场 0–10s 强制快切门禁：消除 `首镜 > 4.5s` 或 `0–10s < 2 切` 的催眠长镜。"""
+    if not clips:
+        return clips, []
+    pc = (((constraints or {}).get("slicing_rules") or {}).get("pacing_curve") or {})
+    max_first_sec = float(pc.get("opening_max_first_shot_sec", 4.5) or 4.5)
+    min_cuts_10s = int(pc.get("opening_min_cuts_0_10s", 2) or 2)
+    z_max = float(((constraints or {}).get("zoom_effect") or {}).get("max_zoom", 1.35) or 1.35)
+    notes: List[str] = []
+    out = [dict(c) for c in clips]
+
+    def _cuts_in_10s(seq: List[Dict[str, Any]]) -> int:
+        acc = 0.0
+        cuts = 0
+        for idx in range(len(seq) - 1):
+            c = seq[idx]
+            acc += float(c.get("dur") or (float(c["end"]) - float(c["st"])))
+            if acc > 10.0 + 1e-6:
+                break
+            if _has_visual_change(c, seq[idx + 1]):
+                cuts += 1
+        return cuts
+
+    def _split_clip_at(seq: List[Dict[str, Any]], idx: int, split_dur: float) -> bool:
+        c = seq[idx]
+        st = float(c["st"])
+        ed = float(c["end"])
+        dur = ed - st
+        if dur < min_subclip_sec * 2.0:
+            return False
+        cut_dur = max(min_subclip_sec, min(split_dur, dur - min_subclip_sec))
+        target_mid = st + cut_dur
+        mid = round(target_mid, 3)
+        segs = _clip_segments(c)
+        if segs:
+            bounds = sorted(
+                {round(s["start"], 3) for s in segs} | {round(s["end"], 3) for s in segs}
+            )
+            feasible = [
+                b for b in bounds
+                if (b - st) >= min_subclip_sec - 1e-6 and (ed - b) >= min_subclip_sec - 1e-6
+            ]
+            if feasible:
+                mid = round(min(feasible, key=lambda b: abs(b - target_mid)), 3)
+        left = dict(c)
+        left["end"] = mid
+        left["dur"] = round(mid - st, 3)
+        right = dict(c)
+        right["st"] = mid
+        right["dur"] = round(ed - mid, 3)
+
+        full_text = str(c.get("full_text") or c.get("text") or "")
+        if segs:
+            l_text = _text_for_range(segs, st, mid)
+            r_text = _text_for_range(segs, mid, ed)
+            if not l_text and not r_text:
+                ratio = (mid - st) / dur if dur > 0 else 0.5
+                l_text, r_text = _split_text_by_ratio(full_text, ratio)
+        else:
+            ratio = (mid - st) / dur if dur > 0 else 0.5
+            l_text, r_text = _split_text_by_ratio(full_text, ratio)
+
+        for part, txt in ((left, l_text), (right, r_text)):
+            part["full_text"] = txt
+            part["text"] = txt
+            part["desc"] = (txt[:24] + "…") if len(txt) > 24 else txt
+            if segs:
+                pst, ped = float(part["st"]), float(part["end"])
+                part["text_segments"] = [
+                    {"start": s["start"], "end": s["end"], "text": s["text"]}
+                    for s in segs if s["end"] > pst + 0.02 and s["start"] < ped - 0.02
+                ]
+        left["is_hook"] = bool(c.get("is_hook", False))
+        right["is_hook"] = False
+        left_zoom = round(min(z_max, max(1.0, float(left.get("zoom", 1.0) or 1.0))), 3)
+        left["zoom"] = left_zoom
+        right_zoom = _pick_alt_zoom(left_zoom, z_max)
+        right["zoom"] = right_zoom
+        if abs(right_zoom - left_zoom) < 0.05:
+            right["effect"] = "hflip" if str(left.get("effect", "none")) != "hflip" else "none"
+        seq[idx:idx + 1] = [left, right]
+        return True
+
+    # 1) 首镜超长强制切分（确保首镜 <= max_first_sec）
+    guard = 0
+    while guard < 3 and out and float(out[0].get("dur") or (float(out[0]["end"]) - float(out[0]["st"]))) > max_first_sec:
+        guard += 1
+        target_d = min(3.2, max_first_sec - 0.5)
+        if _split_clip_at(out, 0, target_d):
+            notes.append(f"V4.5开场门禁：首镜超 {max_first_sec:.1f}s，已自动切分为 {out[0]['dur']:.2f}s + {out[1]['dur']:.2f}s")
+        else:
+            break
+
+    # 2) 前 10 秒有效画面切点数不足时，切分落在前 10s 内最长的片段
+    guard2 = 0
+    while guard2 < 4 and _cuts_in_10s(out) < min_cuts_10s:
+        guard2 += 1
+        acc = 0.0
+        best_idx = None
+        best_dur = 0.0
+        for idx, c in enumerate(out):
+            dur = float(c.get("dur") or (float(c["end"]) - float(c["st"])))
+            if acc >= 10.0:
+                break
+            if dur >= min_subclip_sec * 2.0 and dur > best_dur:
+                best_dur = dur
+                best_idx = idx
+            acc += dur
+        if best_idx is None:
+            break
+        if _split_clip_at(out, best_idx, best_dur / 2.0):
+            notes.append(f"V4.5开场门禁：0–10s 有效画面切点不足 {min_cuts_10s}，已切分第 {best_idx + 1} 镜（原 {best_dur:.2f}s）")
+        else:
+            break
+
+    if notes:
+        for i, c in enumerate(out, 1):
+            cat = str(c.get("category") or "clip")
+            c["id"] = f"c{i:02d}_{cat}"
+            c["is_hook"] = (i == 1) and bool(c.get("is_hook", False) or i == 1)
+    return out, notes
 
 
 def build_plan(
@@ -1407,6 +1654,15 @@ def build_plan(
             "desc": (b.get("text", "")[:24] + "…") if len(b.get("text", "")) > 24 else b.get("text", ""),
             "full_text": b.get("text", ""),
         }
+        _b_segs = [
+            {"start": round(float(s.get("start", 0.0) or 0.0), 3),
+             "end": round(float(s.get("end", 0.0) or 0.0), 3),
+             "text": str(s.get("text", "") or "")}
+            for s in (b.get("segments") or [])
+            if isinstance(s, dict)
+        ]
+        if _b_segs:
+            clip["text_segments"] = _b_segs
 
         if b.get("source_file"):
             clip["source_file"] = b["source_file"]
@@ -1435,6 +1691,12 @@ def build_plan(
 
     if not clips:
         raise ValueError("未能在素材中选出任何合规分镜块（可能全部命中黑名单）")
+
+    # V4.5 开场 0–10s 强制快切门禁：消除 12s 零切点催眠开场
+    clips, _opening_notes = enforce_opening_pacing_cuts(clips, constraints)
+    if _opening_notes:
+        meta["notes"].extend(_opening_notes)
+        total = round(sum(float(c.get("dur") or (float(c["end"]) - float(c["st"]))) for c in clips), 2)
 
     # ————————————————————————————————————————————————————————————
     # 特效决策（2026-10-24）：effect 从"写死常量"改为**决策变量**

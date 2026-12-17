@@ -29,6 +29,7 @@ OUT_W = 1080
 OUT_H = 1440  # 抖音竖版封面官方标准 3:4（与 9:16 1080x1920 视频独立）
 
 FONT_BOLD = "C:/Windows/Fonts/msyhbd.ttc" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_REG = "C:/Windows/Fonts/msyh.ttc" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_HEAVY = "C:/Windows/Fonts/simhei.ttf" if os.name == "nt" else FONT_BOLD
 
 # 配色常数（1:1 复刻 MIXCITY 示例图，2026-10-20 采样校准）
@@ -58,6 +59,40 @@ DEFAULTS = {
             "title_bottom_margin_px": 180,   # V4.3 底部留白（避让抖音主页播放数角标）
             "scrim_top_ratio": 0.0,
             "scrim_bottom_ratio": 0.0,
+        },
+        "editorial_sash": {
+            "sash_top_y": 1010,
+            "sash_bottom_y": 1255,
+            "sash_bg_color": "#161311",
+            "sash_bg_alpha": 192,
+            "accent_line_color": "#DFC59B",
+            "title_color": "#FAF7F2",
+            "highlight_color": "#F3D08B",
+            "subtitle_color": "#D8D1C8",
+            "title_font_size": 68,
+            "subtitle_font_size": 36,
+            "max_title_chars": 10,
+            "max_subtitle_chars": 16,
+            "brand_watermark": "唐小木 · 实穿志",
+        },
+        "clean_frame_card": {
+            "split_y": 1090,
+            "card_bg_color": "#EFE9DC",
+            "footer_strip_y": 1315,
+            "footer_strip_color": "#DDD4C5",
+            "divider_color": "#2B2522",
+            "title_color": "#1E1A17",
+            "highlight_color": "#B5442E",
+            "subtitle_color": "#6B625B",
+            "title_font_size": 66,
+            "subtitle_font_size": 34,
+            "max_title_chars": 10,
+            "max_subtitle_chars": 16,
+            "series_prefix": "唐小木实穿",
+        },
+        "ab_race": {
+            "styles": ["editorial_sash", "clean_frame_card"],
+            "min_samples_per_arm": 10,
         },
     },
     "text": {
@@ -89,6 +124,173 @@ DEFAULTS = {
 def _hex_to_rgb(h: str) -> Tuple[int, int, int]:
     h = h.lstrip("#")
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def resolve_cover_style_ab(
+    style_spec: Optional[str],
+    *,
+    seed: Optional[str] = None,
+    slot_index: Optional[int] = None,
+    date_str: Optional[str] = None,
+    ab_cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[str]]:
+    """解析封面样式；当 style_spec 为 ab_race/auto_ab 时确定性交替返回方案 A/B。"""
+    raw = str(style_spec or "gold_template").strip()
+    if raw not in ("ab_race", "auto_ab"):
+        return raw, None
+    cfg = {**DEFAULTS["cover"]["ab_race"], **(ab_cfg or {})}
+    arms = [str(s).strip() for s in (cfg.get("styles") or []) if str(s).strip()]
+    if not arms:
+        arms = ["editorial_sash", "clean_frame_card"]
+    _ = int(cfg.get("min_samples_per_arm", 10) or 10)
+    idx = 0
+    if slot_index is not None or date_str:
+        day_num = 0
+        if date_str:
+            import re as _re
+            nums = _re.findall(r"\d+", str(date_str))
+            if nums:
+                day_num = int(nums[-1])
+        idx = (day_num + int(slot_index or 0)) % len(arms)
+    elif seed:
+        import hashlib
+        digest = hashlib.sha256(str(seed).encode("utf-8")).digest()
+        idx = digest[0] % len(arms)
+    return arms[idx], "ab_race"
+
+
+def _strip_spec_noise(text: str) -> str:
+    import re as _re
+    s = str(text or "").strip()
+    s = _re.sub(r"(?i)\b[A-Za-z]{1,4}\d{3,6}\b", " ", s)
+    s = _re.sub(r"CONCISETXM|【唐小木】|唐小木", " ", s)
+    s = _re.sub(r"充绒[\s\d.gG克/+~-]+", " ", s)
+    s = _re.sub(r"\b\d+(?:\.\d+)?\s*(?:g|G|克|cm|CM|mm)\b", " ", s)
+    s = _re.sub(r"\s+", " ", s).strip(" ·-_，,。")
+    return s
+
+
+def derive_cover_vi_copy(
+    product_info: Dict[str, Any],
+    *,
+    max_title_chars: int = 9,
+    max_subtitle_chars: int = 16,
+    series_prefix: str = "唐小木实穿",
+) -> Dict[str, Any]:
+    """为新版 VI 封面派生高 CTR 主标、高亮词、事实副标与品类标签（杜绝裸商品名残词）。"""
+    info = product_info or {}
+    raw_name = " ".join(
+        str(info.get(k) or "").strip()
+        for k in ("name", "title", "title_line1", "title_line2")
+        if str(info.get(k) or "").strip()
+    )
+    clean_name = _strip_spec_noise(
+        str(info.get("name") or info.get("title_line1") or raw_name)
+    )
+    explicit_title = str(info.get("cover_hook_title") or "").strip()
+    explicit_hl = str(info.get("cover_highlight_span") or "").strip()
+    explicit_sub = str(info.get("cover_subtitle") or "").strip()
+    explicit_series = str(info.get("cover_series_tag") or "").strip()
+
+    # 品类色点与默认系列签
+    if any(k in raw_name for k in ("雪地靴", "马丁靴", "靴", "女鞋", "鞋")):
+        cat_label = "冬季女鞋实穿 · 靴履"
+        cat_short = "雪地靴" if "雪地靴" in raw_name else "冬季女鞋"
+        dot_rgb = (184, 93, 67)
+        default_title, default_hl, formula = "厚底保暖巨显腿直", "显腿直", "benefit_number"
+        if "4.5" in raw_name or "增高" in raw_name:
+            default_title, default_hl = "增高4.5cm显腿直", "增高4.5cm"
+    elif any(k in raw_name for k in ("鹅绒", "羽绒", "鸭绒", "棉服")):
+        cat_label = "冬日显瘦实测 · 羽绒"
+        cat_short = "鹅绒服" if "鹅绒" in raw_name else "羽绒服"
+        dot_rgb = (200, 155, 91)
+        if "黑天鹅" in raw_name or "收腰" in raw_name:
+            default_title, default_hl, formula = "不系腰带像小裙子", "像小裙子", "contrast_wear"
+        elif "短款" in raw_name or "花苞" in raw_name:
+            default_title, default_hl, formula = "小个子短款显比例", "显比例", "audience_result"
+        elif "长款" in raw_name or "童话镇" in raw_name:
+            default_title, default_hl, formula = "160穿长款巨显高", "巨显高", "audience_result"
+        else:
+            default_title, default_hl, formula = "告别臃肿真显腰身", "真显腰身", "pain_point_fix"
+    elif any(k in raw_name for k in ("大衣", "毛呢", "羊毛", "羊绒", "外套")):
+        cat_label = "秋冬质感穿搭 · 外套"
+        cat_short = "大衣" if "大衣" in raw_name else "保暖外套"
+        dot_rgb = (92, 110, 88)
+        default_title, default_hl, formula = "通勤显瘦气质外套", "显瘦气质", "pain_point_fix"
+    elif any(k in raw_name for k in ("针织", "毛衣", "打底", "开衫")):
+        cat_label = "冬日内搭实穿 · 针织"
+        cat_short = "针织内搭"
+        dot_rgb = (146, 114, 92)
+        default_title, default_hl, formula = "软糯显瘦百搭内搭", "软糯显瘦", "pain_point_fix"
+    else:
+        cat_label = "冬日显瘦实测 · 穿搭"
+        cat_short = "质感穿搭"
+        dot_rgb = (200, 155, 91)
+        default_title, default_hl, formula = "显瘦好搭实穿推荐", "显瘦好搭", "pain_point_fix"
+
+    title = (explicit_title or default_title)[:max_title_chars]
+    hl = explicit_hl if explicit_hl and explicit_hl in title else (default_hl if default_hl in title else "")
+    if explicit_title:
+        formula = str(info.get("cover_hook_formula") or "custom_hook")
+
+    if explicit_sub:
+        subtitle = explicit_sub[:max_subtitle_chars]
+    else:
+        short_name = clean_name.replace(" ", "")[:9] or cat_short
+        if "95" in raw_name and "鹅绒" in raw_name and "95" not in short_name:
+            subtitle = f"{short_name} · 95白鹅绒"
+        elif "90" in raw_name and "鹅绒" in raw_name and "90" not in short_name:
+            subtitle = f"{short_name} · 90白鹅绒"
+        elif "羊毛领" in raw_name and "羊毛领" not in short_name:
+            subtitle = f"{short_name} · 可拆羊毛领"
+        elif "雪地靴" in raw_name:
+            subtitle = f"{short_name} · 加绒正码拍"
+        else:
+            subtitle = f"{short_name} · 实穿显瘦"
+        subtitle = subtitle[:max_subtitle_chars]
+
+    return {
+        "title": title,
+        "highlight": hl,
+        "subtitle": subtitle,
+        "series_a": explicit_series or cat_label,
+        "series_b": explicit_series or f"{series_prefix} · {cat_short}",
+        "dot_rgb": dot_rgb,
+        "formula": formula,
+        "lookbook_no": str(info.get("lookbook_no") or "").strip(),
+    }
+
+
+def _draw_highlighted_line(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    text: str,
+    highlight: str,
+    font: ImageFont.FreeTypeFont,
+    base_color: Tuple[int, ...],
+    hl_color: Tuple[int, ...],
+    center_x: Optional[float] = None,
+) -> Tuple[float, float]:
+    """渲染单行文字并对 highlight 子串做强调色点亮，返回 (start_x, total_width)。"""
+    if highlight and highlight in text:
+        idx = text.index(highlight)
+        parts = [
+            (text[:idx], base_color),
+            (highlight, hl_color),
+            (text[idx + len(highlight):], base_color),
+        ]
+    else:
+        parts = [(text, base_color)]
+    total_w = sum(draw.textlength(p, font=font) for p, _ in parts if p)
+    start_x = (center_x - total_w / 2.0) if center_x is not None else x
+    cur_x = start_x
+    for seg, col in parts:
+        if not seg:
+            continue
+        draw.text((cur_x, y), seg, font=font, fill=col)
+        cur_x += draw.textlength(seg, font=font)
+    return start_x, total_w
 
 
 def _load_constraints(path: str = None) -> Dict[str, Any]:
@@ -289,11 +491,27 @@ class MixCityCoverRenderer:
         if not os.path.exists(base_frame_path):
             raise FileNotFoundError(f"底图文件未找到: {base_frame_path}")
 
-        style = str(cover_style or self.cover_c.get("cover_style") or "gold_template")
+        raw_style = str(cover_style or self.cover_c.get("cover_style") or "gold_template")
+        style, ab_experiment = resolve_cover_style_ab(
+            raw_style,
+            seed=str(product_info.get("ab_seed") or product_info.get("sku")
+                     or product_info.get("name") or base_frame_path),
+            slot_index=product_info.get("slot_index"),
+            date_str=product_info.get("publish_date"),
+            ab_cfg=self.cover_c.get("ab_race") or {},
+        )
         if style == "clean_natural":
             return self._render_clean_natural(
                 base_frame_path, brand_info, product_info,
                 output_path, meta_output_path)
+        if style == "editorial_sash":
+            return self._render_editorial_sash(
+                base_frame_path, brand_info, product_info,
+                output_path, meta_output_path, ab_experiment=ab_experiment)
+        if style == "clean_frame_card":
+            return self._render_clean_frame_card(
+                base_frame_path, brand_info, product_info,
+                output_path, meta_output_path, ab_experiment=ab_experiment)
 
         out_w, out_h = self.out_w, self.out_h
         base = Image.open(base_frame_path).convert("RGBA")
@@ -736,6 +954,244 @@ class MixCityCoverRenderer:
                 json.dump(meta, f, ensure_ascii=False, indent=2)
 
         print(f"[COVER v2] 自然帧封面已生成（clean_natural，标题 {len(title)} 字）: {output_path}")
+        return output_path, meta
+
+    # ------------------------------------------------------------ V4.5 方案 A：高定杂志腰封流
+
+    def _render_editorial_sash(
+        self,
+        base_frame_path: str,
+        brand_info: Dict[str, str],
+        product_info: Dict[str, Any],
+        output_path: str,
+        meta_output_path: str = None,
+        ab_experiment: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """方案 A：高定杂志腰封流（`editorial_sash`，3:4 1080×1440）。"""
+        cfg = {**DEFAULTS["cover"]["editorial_sash"],
+               **(self.cover_c.get("editorial_sash", {}) or {})}
+        out_w, out_h = self.out_w, self.out_h
+        base = Image.open(base_frame_path).convert("RGBA")
+        if base.size != (out_w, out_h):
+            base = ImageOps.fit(base, (out_w, out_h), method=Image.LANCZOS,
+                                centering=(0.5, 0.25))
+
+        copy = derive_cover_vi_copy(
+            product_info,
+            max_title_chars=int(cfg.get("max_title_chars", 9) or 9),
+            max_subtitle_chars=int(cfg.get("max_subtitle_chars", 16) or 16),
+        )
+        overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(overlay)
+
+        # 1. 左上系列角标胶囊（避让右上角官方置顶/合集角标）
+        f_pill = ImageFont.truetype(FONT_BOLD, 30)
+        pill_txt = copy["series_a"]
+        pw = int(d.textlength(pill_txt, font=f_pill)) + 68
+        pill_box = [44, 48, min(out_w - 44, 44 + pw), 106]
+        d.rounded_rectangle(pill_box, radius=29, fill=(255, 255, 255, 228))
+        d.ellipse([66, 69, 82, 85], fill=copy["dot_rgb"] + (255,))
+        d.text((94, 58), pill_txt, font=f_pill, fill=(30, 26, 23, 255))
+
+        # 2. 底部杂志磨砂腰封（严格锁死坐标，底部留白 >= 185px 避让左下角播放数）
+        sash_top = int(cfg.get("sash_top_y", 1010) or 1010)
+        sash_bot = int(cfg.get("sash_bottom_y", 1255) or 1255)
+        bg_rgb = _hex_to_rgb(str(cfg.get("sash_bg_color", "#161311")))
+        bg_alpha = max(0, min(255, int(cfg.get("sash_bg_alpha", 192) or 192)))
+        accent_rgb = _hex_to_rgb(str(cfg.get("accent_line_color", "#DFC59B")))
+        title_rgb = _hex_to_rgb(str(cfg.get("title_color", "#FAF7F2")))
+        hl_rgb = _hex_to_rgb(str(cfg.get("highlight_color", "#F3D08B")))
+        sub_rgb = _hex_to_rgb(str(cfg.get("subtitle_color", "#D8D1C8")))
+
+        sash_box = [44, sash_top, out_w - 44, sash_bot]
+        d.rounded_rectangle(sash_box, radius=18, fill=bg_rgb + (bg_alpha,))
+        d.rectangle([64, sash_top, out_w - 64, sash_top + 4], fill=accent_rgb + (255,))
+
+        title_size = int(cfg.get("title_font_size", 68) or 68)
+        sub_size = int(cfg.get("subtitle_font_size", 36) or 36)
+        max_line_w = (out_w - 128)
+        f_main = ImageFont.truetype(FONT_BOLD, title_size)
+        while title_size > 46 and d.textlength(copy["title"], font=f_main) > max_line_w:
+            title_size -= 2
+            f_main = ImageFont.truetype(FONT_BOLD, title_size)
+        f_sub = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, sub_size)
+        while sub_size > 26 and d.textlength(copy["subtitle"], font=f_sub) > max_line_w:
+            sub_size -= 2
+            f_sub = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, sub_size)
+
+        _draw_highlighted_line(
+            d, 0, sash_top + 34, copy["title"], copy["highlight"], f_main,
+            title_rgb + (255,), hl_rgb + (255,), center_x=out_w / 2.0,
+        )
+        sub_w = d.textlength(copy["subtitle"], font=f_sub)
+        d.text(((out_w - sub_w) / 2.0, sash_top + 148), copy["subtitle"],
+               font=f_sub, fill=sub_rgb + (255,))
+
+        # 3. 右下极简品牌落款（远离左下角播放数区）
+        wm = str(cfg.get("brand_watermark", "唐小木 · 实穿志") or "").strip()
+        if wm:
+            f_wm = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, 24)
+            wm_w = d.textlength(wm, font=f_wm)
+            d.text((out_w - 44 - wm_w, sash_bot + 31), wm, font=f_wm, fill=title_rgb + (185,))
+
+        final_img = Image.alpha_composite(base, overlay).convert("RGB")
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        final_img.save(output_path, "JPEG", quality=95)
+
+        meta: Dict[str, Any] = {
+            "canvas": [out_w, out_h],
+            "aspect_ratio": self.aspect_ratio,
+            "cover_style": "editorial_sash",
+            "ab_experiment": ab_experiment,
+            "cover_hook_formula": copy["formula"],
+            "safe_zone": {
+                "play_count_bottom_left_clear": sash_bot <= 1275,
+                "bottom_margin_px": out_h - sash_bot,
+            },
+            "elements": {
+                "brand_en": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+                "brand_cn": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+                "series_pill": {"box": pill_box, "text": pill_txt},
+                "sash": {"box": sash_box},
+                "product_name": {
+                    "line1": copy["title"],
+                    "line2": copy["subtitle"],
+                    "highlight": copy["highlight"],
+                    "top_y": sash_top,
+                    "bottom_y": sash_bot,
+                    "bottom_margin_px": out_h - sash_bot,
+                    "font_size": title_size,
+                    "vi_style": "editorial_sash",
+                },
+            },
+        }
+        if meta_output_path:
+            os.makedirs(os.path.dirname(os.path.abspath(meta_output_path)), exist_ok=True)
+            with open(meta_output_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        print(f"[COVER v4.5] 方案 A 高定杂志腰封封面已生成（editorial_sash）: {output_path}")
+        return output_path, meta
+
+    # ------------------------------------------------------------ V4.5 方案 B：极简留白卡片杂志流
+
+    def _render_clean_frame_card(
+        self,
+        base_frame_path: str,
+        brand_info: Dict[str, str],
+        product_info: Dict[str, Any],
+        output_path: str,
+        meta_output_path: str = None,
+        ab_experiment: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """方案 B：极简留白卡片杂志流（`clean_frame_card`，3:4 1080×1440）。"""
+        cfg = {**DEFAULTS["cover"]["clean_frame_card"],
+               **(self.cover_c.get("clean_frame_card", {}) or {})}
+        out_w, out_h = self.out_w, self.out_h
+        split_y = int(cfg.get("split_y", 1090) or 1090)
+        footer_y = int(cfg.get("footer_strip_y", 1315) or 1315)
+        card_bg = _hex_to_rgb(str(cfg.get("card_bg_color", "#EFE9DC")))
+        footer_bg = _hex_to_rgb(str(cfg.get("footer_strip_color", "#DDD4C5")))
+        divider_rgb = _hex_to_rgb(str(cfg.get("divider_color", "#2B2522")))
+        title_rgb = _hex_to_rgb(str(cfg.get("title_color", "#1E1A17")))
+        hl_rgb = _hex_to_rgb(str(cfg.get("highlight_color", "#B5442E")))
+        sub_rgb = _hex_to_rgb(str(cfg.get("subtitle_color", "#6B625B")))
+        series_prefix = str(cfg.get("series_prefix", "唐小木实穿") or "唐小木实穿")
+
+        copy = derive_cover_vi_copy(
+            product_info,
+            max_title_chars=int(cfg.get("max_title_chars", 10) or 10),
+            max_subtitle_chars=int(cfg.get("max_subtitle_chars", 16) or 16),
+            series_prefix=series_prefix,
+        )
+
+        canvas = Image.new("RGB", (out_w, out_h), card_bg)
+        base_rgb = Image.open(base_frame_path).convert("RGB")
+        top_photo = ImageOps.fit(base_rgb, (out_w, split_y), method=Image.LANCZOS,
+                                 centering=(0.5, 0.22))
+        canvas.paste(top_photo, (0, 0))
+        d = ImageDraw.Draw(canvas)
+
+        # 底部安全播放数对比衬底条 + 顶部 3px 分割线
+        d.rectangle([0, footer_y, out_w, out_h], fill=footer_bg)
+        d.rectangle([0, split_y, out_w, split_y + 3], fill=divider_rgb)
+
+        # 骑缝系列胶囊
+        f_pill = ImageFont.truetype(FONT_BOLD, 28)
+        pill_txt = copy["series_b"]
+        pw = int(d.textlength(pill_txt, font=f_pill)) + 44
+        pill_box = [48, split_y - 28, min(out_w - 48, 48 + pw), split_y + 26]
+        d.rounded_rectangle(pill_box, radius=10, fill=divider_rgb)
+        d.text((70, split_y - 19), pill_txt, font=f_pill, fill=(243, 208, 139))
+
+        # 左对齐主标题 + 副标题（完全落在 split_y+46 .. footer_y-15 之间，距底留白 >= 145px）
+        title_size = int(cfg.get("title_font_size", 66) or 66)
+        sub_size = int(cfg.get("subtitle_font_size", 34) or 34)
+        max_line_w = out_w - 96
+        f_main = ImageFont.truetype(FONT_BOLD, title_size)
+        while title_size > 44 and d.textlength(copy["title"], font=f_main) > max_line_w:
+            title_size -= 2
+            f_main = ImageFont.truetype(FONT_BOLD, title_size)
+        f_sub = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, sub_size)
+        while sub_size > 24 and d.textlength(copy["subtitle"], font=f_sub) > max_line_w:
+            sub_size -= 2
+            f_sub = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, sub_size)
+
+        title_y = split_y + 46
+        sub_y = split_y + 140
+        _draw_highlighted_line(
+            d, 48, title_y, copy["title"], copy["highlight"], f_main,
+            title_rgb, hl_rgb, center_x=None,
+        )
+        d.text((48, sub_y), copy["subtitle"], font=f_sub, fill=sub_rgb)
+
+        # 底部右侧极简系列编号（左下角完全留空给播放数）
+        f_wm = ImageFont.truetype(FONT_REG if os.path.exists(FONT_REG) else FONT_BOLD, 24)
+        wm = f"LOOKBOOK · {copy['lookbook_no']}" if copy["lookbook_no"] else "LOOKBOOK · 唐小木实穿"
+        wm_w = d.textlength(wm, font=f_wm)
+        d.text((out_w - 48 - wm_w, footer_y + 49), wm, font=f_wm, fill=(112, 102, 92))
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        canvas.save(output_path, "JPEG", quality=95)
+
+        text_bottom = min(footer_y - 10, sub_y + sub_size + 12)
+        meta: Dict[str, Any] = {
+            "canvas": [out_w, out_h],
+            "aspect_ratio": self.aspect_ratio,
+            "cover_style": "clean_frame_card",
+            "ab_experiment": ab_experiment,
+            "cover_hook_formula": copy["formula"],
+            "split_y": split_y,
+            "footer_strip_y": footer_y,
+            "safe_zone": {
+                "play_count_bottom_left_clear": text_bottom <= footer_y,
+                "bottom_margin_px": out_h - text_bottom,
+            },
+            "elements": {
+                "brand_en": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+                "brand_cn": {"lines": [], "font_size": 0, "top_y": 0,
+                             "bottom_y": 0, "center_x": out_w // 2, "plain": True},
+                "series_pill": {"box": pill_box, "text": pill_txt},
+                "card_panel": {"box": [0, split_y, out_w, out_h]},
+                "product_name": {
+                    "line1": copy["title"],
+                    "line2": copy["subtitle"],
+                    "highlight": copy["highlight"],
+                    "top_y": title_y,
+                    "bottom_y": text_bottom,
+                    "bottom_margin_px": out_h - text_bottom,
+                    "font_size": title_size,
+                    "vi_style": "clean_frame_card",
+                },
+            },
+        }
+        if meta_output_path:
+            os.makedirs(os.path.dirname(os.path.abspath(meta_output_path)), exist_ok=True)
+            with open(meta_output_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        print(f"[COVER v4.5] 方案 B 极简留白卡片封面已生成（clean_frame_card）: {output_path}")
         return output_path, meta
 
     def render_cover(

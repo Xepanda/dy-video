@@ -105,7 +105,25 @@ def _num(value: Any, default: float = 0.0) -> float:
 
 
 def _rate(numerator: float, denominator: float) -> float:
-    return (numerator / denominator) if denominator > 0 else 0.0
+    num = _num(numerator)
+    den = _num(denominator)
+    if den <= 0:
+        return 0.0
+    value = num / den
+    return value if math.isfinite(value) else 0.0
+
+
+def _sanitize_numbers(value: Any) -> Any:
+    """递归把非有限浮点替换为 None，保证诊断结果可严格 JSON 序列化。"""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_numbers(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_numbers(v) for v in value)
+    return value
 
 
 def _price_band(price: float) -> str:
@@ -480,7 +498,7 @@ def compute_traffic_sources(traffic_sources: Any) -> Dict[str, Any]:
     elif isinstance(traffic_sources, list):
         for row in traffic_sources:
             if isinstance(row, dict):
-                items.append(dict(row))
+                items.append(_sanitize_numbers(dict(row)))
     if not items:
         return {}
     total_share = sum(_num(i.get("share")) for i in items)
@@ -631,7 +649,10 @@ def compute_fan_mismatch(fan_profile: Dict[str, Any]) -> Dict[str, Any]:
         val = fp.get(key)
         if val is None:
             return None
-        return max(0.0, min(1.0, _num(val)))
+        num = _opt_num(val)
+        if num is None:
+            return None
+        return max(0.0, min(1.0, num))
 
     age_over_50 = _present("age_over_50_ratio")
     female = _present("female_ratio")
@@ -651,7 +672,7 @@ def compute_fan_mismatch(fan_profile: Dict[str, Any]) -> Dict[str, Any]:
     index = (sum(parts.values()) / len(parts)) if parts else 0.0
     return {"index": round(index, 4), "components": parts,
             "dimensions_used": sorted(parts.keys()),
-            "fan_profile": {k: fp.get(k) for k in
+            "fan_profile": {k: _opt_num(fp.get(k)) for k in
                             ("age_over_50_ratio", "female_ratio",
                              "target_interest_ratio", "active_heavy_ratio")}}
 
@@ -1109,16 +1130,16 @@ def diagnose_account_performance(payload: Dict[str, Any],
         "ecommerce_funnel": compute_ecommerce_funnel(works, orders, funnel_input),
     }
     if account_summary:
-        metrics["account_summary"] = account_summary
+        metrics["account_summary"] = _sanitize_numbers(account_summary)
     diagnoses = build_diagnoses(metrics, mode=mode)
     guidance = build_next_batch_guidance(metrics, diagnoses)
-    return {
+    return _sanitize_numbers({
         "mode": mode,
         "metrics": metrics,
         "diagnoses": diagnoses,
         "next_batch_guidance": guidance,
         "health_card": build_health_card(metrics, mode=mode),
-    }
+    })
 
 
 def render_markdown_report(result: Dict[str, Any]) -> str:
@@ -1320,7 +1341,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(args.out_guidance, "w", encoding="utf-8") as f:
             json.dump(result["next_batch_guidance"], f, ensure_ascii=False, indent=2)
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 

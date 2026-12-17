@@ -2,10 +2,15 @@
 # 依据《会议纪要》+ 2026-10-20 客户决策编制；每个 metric key 在 constraints_map.md 登记纪要原文。
 # 规则：阈值只改本文件，不改代码；本文件版本进入缓存键与 QC 报告。
 
-version: 1.11
-updated: "2026-12-14"
+version: 1.12
+updated: "2026-12-17"
 
 # ============ 变更记录 ============
+# v1.12 (2026-12-17) V4.5 封面 VI A+B 赛马与开场节奏硬门禁升级：
+#   - cover 新增 editorial_sash（方案 A 高定杂志腰封流）、clean_frame_card（方案 B 极简留白卡片流）
+#     与 ab_race（14 天双轨赛马配置），供 cover_renderer / qc_auditor 双消费；
+#   - slicing_rules.pacing_curve 新增 opening_max_first_shot_sec / opening_min_cuts_0_10s，
+#     供 build_plan 开场强制重切门禁消费。
 # v1.11 (2026-12-14) V4.3 过夜全链路品控升级：
 #   - video 新增 opening_black_screen 段（片头首帧/前 3 秒黑屏硬门禁，
 #     QC 与渲染阶段出口双消费，命中即自动熔断重渲染）；
@@ -70,8 +75,39 @@ hook_card:
 cover:
   resolution: [1080, 1440]        # 抖音竖版封面标准 3:4（与 9:16 1080x1920 视频分离，上传创作者平台/主页零裁切）
   aspect_ratio: "3:4"
-  # V4.2 封面 A/B 模式：gold_template（默认，烫金大字版）| clean_natural（纯净自然高清帧，零大字/极简 4~6 字）
+  # V4.2/V4.5 封面模式：gold_template（默认兼容）| clean_natural | editorial_sash（方案 A）| clean_frame_card（方案 B）| ab_race（A+B 自动交替赛马）
   cover_style: "gold_template"
+  editorial_sash:
+    sash_top_y: 1010              # 杂志腰封顶边 Y（3:4 1080x1440，底部留白 185px 避让播放数）
+    sash_bottom_y: 1255           # 杂志腰封底边 Y
+    sash_bg_color: "#161311"      # 深暖炭黑磨砂底
+    sash_bg_alpha: 192            # ~75% 不透明度
+    accent_line_color: "#DFC59B"  # 香槟金顶边细线
+    title_color: "#FAF7F2"        # 象牙白主标题
+    highlight_color: "#F3D08B"    # 柔香槟金高亮词
+    subtitle_color: "#D8D1C8"     # 暖雾灰副标题
+    title_font_size: 68
+    subtitle_font_size: 36
+    max_title_chars: 10
+    max_subtitle_chars: 16
+    brand_watermark: "唐小木 · 实穿志"
+  clean_frame_card:
+    split_y: 1090                 # 上 75.7% 纯净穿搭图 / 下 24.3% 暖米杂志目录卡
+    card_bg_color: "#EFE9DC"      # 暖羊皮纸米（luma≈232，安全避让 white_luma_min=238）
+    footer_strip_y: 1315          # 底部播放数对比衬底条 Y
+    footer_strip_color: "#DDD4C5" # 柔暖沙灰衬底
+    divider_color: "#2B2522"      # 焦糖棕分割线与骑缝胶囊底
+    title_color: "#1E1A17"        # 深炭墨主标题
+    highlight_color: "#B5442E"    # 复古砖红高亮词
+    subtitle_color: "#6B625B"     # 暖灰褐副标题
+    title_font_size: 66
+    subtitle_font_size: 34
+    max_title_chars: 10
+    max_subtitle_chars: 16
+    series_prefix: "唐小木实穿"
+  ab_race:
+    styles: ["editorial_sash", "clean_frame_card"]
+    min_samples_per_arm: 10
   clean_natural:
     max_title_chars: 6            # 极简标题字数上限（0 = 完全不叠字）
     title_anchor: "bottom"        # bottom（画幅下 1/6 区域）| none
@@ -522,6 +558,9 @@ slicing_rules:
     # 时长离散度（σ / 极差比，2026-11-03，防平铺切片，参考片 σ=3.55s / 极差比 8.58）
     min_duration_sigma: 2.2      # 片段时长标准差下限（秒）
     min_duration_ratio: 4.0      # 最长段/最短段 时长比值下限
+    # V4.5 开场节奏硬约束：防止前 10 秒 0 切或首镜长达 12 秒
+    opening_max_first_shot_sec: 4.5
+    opening_min_cuts_0_10s: 2
     enforce_level: WARN
 
 # ============ 音频约束（V4；V4.2 统一 -10.5 LUFS）============

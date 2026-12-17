@@ -747,7 +747,8 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         pub.navigate_to_publish_page = lambda **kw: {"screen": "PUBLISH_PAGE", "steps": ["TAP_HOME_SHOOT"]}
         pub.apply_custom_cover_from_album = lambda **kw: {"cover_applied": True, "steps": ["TAP_EDIT_COVER"]}
         pub.open_product_tag_and_check_quota = lambda **kw: {"quota_ok": True, "steps": ["TAP_ADD_TAG"]}
-        pub.set_short_title = lambda t: {"accepted": True, "short_title": t, "violations": []}
+        pub.set_short_title = lambda t: {"accepted": True, "short_title": t, "violations": [],
+                                         "confirm_clicked": True, "returned_to_publish_page": True}
         pub.append_hashtag_chips = lambda count=4: {"added_hashtags": ["#a", "#b", "#c", "#d"], "count": 4}
         captured_hint = {}
 
@@ -2060,10 +2061,95 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
         cmds = []
         pub.adb = lambda *args, **kw: cmds.append(args)
         pub.cleanup_remote_batch("test-00000000000000000000000000000000")
-        shell_cmd = cmds[0][1]
-        self.assertIn(f'[ ! -L "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
-        self.assertIn(f'[ ! -e "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
-        self.assertIn("rm -f --", shell_cmd)
+        shell_cmds = [a[1] for a in cmds if a and a[0] == "shell" and len(a) == 2]
+        self.assertGreaterEqual(len(shell_cmds), 3)
+        self.assertIn(f'[ -L "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmds[0])
+        self.assertIn(f'[ ! -e "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmds[0])
+        self.assertTrue(any("rm -f --" in c for c in shell_cmds[1:]))
+        self.assertTrue(all("(" not in c and ")" not in c for c in shell_cmds))
+
+    def test_publish_assist_short_title_requires_confirmed_return_before_filled(self):
+        """P1 回归：短标题确认缺失/未返回发布页时必须中止，且不得记录 SHORT_TITLE_FILLED。"""
+        def _run(title_result):
+            pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
+            pub._backend.close = mock.Mock()
+            pub.launch_cloned_douyin = lambda: None
+            pub.check_quota_limit_on_screen = lambda *a, **kw: None
+            pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
+            pub.tap = lambda x, y, wait=0.0, **kw: None
+            pub.set_short_title = lambda t: dict(title_result)
+            pub.verify_publish_copy_on_screen = lambda **kw: {
+                "passed": True,
+                "hashtag_count": 0,
+                "screen_text_found": True,
+                "problems": [],
+                "text": "",
+                "pinned_comment": "测试置顶评论",
+                "normalized": {"topics": [], "category": ""},
+            }
+            res = pub.publish_assist(
+                short_title="显瘦羽绒服",
+                hashtag_count=0,
+                publish_mode="immediate",
+                auto_navigate=False,
+                ignore_local_quota=True,
+                pause_range=(0.0, 0.0),
+            )
+            return res
+
+        # 1) 缺确认按钮：即使 accepted=True 也必须中止，不记录 SHORT_TITLE_FILLED
+        res_no_confirm = _run({"accepted": True, "short_title": "显瘦羽绒服", "violations": [],
+                               "confirm_clicked": False, "returned_to_publish_page": False})
+        self.assertEqual(res_no_confirm["status"], "SHORT_TITLE_CONFIRM_FAILED")
+        self.assertFalse(res_no_confirm["final_publish_clicked"])
+        self.assertFalse(any(s["state"] == "SHORT_TITLE_FILLED" for s in res_no_confirm["states"]))
+        self.assertIn("确认按钮缺失", res_no_confirm["detail"])
+
+        # 2) 已点击确认但未返回发布页：同样中止
+        res_not_returned = _run({"accepted": True, "short_title": "显瘦羽绒服", "violations": [],
+                                 "confirm_clicked": True, "returned_to_publish_page": False})
+        self.assertEqual(res_not_returned["status"], "SHORT_TITLE_CONFIRM_FAILED")
+        self.assertFalse(any(s["state"] == "SHORT_TITLE_FILLED" for s in res_not_returned["states"]))
+        self.assertIn("未返回发布页", res_not_returned["detail"])
+
+        # 3) 极简 mock 未回传确认字段：按未确认处理，不得放行
+        res_missing_flags = _run({"accepted": True, "short_title": "显瘦羽绒服", "violations": []})
+        self.assertEqual(res_missing_flags["status"], "SHORT_TITLE_CONFIRM_FAILED")
+        self.assertFalse(any(s["state"] == "SHORT_TITLE_FILLED" for s in res_missing_flags["states"]))
+
+        # 4) 确认成功并返回发布页：才记录 SHORT_TITLE_FILLED 并进入终审确认
+        res_ok = _run({"accepted": True, "short_title": "显瘦羽绒服", "violations": [],
+                       "confirm_clicked": True, "returned_to_publish_page": True})
+        self.assertEqual(res_ok["status"], "AWAITING_FINAL_CONFIRM")
+        self.assertTrue(any(s["state"] == "SHORT_TITLE_FILLED" for s in res_ok["states"]))
+        self.assertFalse(res_ok["final_publish_clicked"])
+
+    def test_set_short_title_cli_fails_closed_without_confirmed_return(self):
+        """set-short-title CLI 在确认缺失/未返回发布页时退出码 1，不报告 OK。"""
+        args = dsp.build_arg_parser().parse_args(
+            ["--action", "set-short-title", "--short-title", "显瘦羽绒服"]
+        )
+
+        class _StubPub:
+            def __init__(self, res):
+                self._res = res
+
+            def set_short_title(self, title):
+                return dict(self._res)
+
+        bad = {"accepted": True, "short_title": "显瘦羽绒服", "violations": [],
+               "confirm_clicked": False, "returned_to_publish_page": False}
+        with mock.patch("builtins.print") as printed:
+            rc_bad = dsp._dispatch_device_action(_StubPub(bad), args)
+        self.assertEqual(rc_bad, 1)
+        payload_bad = printed.call_args[0][0]
+        self.assertIn("CONFIRM_FAILED", payload_bad)
+
+        good = {"accepted": True, "short_title": "显瘦羽绒服", "violations": [],
+                "confirm_clicked": True, "returned_to_publish_page": True}
+        with mock.patch("builtins.print"):
+            rc_good = dsp._dispatch_device_action(_StubPub(good), args)
+        self.assertEqual(rc_good, 0)
 
 
 if __name__ == "__main__":

@@ -200,3 +200,55 @@ When daily production targets **next-day scheduled publishing** in MIUI Dual App
 4. **No Fabricated Facts**: Never invent prices, certifications, fabric compositions, or selling points.
 5. **Read-Only Raw Assets & Verified Phone Cleanup**: Never overwrite local `01_raw/` raw videos; only delete temporary MP4s from the phone AFTER atomic pull + `ffprobe` + size verification succeed.
 6. **Douyin 3:4 Cover & Zero Black-Screen Gate**: Vertical video is `9:16` (`1080×1920`); Douyin vertical `cover.jpg` MUST be `3:4` (`1080×1440`) from a sharp, real, on-SKU frame (`std >= 14.0`, `mean >= 22.0`).
+
+---
+
+## V4.3 抖音官方教学与防压流品控补充规范
+
+> 本节为**增量追加**（V4.3），不删除、不改写上方任何既有章节；与既有条款冲突时，以本节的**防压流/防封号硬门禁**为准。
+
+### 1. 30 秒官方三段式公式
+
+| 段落 | 时长 | 目标 | 硬性要求 |
+| --- | --- | --- | --- |
+| 钩子（Hook） | 0–3s | 止滑 | 第 0 帧即正片；首句直给上身效果或痛点；零寒暄、零空镜、零黑场 |
+| 论证（Proof） | 3–22s | 建立信任 | 版型 / 面料 / 上身效果三选二为主线；中段允许一个核心论证长镜（≤14.5s） |
+| 决策收口（Close） | 22–30s | 转化 | 尺码 / 颜色怎么选、适合什么身材；引导评论区提问而非站外跳转 |
+
+### 2. 黄金前 3 秒钩子与 L-cut / 气口压缩规范
+
+- **黄金前 3 秒**：0–3s 内至少 2 个切点（钩子区 2–5 切/10s），句长中位 1.2–3.0s。
+- **L-cut 先行**：下一句的音频可提前 0.1–0.3s 切入画面，消除句间冷场；不得让画面先于语音空跑超过 0.3s。
+- **气口压缩**：句间气口 > 0.35s 一律压缩到 ≤ 0.2s；`cut_on_speech_pause` 仍要求切点落在 ASR 句末（容差 0.45s）。
+- **首帧铁律**：`fade_effect.fade_in_sec` 必须为 `0.0`；任何片头淡入/黑场/白场都属阻断项。
+
+### 3. 抖音左下角小黄车合规转化钩子（严禁站外引流）
+
+- 合规转化**只能**通过抖音站内组件完成：左下角小黄车、评论区置顶答疑、主页橱窗。
+- **严禁**任何站外导流表述：微信 / 小程序 / 加V / 加微 / 二维码 / 扫码 / 私信领福利 / 外部链接。
+- **严禁**官方明令禁止的利益诱导与服务承诺：加急发货 / 送运费险 / 7天无理由 / 返现 / 好评返 / 免费送 / 内部价。
+- 置顶评论只用**纯尺码 / 身高体重 / 颜色挑选**类提问拉升评论率（见 `scripts/douyin_scheduled_publisher.py` 的 `generate_pinned_comment`，内置违禁词断言）。
+- 久一坊小程序仅供**内部选品与素材采集**，绝不可出现在成片口播、字幕、标题、封面或评论区。
+
+### 4. 官方 5 大高频违规红线
+
+1. **站外导流**：任何引导离开抖音平台的话术与画面元素。
+2. **虚假宣传 / 货不对板**：口播、字幕、封面与商品实际属性不一致（含材质、季节、尺码）。
+3. **价格与极限词**：成片字幕与发布文案零价格；禁用「最」「第一」「顶级」「绝对」「100%」等绝对化用语（法定纺织品成分标注除外）。
+4. **低质画面**：首帧黑屏、封面黑屏/白边/纯色占位、明显糊脸与运动模糊。
+5. **诱导互动与利益承诺**：以返现/红包/送福利换取点赞评论关注；承诺发货时效与售后政策。
+
+### 5. 首帧黑屏 / 封面白边熔断铁律
+
+- **片头黑屏硬门禁**（`contracts/constraints.yaml` → `video.opening_black_screen`）：
+  在 `0.0 / 0.05 / 0.15 / 0.30 / 0.50 / 1.0 / 2.0 / 3.0` 秒采样，任一采样帧出现
+  `mean_luma < 28.0` **或** `dark_ratio > 0.70` **或** `p95_luma < 50.0` 即 **BLOCK**。
+  渲染阶段出口同样复测：命中即强制 `fade_effect.fade_in_sec = 0.0` 自动重渲染 1 次；
+  **复测仍失败则直接阻断交付**（宁可延迟，也不放行黑屏残次品）。
+- **封面白边硬门禁**（`contracts/constraints.yaml` → `cover.white_border`）：
+  全封面左右 5% 边缘条带与每张商品贴图卡片内部左右 8% 条带的近白占比
+  （`luma > 238` 且 `sat < 20`）超出阈值即 **BLOCK**（贴图卡片 ≥ 0.65；全图柱状白边 ≥ 0.90）。
+  久一坊 `1000×1000` 商品图自带的预烤白柱边必须在贴图前用
+  `ProductImageAdapter.trim_uniform_sidebars` 精准裁除（保留 ≥ 45% 宽高，防误伤白底主体）。
+- **自然帧封面**（`cover_style: clean_natural`）底部极简标题距底留白 **≥ 180px**，
+  避让抖音主页网格左下角播放数角标（如 `▷ 419`）。
