@@ -687,6 +687,95 @@ def is_boxes_stuck(prev_texts: Sequence[str], cur_texts: Sequence[str]) -> bool:
     return bool(prev_texts) and list(prev_texts) == list(cur_texts)
 
 
+_ASR_CATEGORY_LEXICON: Dict[str, Tuple[str, ...]] = {
+    "羽绒服": ("羽绒", "鹅绒", "鸭绒", "充绒", "毛领", "防风", "保暖外套"),
+    "大衣": ("大衣", "羊毛", "羊绒", "毛呢", "翻领", "双排扣"),
+    "毛衣针织": ("毛衣", "针织", "绞花", "打底", "开衫", "羊绒衫", "套头"),
+    "裤装": ("裤", "卫裤", "牛仔裤", "阔腿", "腰围", "裤长", "加绒裤"),
+    "女鞋": ("靴", "雪地靴", "马丁靴", "鞋底", "增高", "脚踝", "尺码正拍"),
+    "裙装": ("裙", "半身裙", "连衣裙", "裙摆"),
+}
+
+
+def pick_preferred_livestream_button(
+    boxes: Sequence[OcrBox],
+    *,
+    y_range: Optional[Tuple[int, int]] = None,
+) -> Optional[OcrBox]:
+    """优先选择带「推荐剪辑」角标对应的直播场次入口，降低配角串款概率（Issue #34 Item 5A）。"""
+    scoped = [
+        b for b in boxes
+        if y_range is None or (y_range[0] <= b.cy <= y_range[1])
+    ]
+    recommend_tags = [
+        b for b in scoped
+        if any(tok in b.text for tok in ("推荐剪辑", "推荐", "主推"))
+    ]
+    action_btns = [
+        b for b in scoped
+        if any(tok in b.text for tok in ("去下载", "查看片段", "进入", "去剪辑"))
+    ]
+    if recommend_tags and action_btns:
+        best_btn = None
+        best_dist = 10**9
+        for tag in recommend_tags:
+            for btn in action_btns:
+                dist = abs(btn.cy - tag.cy)
+                if dist < best_dist and dist <= 260:
+                    best_dist = dist
+                    best_btn = btn
+        if best_btn is not None:
+            return best_btn
+    return action_btns[0] if action_btns else None
+
+
+def assess_asr_category_alignment(
+    segments: Sequence[Dict[str, Any]],
+    product_title: str,
+    *,
+    window_sec: float = 60.0,
+    min_hits: int = 2,
+) -> Dict[str, Any]:
+    """前 60s ASR 品类词命中预检：识别主讲外套、目标品仅为配角挂链的串款场次（Issue #34 Item 5A）。"""
+    title = str(product_title or "")
+    target_cat = None
+    for cat, kws in _ASR_CATEGORY_LEXICON.items():
+        if any(k in title for k in kws):
+            target_cat = cat
+            break
+    window_texts = [
+        str(s.get("text") or "")
+        for s in (segments or [])
+        if float(s.get("start", 0.0) or 0.0) <= window_sec
+    ]
+    joined = " ".join(window_texts)
+    counts: Dict[str, int] = {}
+    for cat, kws in _ASR_CATEGORY_LEXICON.items():
+        counts[cat] = sum(joined.count(k) for k in kws)
+    target_hits = counts.get(target_cat, 0) if target_cat else 0
+    other_sorted = sorted(
+        ((c, n) for c, n in counts.items() if c != target_cat and n > 0),
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    dominant_other = other_sorted[0][0] if other_sorted else None
+    dominant_other_hits = other_sorted[0][1] if other_sorted else 0
+    aligned = True
+    if target_cat:
+        if target_hits < min_hits:
+            aligned = False
+        elif dominant_other and dominant_other_hits >= max(min_hits * 2, target_hits * 2):
+            aligned = False
+    return {
+        "target_category": target_cat,
+        "target_hits": target_hits,
+        "dominant_other_category": dominant_other,
+        "dominant_other_hits": dominant_other_hits,
+        "aligned": aligned,
+        "recommend_next_livestream": not aligned,
+    }
+
+
 def find_workbench_card_for_target_sku(boxes: Sequence[OcrBox], target_sku: str) -> Optional[OcrBox]:
     """在「工作台 → 有素材」当前屏按精确 SKU 锚定对应商品卡片的「去剪辑」按钮。
 
@@ -2339,6 +2428,40 @@ class JiuyifangCollector:
         }
 
 
+    def _reset_workbench_to_top(
+        self,
+        boxes: Sequence[OcrBox],
+        *,
+        normalized_target: Optional[str] = None,
+        max_pulldowns: int = 5,
+    ) -> Tuple[List[OcrBox], Optional[OcrBox]]:
+        """工作台列表回顶（Issue #34 Item 2）：连续采集时若列表停在底部，先下滑回顶避免漏检顶部 SKU。"""
+        cur_boxes = list(boxes)
+        w, h = self.adb.screen_w, self.adb.screen_h
+        prev_fp: Optional[str] = None
+        for step in range(max_pulldowns):
+            # 若顶部已见到「搜索商品」/「工作台」/「有素材」顶栏，说明已在顶部区域
+            if any(
+                b.cy <= int(h * 0.32) and any(k in b.text for k in ("搜索商品", "工作台", "选品广场"))
+                for b in cur_boxes
+            ):
+                break
+            fp = "|".join(sorted(f"{b.text.strip()}@{b.cy // 40}" for b in cur_boxes if b.text.strip()))
+            if prev_fp is not None and fp == prev_fp:
+                break
+            prev_fp = fp
+            self.adb.human_swipe(
+                int(w * 0.5), int(h * 0.34), int(w * 0.5), int(h * 0.84),
+                dur_ms=640, wait_min=1.2, wait_max=1.8,
+                label=f"工作台列表回顶({step + 1})",
+            )
+            _, cur_boxes = self._capture_and_scan(f"workbench_reset_top_{step + 1}")
+            if normalized_target:
+                hit = find_workbench_card_for_target_sku(cur_boxes, normalized_target)
+                if hit is not None:
+                    return cur_boxes, hit
+        return cur_boxes, (find_workbench_card_for_target_sku(cur_boxes, normalized_target) if normalized_target else None)
+
     def collect_from_workbench(
         self,
         *,
@@ -2362,8 +2485,12 @@ class JiuyifangCollector:
         go_edit_btns = find_all_text(boxes, "去剪辑", y_range=(1250, 2260))
         target_edit: Optional[OcrBox] = None
         if normalized_target:
-            # 精确 OCR 锚定：当前屏命中即锁定；未命中则缓慢上滑逐屏重扫，最多 max_scrolls 屏
+            # 精确 OCR 锚定：当前屏命中即锁定；未命中先回顶（防前次采集停在底部漏检顶部 SKU），再缓慢上滑逐屏重扫
             target_edit = find_workbench_card_for_target_sku(boxes, normalized_target)
+            if target_edit is None:
+                boxes, target_edit = self._reset_workbench_to_top(
+                    boxes, normalized_target=normalized_target
+                )
             if target_edit is None:
                 w, h = self.adb.screen_w, self.adb.screen_h
                 prev_fingerprint: Optional[str] = None
@@ -2539,9 +2666,18 @@ class JiuyifangCollector:
             )
         if livestream_index >= len(live_edit_btns):
             livestream_index = 0
+        chosen_btn = live_edit_btns[livestream_index]
+        if livestream_index == 0:
+            preferred_btn = pick_preferred_livestream_button(live_boxes, y_range=(680, 2300))
+            if preferred_btn is not None and any(
+                b.cx == preferred_btn.cx and b.cy == preferred_btn.cy for b in live_edit_btns
+            ):
+                if (preferred_btn.cx, preferred_btn.cy) != (chosen_btn.cx, chosen_btn.cy):
+                    print(f"  [SOURCE] 优先命中「推荐剪辑」直播场次入口: y={preferred_btn.cy}")
+                chosen_btn = preferred_btn
         self.adb.human_tap(
-            live_edit_btns[livestream_index].cx,
-            live_edit_btns[livestream_index].cy,
+            chosen_btn.cx,
+            chosen_btn.cy,
             wait_min=4.0,
             wait_max=4.8,
             label=f"进入[{chosen_account_tab}]第{livestream_index + 1}场直播剪辑",

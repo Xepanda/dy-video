@@ -2873,14 +2873,22 @@ class DouyinScheduledPublisher:
     def cleanup_remote_batch(self, batch_id: str) -> Tuple[str, str]:
         paths = _batch_media_paths(batch_id)
         # Paths are built from a validated transfer ID, never a user-supplied path or glob.
+        # Android 13 mksh 兼容：拆分为无嵌套子 shell 的清晰逐文件非符号链接校验 + 删除。
         directory = DEFAULT_REMOTE_DRAFT_DIR
-        cmd = f'[ ! -L "{directory}" ] && ( [ ! -e "{directory}" ] || ( '
-        cmd += ' && '.join(f'[ ! -L "{path}" ]' for path in paths)
-        cmd += ' && rm -f -- ' + ' '.join(f'"{path}"' for path in paths)
-        cmd += ' && ' + ' && '.join(f'[ ! -e "{path}" ] && [ ! -L "{path}" ]' for path in paths)
-        cmd += ' ) )'
-        # 破坏性删除禁止在模糊断连后自动重试
-        self.adb("shell", cmd, retry_on_disconnect=False)
+        dir_chk = self.adb(
+            "shell",
+            f'if [ -L "{directory}" ]; then exit 2; fi; if [ ! -e "{directory}" ]; then echo ABSENT; else echo PRESENT; fi',
+            retry_on_disconnect=False,
+        )
+        dir_stdout = getattr(dir_chk, "stdout", "") or ""
+        if "ABSENT" not in dir_stdout:
+            for path in paths:
+                rm_cmd = (
+                    f'if [ -L "{path}" ]; then exit 2; fi; '
+                    f'if [ -e "{path}" ]; then rm -f -- "{path}"; fi; '
+                    f'if [ -e "{path}" ] || [ -L "{path}" ]; then exit 3; fi'
+                )
+                self.adb("shell", rm_cmd, retry_on_disconnect=False)
         for path in paths:
             self.adb(
                 "shell", "content", "call",
@@ -2959,6 +2967,37 @@ class DouyinScheduledPublisher:
             cy = int(sum(float(p[1]) for p in box) / 4.0)
             items.append((txt, cx, cy))
         return items
+
+    def _find_preview_select_node(
+        self,
+        xml: str,
+        *,
+        shot_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """在相册视频预览页左下角定位未勾选的「选择」控件（兼容 XML 与 OCR 识别到 `○ 选择`）。"""
+        node = find_ui_node_by_text(
+            xml, ("选择",), y_range=(1950, 2360), exact=True
+        )
+        if node and node["center_xy"][0] <= 460:
+            return node
+        ocr_items = self._ocr_scan_items(shot_name)
+        for text, _, box in ocr_items:
+            t = re.sub(r"\s+", "", str(text or ""))
+            if not t or "已选" in t or "取消" in t:
+                continue
+            if t == "选择" or (t.endswith("选择") and len(t) <= 4):
+                x1, y1, x2, y2 = box
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                if cx <= 460 and 1950 <= cy <= 2360:
+                    return {
+                        "text": text,
+                        "center_xy": (cx, cy),
+                        "bounds": box,
+                        "source": "ocr",
+                    }
+        return self._find_node_with_ocr_fallback(
+            xml, ("选择",), shot_name=shot_name, y_range=(1950, 2360), exact=True
+        )
 
     def navigate_to_publish_page(
         self,
@@ -3074,14 +3113,15 @@ class DouyinScheduledPublisher:
                 self._human_pause(pause_range)
                 continue
             if screen == "VIDEO_EDITOR":
-                # 成长计划相册视频预览页：未勾选左下角「选择」时「下一步」灰显，必须先点「选择」再点「下一步」
-                if not preview_selected:
-                    sel_node = find_ui_node_by_text(
-                        xml, ("选择",), y_range=(1980, 2360), exact=True
-                    ) or self._find_node_with_ocr_fallback(
-                        xml, ("选择",), shot_name=f"_nav_{idx}.png",
-                        y_range=(1980, 2360), exact=True,
-                    )
+                # 成长计划相册视频预览页：未勾选左下角「选择」时「下一步」灰显；
+                # 首次必选；若已选后连续两次点「下一步」仍停留在预览页，补点一次「选择」（上限 2 次，避免正常过场误取消）。
+                need_select = (not preview_selected) or (
+                    len(steps) >= 2
+                    and all(s in ("TAP_EDITOR_NEXT", "TAP_UNKNOWN_NEXT") for s in steps[-2:])
+                    and steps.count("TAP_PREVIEW_SELECT") < 2
+                )
+                if need_select:
+                    sel_node = self._find_preview_select_node(xml, shot_name=f"_nav_{idx}.png")
                     if sel_node:
                         self.tap(sel_node["center_xy"][0], sel_node["center_xy"][1], wait=0.0)
                         steps.append("TAP_PREVIEW_SELECT")
@@ -3133,13 +3173,15 @@ class DouyinScheduledPublisher:
                         self._human_pause(pause_range)
                         continue
             nxt = self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
-            if nxt and not preview_selected:
-                # 预览页 XML 未暴露「选择」节点而落入 UNKNOWN：先 OCR 兜底找未勾选「选择」，
-                # 避免死循环点击灰显「下一步」直到超时。
-                sel_fallback = self._find_node_with_ocr_fallback(
-                    xml, ("选择",), shot_name=f"_nav_{idx}.png",
-                    y_range=(1980, 2360), exact=True,
-                )
+            need_unknown_select = (not preview_selected) or (
+                len(steps) >= 2
+                and all(s in ("TAP_UNKNOWN_NEXT", "TAP_EDITOR_NEXT") for s in steps[-2:])
+                and steps.count("TAP_PREVIEW_SELECT") < 2
+            )
+            if nxt and need_unknown_select:
+                # 预览页 XML 未暴露「选择」节点而落入 UNKNOWN，或上一次点「下一步」灰显无变化：
+                # 自动定位左下角「选择」先勾选，防止死循环点灰显「下一步」直到超时。
+                sel_fallback = self._find_preview_select_node(xml, shot_name=f"_nav_{idx}.png")
                 if sel_fallback:
                     self.tap(sel_fallback["center_xy"][0], sel_fallback["center_xy"][1], wait=0.0)
                     steps.append("TAP_PREVIEW_SELECT")
