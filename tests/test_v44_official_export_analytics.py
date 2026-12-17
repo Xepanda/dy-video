@@ -910,6 +910,62 @@ def test_cli_merge_prev_guidance_inplace_and_missing_safe(tmp_path, capsys):
     assert g2["high_refund_skus"] == ["YR26199"]
 
 
+def test_non_finite_importer_views_and_strict_json():
+    """P1 回归：导入器对 NaN/Inf 的 views/漏斗/汇总必须降级为 None，且输出严格 JSON。"""
+    assert importer.parse_number(float("nan")) is None
+    assert importer.parse_number(float("inf")) is None
+    assert importer.parse_number("1e999") is None
+    assert importer.parse_duration(float("nan")) is None
+    assert importer.parse_rate(float("nan")) is None
+
+    funnel = importer.build_ecommerce_funnel(
+        [], [], {"views": float("nan"), "product_exposure": float("inf"),
+                 "product_clicks": float("nan"), "product_ctr": float("nan"),
+                 "click_to_pay_cvr": float("inf"), "exposure_to_pay_rate": float("nan"),
+                 "direct_gmv": float("nan"), "drainage_gmv": float("inf")})
+    assert funnel["views"] == 0.0  # NaN views 回退到罗盘合计（无作品=0），不得保留 NaN
+    assert funnel["product_exposure"] is None
+    assert funnel["product_clicks"] is None
+    assert funnel["product_ctr"] is None
+    assert funnel["click_to_pay_cvr"] is None
+    assert funnel["exposure_to_pay_rate"] is None
+    assert funnel["direct_gmv"] == 0.0
+    assert funnel["drainage_gmv"] == 0.0
+    assert funnel["net_gpm"] is None
+    assert funnel["comprehensive_gpm"] is None
+
+    summary = importer.build_account_summary(
+        [{"date": "2026-12-15", "total_plays": float("nan"), "publish_count": float("inf"),
+          "completion_5s_rate": float("nan")}],
+        [{"date": "2026-12-15", "total_followers": float("nan"), "net_fans": float("inf")}],
+        {"cover_ctr_7d": float("nan"), "avg_watch_sec_7d": 5.0},
+    )
+    assert summary["total_plays_7d"] == 0.0
+    assert summary["net_fans_7d"] == 0.0
+    assert summary["cover_ctr_7d"] is None  # 总览 NaN 不得覆盖为 NaN，趋势缺值保持 None
+    assert summary["avg_watch_sec_7d"] == 5.0
+
+    payload = {
+        "ecommerce_funnel": {
+            "views": float("nan"),
+            "product_ctr": float("nan"),
+            "click_to_pay_cvr": float("inf"),
+            "net_gpm": float("nan"),
+        },
+        "account_summary": {"total_plays_7d": float("nan"), "net_fans_7d": float("inf")},
+        "traffic_sources": [{"source": "推荐", "share": float("nan"), "views": float("inf")}],
+        "audience_profile": {"female_ratio": float("nan"), "age_over_50_ratio": float("inf")},
+        "daily_works_trend": [{"date": "2026-12-15", "completion_5s_rate": float("nan")}],
+    }
+    diag = diagnose_account_performance(payload, mode="ecommerce")
+    strict = json.dumps(diag, ensure_ascii=False, allow_nan=False)
+    assert "NaN" not in strict and "Infinity" not in strict
+    assert diag["metrics"]["fan"]["dimensions_used"] == []
+    assert diag["metrics"]["fan"]["fan_profile"]["female_ratio"] is None
+    assert diag["metrics"]["traffic"]["items"][0]["share"] is None
+    assert diag["metrics"]["account_summary"]["total_plays_7d"] is None
+
+
 def test_scorer_blocks_lowercase_high_refund_sku_after_uppercase_merge():
     """大小写契约一致：guidance 大写化黑名单后，下游评分器对小写候选 SKU 仍强制拦截。"""
     from src.tools.jiuyifang_product_scorer import score_jiuyifang_candidates
