@@ -360,6 +360,102 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
 DEDUP_MIN_ZOOM = 1.0
 
 
+def measure_ebur128_loudness(video_path: str) -> Dict[str, Optional[float]]:
+    """实测成片 EBU R128 综合响度与真峰值（Issue #34 Item 3 闭环校验依据）。"""
+    import re as _re
+    out: Dict[str, Optional[float]] = {"integrated_lufs": None, "true_peak_dbtp": None}
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-nostats", "-i", video_path,
+             "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except Exception:
+        return out
+    for line in (res.stderr or "").splitlines():
+        s = line.strip()
+        if s.startswith("I:") and "LUFS" in s:
+            m = _re.search(r"I:\s*(-?[0-9.]+)\s*LUFS", s)
+            if m:
+                out["integrated_lufs"] = float(m.group(1))
+        if s.startswith("Peak:") and "dBFS" in s:
+            m = _re.search(r"Peak:\s*(-?[0-9.]+)\s*dBFS", s)
+            if m:
+                out["true_peak_dbtp"] = float(m.group(1))
+    return out
+
+
+def build_loudness_correction_filter(
+    delta_db: float,
+    tp_max: float,
+) -> str:
+    """导出后闭环修正滤镜：按实测偏差做增益并用真峰值限幅兜底。"""
+    limiter = round(10 ** ((float(tp_max) - 0.4) / 20.0), 3)
+    return f"volume={float(delta_db):.2f}dB,alimiter=limit={limiter}:level=false"
+
+
+def build_loudnorm_audio_spec(
+    measured: Optional[Dict[str, Any]],
+    target_lufs: float,
+    tp_max: float,
+) -> Dict[str, Any]:
+    """构建两遍 loudnorm 滤镜参数（Issue #34 Item 3：高瞬态峰值 dynamic 欠补修复）。
+
+    当素材进入 dynamic 模式（linear=false）且实测真峰值 input_tp > -1.0 dBTP 时，
+    FFmpeg loudnorm 易因瞬态尖峰保守压缩导致实测响度偏低 0.5~1.5 LU（如 -12.3 LUFS 被 QC 拦截）。
+    此时前置轻量 alimiter（-2.0 dBFS 削尖峰）并对 dynamic 目标 I 做 +0.5 LU 保守补偿，
+    配合末端安全 alimiter 确保稳定落入目标容差内且不破峰值上限。
+    """
+    limiter_limit = round(10 ** ((tp_max - 0.9) / 20.0), 3)
+    pre_filter = ""
+    effective_target = float(target_lufs)
+    linear_safe = False
+    gain_needed = 0.0
+    tp_after_gain = 0.0
+    measured_valid = False
+
+    if measured:
+        try:
+            in_i = float(measured["input_i"])
+            in_tp = float(measured["input_tp"])
+            gain_needed = target_lufs - in_i
+            tp_after_gain = in_tp + gain_needed
+            linear_safe = tp_after_gain <= tp_max
+            measured_valid = True
+            if not linear_safe and in_tp > -1.0:
+                pre_filter = "alimiter=limit=0.794:level=false,"
+                effective_target = min(-9.5, round(target_lufs + 0.5, 2))
+        except (KeyError, ValueError, TypeError):
+            measured_valid = False
+
+    loudnorm_params = f"I={effective_target}:TP={tp_max}:LRA=11"
+    if measured_valid:
+        if pre_filter:
+            # 前置削峰会改变输入瞬态峰值，dynamic 模式下不锁死原未削峰 measured_TP 以免欠补
+            loudnorm_params += ":linear=false"
+        else:
+            loudnorm_params += (
+                f":measured_I={measured['input_i']}"
+                f":measured_TP={measured['input_tp']}"
+                f":measured_LRA={measured['input_lra']}"
+                f":measured_thresh={measured['input_thresh']}"
+                f":offset={measured['target_offset']}"
+            )
+            loudnorm_params += ":linear=true" if linear_safe else ":linear=false"
+
+    return {
+        "pre_filter": pre_filter,
+        "loudnorm_params": loudnorm_params,
+        "limiter_limit": limiter_limit,
+        "linear_safe": linear_safe,
+        "measured_valid": measured_valid,
+        "effective_target_lufs": effective_target,
+        "gain_needed": gain_needed,
+        "tp_after_gain": tp_after_gain,
+    }
+
+
 def resolve_dedup_profile(constraints: Dict[str, Any]) -> Dict[str, Any]:
     """解析 dedup_profile 配置（V4.2 低损视听轻去重滤镜链）。
 
@@ -1332,29 +1428,23 @@ class VideoAssembler:
         measured = self._measure_loudness(concat_txt, boom_wav, total_dur)
 
         # 5. FFmpeg 输入与滤镜网络编排
-        # V4.2：响度目标与真峰值一律读 constraints.audio（不再硬编码 -14 / -0.5）。
+        # V4.2/V4.5：响度目标与真峰值一律读 constraints.audio，高瞬态峰值 dynamic 自动前置削峰+欠补校正。
         audio_c = self.constraints.get("audio", {}) or {}
         target_lufs = float(audio_c.get("loudness_lufs", -10.5) or -10.5)
         tp_max = float(audio_c.get("true_peak_max_dbtp", -0.5) or -0.5)
-        loudnorm_params = f"I={target_lufs}:TP={tp_max}:LRA=11"
-        limiter_limit = round(10 ** ((tp_max - 0.9) / 20.0), 3)
-        if measured:
-            try:
-                gain_needed = target_lufs - float(measured["input_i"])
-                tp_after_gain = float(measured["input_tp"]) + gain_needed
-                linear_safe = tp_after_gain <= tp_max
-            except (KeyError, ValueError):
-                linear_safe = False
-            loudnorm_params += (
-                f":measured_I={measured['input_i']}"
-                f":measured_TP={measured['input_tp']}"
-                f":measured_LRA={measured['input_lra']}"
-                f":measured_thresh={measured['input_thresh']}"
-                f":offset={measured['target_offset']}"
+        ln_spec = build_loudnorm_audio_spec(measured, target_lufs, tp_max)
+        pre_loudnorm_filter = ln_spec["pre_filter"]
+        loudnorm_params = ln_spec["loudnorm_params"]
+        limiter_limit = ln_spec["limiter_limit"]
+        if ln_spec["measured_valid"]:
+            mode_desc = (
+                "linear（纯增益）"
+                if ln_spec["linear_safe"]
+                else ("dynamic+前置削峰补偿（高瞬态峰值）" if pre_loudnorm_filter else "dynamic（动态压缩，安静素材）")
             )
-            loudnorm_params += ":linear=true" if linear_safe else ":linear=false"
-            print(f"[LOUDNORM] 模式选择: {'linear（纯增益）' if linear_safe else 'dynamic（动态压缩，安静素材）'}"
-                  f"（需增益 {gain_needed:.1f}dB, 增益后 TP 预估 {tp_after_gain:.1f}dBTP）")
+            print(f"[LOUDNORM] 模式选择: {mode_desc}"
+                  f"（需增益 {ln_spec['gain_needed']:.1f}dB, 增益后 TP 预估 {ln_spec['tp_after_gain']:.1f}dBTP, "
+                  f"目标 I={ln_spec['effective_target_lufs']:.1f} LUFS）")
 
         # 输入：0..n-1 切片，n=Boom，之后 PNG 叠加层
         inputs: List[str] = []
@@ -1502,7 +1592,7 @@ class VideoAssembler:
             # Boom 关闭：直接旁路，保持 loudnorm/limiter 链完全一致
             fc += [f"[{cur_a}]anull[amix]"]
         fc += [
-            f"[amix]loudnorm={loudnorm_params}[aloud]",
+            f"[amix]{pre_loudnorm_filter}loudnorm={loudnorm_params}[aloud]",
             f"[aloud]alimiter=limit={limiter_limit}:level=false[alim]",
             f"[alim]afade=t=out:st={max(0.0, total_dur - 0.25):.2f}:d=0.25[aout]",
         ]
@@ -1520,6 +1610,60 @@ class VideoAssembler:
             "-movflags", "+faststart",
             output_mp4_path
         ], cwd=self.work_dir, desc=f"最终总装导出 ({total_dur:.1f}s)")
+
+        # —— 5.5b 导出后闭环响度校验与修正（Issue #34 Item 3）——
+        # 高瞬态素材 dynamic loudnorm 仍可能欠补（实测 -12.8 LUFS），
+        # 按实测偏差做最多 2 轮增益+真峰值限幅修正，避免 QC 拦截且不破 TP。
+        loudness_measurements: List[Dict[str, Any]] = []
+        loudness_corrections = 0
+        try:
+            m0 = measure_ebur128_loudness(output_mp4_path)
+            loudness_measurements.append({"pass": 0, **m0})
+            for pass_i in range(1, 3):
+                cur_i = m0.get("integrated_lufs")
+                cur_tp = m0.get("true_peak_dbtp")
+                if cur_i is None:
+                    break
+                delta = target_lufs - float(cur_i)
+                tp_ok = (cur_tp is None) or (float(cur_tp) <= tp_max)
+                if abs(delta) <= 0.6 and tp_ok:
+                    break
+                if tp_ok and delta < 0:
+                    delta = max(delta, -3.0)
+                else:
+                    delta = max(-3.0, min(3.0, delta))
+                if abs(delta) < 0.2 and tp_ok:
+                    break
+                tmp_fix = output_mp4_path + f".loudfix{pass_i}.mp4"
+                corr_filter = build_loudness_correction_filter(delta, tp_max)
+                try:
+                    self._run_cmd([
+                        "ffmpeg", "-y", "-i", output_mp4_path,
+                        "-map", "0:v:0", "-map", "0:a:0",
+                        "-c:v", "copy",
+                        "-af", corr_filter,
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-movflags", "+faststart",
+                        tmp_fix,
+                    ], cwd=self.work_dir, desc=f"响度闭环修正 #{pass_i} ({delta:+.2f}dB)")
+                except Exception as e:
+                    print(f"[LOUDNORM] 闭环修正 #{pass_i} 失败（保留上一版）: {e}")
+                    if os.path.exists(tmp_fix):
+                        try:
+                            os.remove(tmp_fix)
+                        except OSError:
+                            pass
+                    break
+                if not os.path.isfile(tmp_fix) or os.path.getsize(tmp_fix) == 0:
+                    break
+                os.replace(tmp_fix, output_mp4_path)
+                loudness_corrections = pass_i
+                m0 = measure_ebur128_loudness(output_mp4_path)
+                loudness_measurements.append({"pass": pass_i, **m0})
+                print(f"[LOUDNORM] 闭环修正 #{pass_i}: delta={delta:+.2f}dB -> "
+                      f"I={m0.get('integrated_lufs')} LUFS, TP={m0.get('true_peak_dbtp')} dBTP")
+        except Exception as e:
+            print(f"[LOUDNORM] 闭环校验跳过（{e}）")
 
         # —— 5.6 叠加元素清单（QC 复测依据） -—
         zoom_c_meta = self.constraints.get("zoom_effect", {}) or {}
@@ -1645,6 +1789,8 @@ class VideoAssembler:
             "split_clips": [c["id"] for c in plan["clips"]
                             if c.get("effect") == "split"],
             "total_duration": round(total_dur, 3),
+            "loudness_measurements": loudness_measurements,
+            "loudness_corrections": loudness_corrections,
         }
         meta_path = os.path.join(self.work_dir, "video_overlay_meta.json")
         with open(meta_path, "w", encoding="utf-8") as f:

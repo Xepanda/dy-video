@@ -2873,14 +2873,24 @@ class DouyinScheduledPublisher:
     def cleanup_remote_batch(self, batch_id: str) -> Tuple[str, str]:
         paths = _batch_media_paths(batch_id)
         # Paths are built from a validated transfer ID, never a user-supplied path or glob.
+        # Android 13 mksh 兼容：拆分为无嵌套子 shell 的清晰逐文件非符号链接校验 + 删除。
         directory = DEFAULT_REMOTE_DRAFT_DIR
-        cmd = f'[ ! -L "{directory}" ] && ( [ ! -e "{directory}" ] || ( '
-        cmd += ' && '.join(f'[ ! -L "{path}" ]' for path in paths)
-        cmd += ' && rm -f -- ' + ' '.join(f'"{path}"' for path in paths)
-        cmd += ' && ' + ' && '.join(f'[ ! -e "{path}" ] && [ ! -L "{path}" ]' for path in paths)
-        cmd += ' ) )'
-        # 破坏性删除禁止在模糊断连后自动重试
-        self.adb("shell", cmd, retry_on_disconnect=False)
+        dir_chk = self.adb(
+            "shell",
+            f'if [ -L "{directory}" ]; then exit 2; fi; if [ ! -e "{directory}" ]; then echo ABSENT; else echo PRESENT; fi',
+            retry_on_disconnect=False,
+        )
+        dir_stdout = getattr(dir_chk, "stdout", "") or ""
+        if not isinstance(dir_stdout, str):
+            dir_stdout = ""
+        if "ABSENT" not in dir_stdout:
+            for path in paths:
+                rm_cmd = (
+                    f'if [ -L "{path}" ]; then exit 2; fi; '
+                    f'if [ -e "{path}" ]; then rm -f -- "{path}"; fi; '
+                    f'if [ -e "{path}" ] || [ -L "{path}" ]; then exit 3; fi'
+                )
+                self.adb("shell", rm_cmd, retry_on_disconnect=False)
         for path in paths:
             self.adb(
                 "shell", "content", "call",
@@ -2960,6 +2970,108 @@ class DouyinScheduledPublisher:
             items.append((txt, cx, cy))
         return items
 
+    @staticmethod
+    def _preview_selection_state(xml: str) -> str:
+        """判定预览页「选择」勾选状态：selected / unselected / unknown（Fail-Closed 不猜）。"""
+        if not xml:
+            return "unknown"
+        try:
+            root = ET.fromstring(xml)
+        except ET.ParseError:
+            return "unknown"
+        state = "unknown"
+        for node in root.iter("node"):
+            txt = re.sub(r"\s+", "", (node.attrib.get("text") or node.attrib.get("content-desc") or ""))
+            checked = str(node.attrib.get("checked", "") or "").strip().lower()
+            selected = str(node.attrib.get("selected", "") or "").strip().lower()
+            if not txt:
+                continue
+            if ("已选" in txt or "取消选择" in txt) or (txt == "选择" and (checked == "true" or selected == "true")):
+                return "selected"
+            if txt == "选择" and (checked == "false" or checked == ""):
+                if checked == "false":
+                    state = "unselected"
+                elif state == "unknown":
+                    state = "unselected"
+            if "○" in txt and "选择" in txt and "已选" not in txt and "取消" not in txt:
+                return "unselected"
+            if ("●" in txt or "✓" in txt or "√" in txt) and "选择" in txt:
+                return "selected"
+        return state
+
+    def _find_preview_select_node(
+        self,
+        xml: str,
+        *,
+        shot_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """在相册视频预览页左下角定位**未勾选**的「选择」控件（已勾选节点跳过，防反选）。"""
+        try:
+            root = ET.fromstring(xml or "")
+        except ET.ParseError:
+            root = None
+        if root is not None:
+            for node in root.iter("node"):
+                txt = re.sub(r"\s+", "", (node.attrib.get("text") or node.attrib.get("content-desc") or ""))
+                if txt != "选择":
+                    continue
+                checked = str(node.attrib.get("checked", "") or "").strip().lower()
+                selected = str(node.attrib.get("selected", "") or "").strip().lower()
+                if checked == "true" or selected == "true":
+                    continue
+                b = parse_bounds(node.attrib.get("bounds", ""))
+                if not b or (b[2] - b[0] <= 0 or b[3] - b[1] <= 0):
+                    continue
+                cx, cy = (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+                if cx <= 460 and 1950 <= cy <= 2360:
+                    return {"text": txt, "bounds": list(b), "center_xy": [cx, cy], "source": "xml"}
+        ocr_items = self._ocr_scan_items(shot_name)
+        for item in ocr_items or []:
+            if not item or len(item) < 3:
+                continue
+            text, second, third = item[0], item[1], item[2]
+            if isinstance(third, (tuple, list)) and len(third) == 4:
+                box = third
+                cx = int((float(box[0]) + float(box[2])) / 2.0)
+                cy = int((float(box[1]) + float(box[3])) / 2.0)
+            else:
+                try:
+                    cx, cy = int(second), int(third)
+                except (TypeError, ValueError):
+                    continue
+            t = re.sub(r"\s+", "", str(text or ""))
+            if not t or "已选" in t or "取消" in t or "●" in t or "✓" in t or "√" in t:
+                continue
+            if (t == "选择" or t == "○选择" or (t.endswith("选择") and len(t) <= 4)) and cx <= 460 and 1950 <= cy <= 2360:
+                return {
+                    "text": text,
+                    "center_xy": (cx, cy),
+                    "source": "ocr",
+                }
+        return None
+
+    def _find_preview_select_node_with_ocr_fallback(
+        self,
+        xml: str,
+        *,
+        shot_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        node = self._find_preview_select_node(xml, shot_name=shot_name)
+        if node:
+            return node
+        fallback = self._find_node_with_ocr_fallback(
+            xml, ("○ 选择", "○选择", "选择"), shot_name=shot_name, y_range=(1950, 2360), exact=True
+        )
+        if not fallback:
+            return None
+        cx, cy = fallback.get("center_xy", (9999, 9999))
+        label = re.sub(r"\s+", "", str(fallback.get("text", "") or ""))
+        if cx > 460 or not (1950 <= cy <= 2360):
+            return None
+        if any(tok in label for tok in ("已选", "取消", "●", "✓", "√")):
+            return None
+        return fallback
+
     def navigate_to_publish_page(
         self,
         *,
@@ -2984,6 +3096,7 @@ class DouyinScheduledPublisher:
         video_tab_clicked = False
         thumbnail_clicked = False
         preview_selected = False
+        preview_next_streak = 0
         growth_plan_unavailable_hits = 0
         budget_sec = max(float(step_timeout_sec) * 5.0, 40.0)
 
@@ -3074,18 +3187,20 @@ class DouyinScheduledPublisher:
                 self._human_pause(pause_range)
                 continue
             if screen == "VIDEO_EDITOR":
-                # 成长计划相册视频预览页：未勾选左下角「选择」时「下一步」灰显，必须先点「选择」再点「下一步」
-                if not preview_selected:
-                    sel_node = find_ui_node_by_text(
-                        xml, ("选择",), y_range=(1980, 2360), exact=True
-                    ) or self._find_node_with_ocr_fallback(
-                        xml, ("选择",), shot_name=f"_nav_{idx}.png",
-                        y_range=(1980, 2360), exact=True,
-                    )
+                # 预览页「选择」勾选状态以 XML checked/selected 为准：
+                # 已选节点绝不重复点击（防反选）；状态未知且未选过时，仅在找到未勾选节点时点一次；
+                # 连续两次「下一步」仍停留预览页 → 勾选状态不可确认，安全停止而不是盲点「选择」。
+                sel_state = self._preview_selection_state(xml)
+                if sel_state == "selected":
+                    preview_selected = True
+                need_select = sel_state == "unselected" or (sel_state == "unknown" and not preview_selected)
+                if need_select:
+                    sel_node = self._find_preview_select_node_with_ocr_fallback(xml, shot_name=f"_nav_{idx}.png")
                     if sel_node:
                         self.tap(sel_node["center_xy"][0], sel_node["center_xy"][1], wait=0.0)
                         steps.append("TAP_PREVIEW_SELECT")
                         preview_selected = True
+                        preview_next_streak = 0
                         self._human_pause(pause_range)
                         continue
                 nxt = self._find_node_with_ocr_fallback(
@@ -3093,8 +3208,14 @@ class DouyinScheduledPublisher:
                 ) or self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
                 if not nxt:
                     raise RuntimeError("视频编辑页未找到「下一步」按钮")
+                if preview_next_streak >= 2:
+                    raise RuntimeError(
+                        "PREVIEW_SELECT_STATE_UNKNOWN: 预览页连续两次「下一步」仍停留，"
+                        f"勾选状态={sel_state}，安全停止以避免反选或死循环"
+                    )
                 self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
                 steps.append("TAP_EDITOR_NEXT")
+                preview_next_streak += 1
                 self._human_pause(pause_range)
                 continue
             popup_act = find_startup_popup_action(xml, draft_policy=draft_policy)
@@ -3133,22 +3254,32 @@ class DouyinScheduledPublisher:
                         self._human_pause(pause_range)
                         continue
             nxt = self._find_node_with_ocr_fallback(xml, ("下一步",), shot_name=f"_nav_{idx}.png")
-            if nxt and not preview_selected:
-                # 预览页 XML 未暴露「选择」节点而落入 UNKNOWN：先 OCR 兜底找未勾选「选择」，
-                # 避免死循环点击灰显「下一步」直到超时。
-                sel_fallback = self._find_node_with_ocr_fallback(
-                    xml, ("选择",), shot_name=f"_nav_{idx}.png",
-                    y_range=(1980, 2360), exact=True,
+            sel_state = self._preview_selection_state(xml)
+            need_unknown_select = (
+                sel_state == "unselected" or (sel_state == "unknown" and not preview_selected)
+            ) and steps.count("TAP_PREVIEW_SELECT") < 1
+            if nxt and need_unknown_select:
+                # 预览页 XML 未暴露「选择」节点而落入 UNKNOWN，或上一次点「下一步」灰显无变化：
+                # 仅在确认未勾选（或从未勾选）时点一次「选择」，随后不再重复点击防反选。
+                sel_fallback = self._find_preview_select_node_with_ocr_fallback(
+                    xml, shot_name=f"_nav_{idx}.png"
                 )
                 if sel_fallback:
                     self.tap(sel_fallback["center_xy"][0], sel_fallback["center_xy"][1], wait=0.0)
                     steps.append("TAP_PREVIEW_SELECT")
                     preview_selected = True
+                    preview_next_streak = 0
                     self._human_pause(pause_range)
                     continue
             if nxt:
+                if preview_next_streak >= 2:
+                    raise RuntimeError(
+                        "PREVIEW_SELECT_STATE_UNKNOWN: 预览页连续两次「下一步」仍停留，"
+                        f"勾选状态={sel_state}，安全停止以避免反选或死循环"
+                    )
                 self.tap(nxt["center_xy"][0], nxt["center_xy"][1], wait=0.0)
                 steps.append("TAP_UNKNOWN_NEXT")
+                preview_next_streak += 1
                 self._human_pause(pause_range)
             elif pause_range[1] > 0:
                 time.sleep(0.4)

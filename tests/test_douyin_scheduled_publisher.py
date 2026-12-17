@@ -2060,10 +2060,12 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
         cmds = []
         pub.adb = lambda *args, **kw: cmds.append(args)
         pub.cleanup_remote_batch("test-00000000000000000000000000000000")
-        shell_cmd = cmds[0][1]
-        self.assertIn(f'[ ! -L "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
-        self.assertIn(f'[ ! -e "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmd)
-        self.assertIn("rm -f --", shell_cmd)
+        shell_cmds = [a[1] for a in cmds if a and a[0] == "shell" and len(a) == 2]
+        self.assertGreaterEqual(len(shell_cmds), 3)
+        self.assertIn(f'[ -L "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmds[0])
+        self.assertIn(f'[ ! -e "{dsp.DEFAULT_REMOTE_DRAFT_DIR}" ]', shell_cmds[0])
+        self.assertTrue(any("rm -f --" in c for c in shell_cmds[1:]))
+        self.assertTrue(all("(" not in c and ")" not in c for c in shell_cmds))
 
 
 if __name__ == "__main__":
