@@ -5,6 +5,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 import yaml
 import pytest
 from PIL import Image, ImageDraw
@@ -234,3 +235,108 @@ def test_derive_cover_vi_copy_strips_sku_and_picks_formula():
     assert c["formula"] == "contrast_wear"
     assert "YR26199" not in c["title"] and "YR26199" not in c["subtitle"]
     assert c["highlight"] in c["title"]
+
+
+def test_enforce_opening_pacing_cuts_ensures_visual_change_hook_and_text_split():
+    """V4.5 P1：子段必须有真实画面变化、仅首镜保留 hook、时序文本按子段切分。"""
+    clips = [{
+        "id": "c01_hook", "st": 100.0, "end": 112.2, "dur": 12.2,
+        "zoom": 1.3, "effect": "none", "is_hook": True, "category": "hook",
+        "desc": "甲乙丙丁戊己庚辛壬癸子丑",
+        "full_text": "甲乙丙丁戊己庚辛壬癸子丑",
+        "text_segments": [
+            {"start": 100.0, "end": 103.2, "text": "甲乙丙"},
+            {"start": 103.2, "end": 107.6, "text": "丁戊己庚"},
+            {"start": 107.6, "end": 112.2, "text": "辛壬癸子丑"},
+        ],
+    }]
+    fixed, notes = enforce_opening_pacing_cuts(clips, {"slicing_rules": {"pacing_curve": {
+        "opening_max_first_shot_sec": 4.5, "opening_min_cuts_0_10s": 2}}})
+    assert len(fixed) == 3 and notes
+    assert sum(1 for c in fixed if c.get("is_hook")) == 1
+    assert fixed[0]["is_hook"] is True
+    for a, b in zip(fixed, fixed[1:]):
+        assert (a["zoom"], a["effect"]) != (b["zoom"], b["effect"]), f"相邻子段无画面变化: {a} / {b}"
+    assert [c["full_text"] for c in fixed] == ["甲乙丙", "丁戊己庚", "辛壬癸子丑"]
+    assert all(c["desc"] for c in fixed)
+    assert fixed[1]["st"] == 103.2 and fixed[2]["st"] == 107.6
+    assert all(len(c.get("text_segments", [])) >= 1 for c in fixed)
+    assert round(sum(c["dur"] for c in fixed), 2) == pytest.approx(12.2, abs=0.05)
+
+
+def test_asr_typo_manual_review_rule_never_suggested_for_auto_replace():
+    """「随便宜」只能人工核对，不得自动建议替换为极限词「最便宜」。"""
+    from src.tools.asr_subtitle_auditor import audit_clips_speech_and_subtitles
+    res = audit_clips_speech_and_subtitles([{"id": "c01", "text": "这个随便宜"}])
+    assert "随便宜" not in (res.get("suggested_subtitle_replacements") or {})
+    issue = next(i for i in res["block_issues"] if i["token"] == "随便宜")
+    assert issue["suggested_fix"] == ""
+    assert "人工核对" in issue["detail"]
+
+
+def test_stage_render_reads_same_cover_meta_path_it_writes_and_drops_stale_meta(tmp_path, monkeypatch):
+    """P2：render_manifest 读取 stage_render 写入的 cover_meta.json，且旧封面元数据不会串用。"""
+    import hashlib
+    from unittest.mock import MagicMock, patch
+    from src.runtime.stages.render import stage_render
+    from src.core.project_context import compute_full_file_sha256
+
+    proj_dir = tmp_path / "proj"
+    work_dir = proj_dir / "work" / "run_meta"
+    output_dir = proj_dir / "output" / "run_meta"
+    analysis_dir = work_dir / "analysis"
+    analysis_dir.mkdir(parents=True)
+    output_dir.mkdir(parents=True)
+    mat_dir = proj_dir / "mat"
+    mat_dir.mkdir()
+    vid_path = mat_dir / "live.mp4"
+    vid_path.write_bytes(b"video_bytes_meta")
+    vid_sha = compute_full_file_sha256(str(vid_path))
+    cov_src = analysis_dir / "cov1.jpg"
+    cov_src.write_bytes(b"cover_src")
+    (analysis_dir / "cover_candidates.json").write_text(
+        json.dumps([{"id": "cand_01", "image_path": str(cov_src)}]), encoding="utf-8")
+    (output_dir / "cover_meta.json").write_text(
+        json.dumps({"cover_style": "stale_style", "ab_experiment": "stale_ab"}), encoding="utf-8")
+    plan = {
+        "schema_version": "3.2", "run_id": "run_meta",
+        "selected_cover": {"id": "cand_01", "image_path": str(cov_src)},
+        "clips": [{"id": "c1", "source_id": "src_01", "source_file": str(vid_path),
+                   "source_file_sha256": vid_sha, "start": 0, "end": 2}],
+    }
+    plan_h = hashlib.sha256(
+        json.dumps({k: v for k, v in plan.items() if k != "validated_plan_hash"},
+                   sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    plan["validated_plan_hash"] = plan_h
+    (work_dir / "validated_plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    (work_dir / "plan_audit.json").write_text(
+        json.dumps({"audit_status": "APPROVED", "passed": True, "validated_plan_hash": plan_h}), encoding="utf-8")
+    (work_dir / "run_context.json").write_text(
+        json.dumps({"schema_version": "3.2", "run_id": "run_meta", "output_dir": str(output_dir)}), encoding="utf-8")
+    (work_dir / "spec_snapshot.json").write_text(json.dumps({"product": {"name": "羊绒衫"}, "options": {}}), encoding="utf-8")
+    (work_dir / "input_manifest.json").write_text(json.dumps({
+        "schema_version": "3.1",
+        "source_videos": [{"source_id": "src_01", "path": str(vid_path), "sha256": vid_sha}],
+    }), encoding="utf-8")
+
+    def fake_render_cover(src_img, spec, out_cov, out_meta):
+        assert out_meta.endswith("cover_meta.json")
+        Path(out_cov).write_bytes(b"rendered_cover")
+        Path(out_meta).write_text(json.dumps({
+            "cover_style": "editorial_sash", "ab_experiment": "ab_race",
+            "cover_hook_formula": "contrast_wear",
+        }), encoding="utf-8")
+
+    def fake_assemble(plan_arg, out_p):
+        Path(out_p).write_bytes(b"video_bytes")
+        return out_p, 2.0
+
+    mock_assembler = MagicMock()
+    mock_assembler.assemble_final_video.side_effect = fake_assemble
+    with patch("src.runtime.stage_services.VideoAssembler", return_value=mock_assembler), \
+         patch("src.runtime.stage_services.render_cover_with_meta", side_effect=fake_render_cover):
+        stage_render(str(work_dir))
+    manifest = json.loads((output_dir / "render_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cover_style"] == "editorial_sash"
+    assert manifest["cover_ab_experiment"] == "ab_race"
+    assert manifest["cover_hook_formula"] == "contrast_wear"

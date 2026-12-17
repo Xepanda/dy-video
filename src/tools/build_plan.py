@@ -323,6 +323,17 @@ def build_blocks(segments: List[Dict[str, Any]],
 
         clean.append(dict(s, text=text))
 
+    # 需求 3：无任何商品语义类目命中的句子（如「他们坐船跟我们坐船有什么区别」）
+    # 与商品无关，不得借合并块夹带进入成片——逐句淘汰而不是只在块级判空。
+    semantic_clean: List[Dict[str, Any]] = []
+    for s in clean:
+        seg_cats = _classify(s.get("text", ""), prod_ctx=prod_ctx)
+        if not seg_cats:
+            rejected.append({**s, "reason": "无商品语义闲聊（无任何漏斗类目命中）"})
+            continue
+        semantic_clean.append(s)
+    clean = semantic_clean
+
     blocks: List[Dict[str, Any]] = []
     multi = any(s.get("source_file") for s in clean)
     if multi:
@@ -940,6 +951,74 @@ def _derive_cta_text(spec_data: Dict[str, Any]) -> str:
     return "点左下角小黄车看同款穿搭"
 
 
+def _split_text_by_ratio(text: str, ratio: float) -> Tuple[str, str]:
+    t = str(text or "")
+    if not t:
+        return "", ""
+    if len(t) == 1:
+        return t, ""
+    cut = int(round(len(t) * max(0.0, min(1.0, ratio))))
+    cut = max(1, min(len(t) - 1, cut))
+    return t[:cut], t[cut:]
+
+
+def _clip_segments(clip: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = clip.get("segments") or clip.get("text_segments") or []
+    segs: List[Dict[str, Any]] = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        try:
+            st = float(s.get("start", s.get("st", 0.0)))
+            ed = float(s.get("end", st))
+        except (TypeError, ValueError):
+            continue
+        if ed > st:
+            segs.append({"start": st, "end": ed, "text": str(s.get("text", "") or "")})
+    segs.sort(key=lambda x: x["start"])
+    return segs
+
+
+def _text_for_range(segs: List[Dict[str, Any]], st: float, ed: float) -> str:
+    parts = [
+        s["text"] for s in segs
+        if s["end"] > st + 0.02 and s["start"] < ed - 0.02 and s["text"]
+    ]
+    return "，".join(parts).strip("，")
+
+
+def _clip_visual_signature(clip: Dict[str, Any]) -> Tuple[Any, ...]:
+    return (
+        round(float(clip.get("zoom", 1.0) or 1.0), 3),
+        str(clip.get("effect", "none") or "none"),
+        str(clip.get("source_file", "") or ""),
+    )
+
+
+def _has_visual_change(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    if _clip_visual_signature(a) != _clip_visual_signature(b):
+        return True
+    try:
+        gap = float(b.get("st", 0.0)) - float(a.get("end", 0.0))
+        if abs(gap) > 0.05:
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _pick_alt_zoom(prev_zoom: float, z_max: float) -> float:
+    z_max = max(1.0, float(z_max or 1.35))
+    prev = float(prev_zoom or 1.0)
+    cands = sorted({round(min(z_max, max(1.0, c)), 3) for c in (1.0, 1.12, 1.3)})
+    feasible = [c for c in cands if abs(c - prev) >= 0.08]
+    if feasible:
+        return min(feasible, key=lambda c: abs(c - prev))
+    if prev >= (1.0 + z_max) / 2.0:
+        return 1.0
+    return round(min(z_max, prev + 0.12), 3)
+
+
 def enforce_opening_pacing_cuts(
     clips: List[Dict[str, Any]],
     constraints: Optional[Dict[str, Any]] = None,
@@ -952,18 +1031,20 @@ def enforce_opening_pacing_cuts(
     pc = (((constraints or {}).get("slicing_rules") or {}).get("pacing_curve") or {})
     max_first_sec = float(pc.get("opening_max_first_shot_sec", 4.5) or 4.5)
     min_cuts_10s = int(pc.get("opening_min_cuts_0_10s", 2) or 2)
+    z_max = float(((constraints or {}).get("zoom_effect") or {}).get("max_zoom", 1.35) or 1.35)
     notes: List[str] = []
     out = [dict(c) for c in clips]
 
     def _cuts_in_10s(seq: List[Dict[str, Any]]) -> int:
         acc = 0.0
         cuts = 0
-        for idx, c in enumerate(seq[:-1]):
+        for idx in range(len(seq) - 1):
+            c = seq[idx]
             acc += float(c.get("dur") or (float(c["end"]) - float(c["st"])))
-            if acc <= 10.0:
-                cuts += 1
-            else:
+            if acc > 10.0 + 1e-6:
                 break
+            if _has_visual_change(c, seq[idx + 1]):
+                cuts += 1
         return cuts
 
     def _split_clip_at(seq: List[Dict[str, Any]], idx: int, split_dur: float) -> bool:
@@ -974,16 +1055,55 @@ def enforce_opening_pacing_cuts(
         if dur < min_subclip_sec * 2.0:
             return False
         cut_dur = max(min_subclip_sec, min(split_dur, dur - min_subclip_sec))
-        mid = round(st + cut_dur, 3)
+        target_mid = st + cut_dur
+        mid = round(target_mid, 3)
+        segs = _clip_segments(c)
+        if segs:
+            bounds = sorted(
+                {round(s["start"], 3) for s in segs} | {round(s["end"], 3) for s in segs}
+            )
+            feasible = [
+                b for b in bounds
+                if (b - st) >= min_subclip_sec - 1e-6 and (ed - b) >= min_subclip_sec - 1e-6
+            ]
+            if feasible:
+                mid = round(min(feasible, key=lambda b: abs(b - target_mid)), 3)
         left = dict(c)
         left["end"] = mid
         left["dur"] = round(mid - st, 3)
         right = dict(c)
         right["st"] = mid
         right["dur"] = round(ed - mid, 3)
-        # 第二段轻推 1.12x 制造景别变化，打破同机位单调
-        if float(right.get("zoom", 1.0) or 1.0) <= 1.02:
-            right["zoom"] = 1.12
+
+        full_text = str(c.get("full_text") or c.get("text") or "")
+        if segs:
+            l_text = _text_for_range(segs, st, mid)
+            r_text = _text_for_range(segs, mid, ed)
+            if not l_text and not r_text:
+                ratio = (mid - st) / dur if dur > 0 else 0.5
+                l_text, r_text = _split_text_by_ratio(full_text, ratio)
+        else:
+            ratio = (mid - st) / dur if dur > 0 else 0.5
+            l_text, r_text = _split_text_by_ratio(full_text, ratio)
+
+        for part, txt in ((left, l_text), (right, r_text)):
+            part["full_text"] = txt
+            part["text"] = txt
+            part["desc"] = (txt[:24] + "…") if len(txt) > 24 else txt
+            if segs:
+                pst, ped = float(part["st"]), float(part["end"])
+                part["text_segments"] = [
+                    {"start": s["start"], "end": s["end"], "text": s["text"]}
+                    for s in segs if s["end"] > pst + 0.02 and s["start"] < ped - 0.02
+                ]
+        left["is_hook"] = bool(c.get("is_hook", False))
+        right["is_hook"] = False
+        left_zoom = round(min(z_max, max(1.0, float(left.get("zoom", 1.0) or 1.0))), 3)
+        left["zoom"] = left_zoom
+        right_zoom = _pick_alt_zoom(left_zoom, z_max)
+        right["zoom"] = right_zoom
+        if abs(right_zoom - left_zoom) < 0.05:
+            right["effect"] = "hflip" if str(left.get("effect", "none")) != "hflip" else "none"
         seq[idx:idx + 1] = [left, right]
         return True
 
@@ -997,7 +1117,7 @@ def enforce_opening_pacing_cuts(
         else:
             break
 
-    # 2) 前 10 秒切点数不足时，切分落在前 10s 内最长的片段
+    # 2) 前 10 秒有效画面切点数不足时，切分落在前 10s 内最长的片段
     guard2 = 0
     while guard2 < 4 and _cuts_in_10s(out) < min_cuts_10s:
         guard2 += 1
@@ -1015,13 +1135,15 @@ def enforce_opening_pacing_cuts(
         if best_idx is None:
             break
         if _split_clip_at(out, best_idx, best_dur / 2.0):
-            notes.append(f"V4.5开场门禁：0–10s 切点数不足 {min_cuts_10s}，已切分第 {best_idx + 1} 镜（原 {best_dur:.2f}s）")
+            notes.append(f"V4.5开场门禁：0–10s 有效画面切点不足 {min_cuts_10s}，已切分第 {best_idx + 1} 镜（原 {best_dur:.2f}s）")
         else:
             break
 
     if notes:
         for i, c in enumerate(out, 1):
-            c["id"] = f"c{i:02d}"
+            cat = str(c.get("category") or "clip")
+            c["id"] = f"c{i:02d}_{cat}"
+            c["is_hook"] = (i == 1) and bool(c.get("is_hook", False) or i == 1)
     return out, notes
 
 
@@ -1532,6 +1654,15 @@ def build_plan(
             "desc": (b.get("text", "")[:24] + "…") if len(b.get("text", "")) > 24 else b.get("text", ""),
             "full_text": b.get("text", ""),
         }
+        _b_segs = [
+            {"start": round(float(s.get("start", 0.0) or 0.0), 3),
+             "end": round(float(s.get("end", 0.0) or 0.0), 3),
+             "text": str(s.get("text", "") or "")}
+            for s in (b.get("segments") or [])
+            if isinstance(s, dict)
+        ]
+        if _b_segs:
+            clip["text_segments"] = _b_segs
 
         if b.get("source_file"):
             clip["source_file"] = b["source_file"]

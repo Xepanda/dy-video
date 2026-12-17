@@ -199,11 +199,25 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
                     pass
 
     if cover_source_img and os.path.isfile(cover_source_img):
+        for stale_meta in (
+            cover_meta_path,
+            os.path.splitext(final_cover_path)[0] + "_render_meta.json",
+        ):
+            if os.path.isfile(stale_meta):
+                try:
+                    os.remove(stale_meta)
+                except Exception:
+                    pass
         render_cover_fn(cover_source_img, spec, final_cover_path, cover_meta_path)
     else:
         from PIL import Image
         _cov_res = (_load_constraints().get("cover", {}) or {}).get("resolution") or [1080, 1440]
         Image.new("RGB", (int(_cov_res[0]), int(_cov_res[1])), color=(20, 20, 20)).save(final_cover_path)
+        if os.path.isfile(cover_meta_path):
+            try:
+                os.remove(cover_meta_path)
+            except Exception:
+                pass
 
     tmp_final_video = os.path.join(output_dir, f"temp_final_{uuid.uuid4().hex[:6]}.mp4")
     final_video = os.path.join(output_dir, "final.mp4")
@@ -314,10 +328,9 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
     final_video_fast = compute_file_sha256(final_video)
     cover_sha256 = compute_full_file_sha256(final_cover_path) if os.path.isfile(final_cover_path) else ""
     cover_meta_info: Dict[str, Any] = {}
-    cover_meta_candidate = os.path.splitext(final_cover_path)[0] + "_render_meta.json"
-    if os.path.isfile(cover_meta_candidate):
+    if os.path.isfile(cover_meta_path):
         try:
-            with open(cover_meta_candidate, "r", encoding="utf-8") as f:
+            with open(cover_meta_path, "r", encoding="utf-8") as f:
                 cover_meta_info = json.load(f) or {}
         except Exception:
             cover_meta_info = {}

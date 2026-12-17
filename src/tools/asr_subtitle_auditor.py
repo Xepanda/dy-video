@@ -98,7 +98,8 @@ def audit_clips_speech_and_subtitles(
             fix_val = str((meta or {}).get("fix") or "").strip() if isinstance(meta, dict) else str(meta or "").strip()
             reason = str((meta or {}).get("reason") or "疑似 ASR 同音错别字") if isinstance(meta, dict) else "疑似 ASR 同音错别字"
             clip_typos.append({"wrong": w_tok, "suggested_fix": fix_val, "reason": reason})
-            if fix_val:
+            manual_review = ("人工核对" in reason) or ("需人工" in reason)
+            if fix_val and not manual_review:
                 suggested_replacements[w_tok] = fix_val
             block_issues.append(
                 {
@@ -109,7 +110,11 @@ def audit_clips_speech_and_subtitles(
                     "text": effective_text[:60],
                     "detail": (
                         f"分镜 {cid} 存在未校对 ASR 错字「{w_tok}」（{reason}）"
-                        + (f"，建议在 subtitle_replacements 中校对为「{fix_val}」" if fix_val else "，建议核对原声或替换为清晰片段")
+                        + (
+                            "，请人工核对原声后修正"
+                            if manual_review
+                            else (f"，建议在 subtitle_replacements 中校对为「{fix_val}」" if fix_val else "，建议核对原声或替换为清晰片段")
+                        )
                     ),
                 }
             )
