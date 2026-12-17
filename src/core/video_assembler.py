@@ -360,6 +360,41 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
 DEDUP_MIN_ZOOM = 1.0
 
 
+def measure_ebur128_loudness(video_path: str) -> Dict[str, Optional[float]]:
+    """实测成片 EBU R128 综合响度与真峰值（Issue #34 Item 3 闭环校验依据）。"""
+    import re as _re
+    out: Dict[str, Optional[float]] = {"integrated_lufs": None, "true_peak_dbtp": None}
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-nostats", "-i", video_path,
+             "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except Exception:
+        return out
+    for line in (res.stderr or "").splitlines():
+        s = line.strip()
+        if s.startswith("I:") and "LUFS" in s:
+            m = _re.search(r"I:\s*(-?[0-9.]+)\s*LUFS", s)
+            if m:
+                out["integrated_lufs"] = float(m.group(1))
+        if s.startswith("Peak:") and "dBFS" in s:
+            m = _re.search(r"Peak:\s*(-?[0-9.]+)\s*dBFS", s)
+            if m:
+                out["true_peak_dbtp"] = float(m.group(1))
+    return out
+
+
+def build_loudness_correction_filter(
+    delta_db: float,
+    tp_max: float,
+) -> str:
+    """导出后闭环修正滤镜：按实测偏差做增益并用真峰值限幅兜底。"""
+    limiter = round(10 ** ((float(tp_max) - 0.4) / 20.0), 3)
+    return f"volume={float(delta_db):.2f}dB,alimiter=limit={limiter}:level=false"
+
+
 def build_loudnorm_audio_spec(
     measured: Optional[Dict[str, Any]],
     target_lufs: float,
@@ -1576,6 +1611,60 @@ class VideoAssembler:
             output_mp4_path
         ], cwd=self.work_dir, desc=f"最终总装导出 ({total_dur:.1f}s)")
 
+        # —— 5.5b 导出后闭环响度校验与修正（Issue #34 Item 3）——
+        # 高瞬态素材 dynamic loudnorm 仍可能欠补（实测 -12.8 LUFS），
+        # 按实测偏差做最多 2 轮增益+真峰值限幅修正，避免 QC 拦截且不破 TP。
+        loudness_measurements: List[Dict[str, Any]] = []
+        loudness_corrections = 0
+        try:
+            m0 = measure_ebur128_loudness(output_mp4_path)
+            loudness_measurements.append({"pass": 0, **m0})
+            for pass_i in range(1, 3):
+                cur_i = m0.get("integrated_lufs")
+                cur_tp = m0.get("true_peak_dbtp")
+                if cur_i is None:
+                    break
+                delta = target_lufs - float(cur_i)
+                tp_ok = (cur_tp is None) or (float(cur_tp) <= tp_max)
+                if abs(delta) <= 0.6 and tp_ok:
+                    break
+                if tp_ok and delta < 0:
+                    delta = max(delta, -3.0)
+                else:
+                    delta = max(-3.0, min(3.0, delta))
+                if abs(delta) < 0.2 and tp_ok:
+                    break
+                tmp_fix = output_mp4_path + f".loudfix{pass_i}.mp4"
+                corr_filter = build_loudness_correction_filter(delta, tp_max)
+                try:
+                    self._run_cmd([
+                        "ffmpeg", "-y", "-i", output_mp4_path,
+                        "-map", "0:v:0", "-map", "0:a:0",
+                        "-c:v", "copy",
+                        "-af", corr_filter,
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                        "-movflags", "+faststart",
+                        tmp_fix,
+                    ], cwd=self.work_dir, desc=f"响度闭环修正 #{pass_i} ({delta:+.2f}dB)")
+                except Exception as e:
+                    print(f"[LOUDNORM] 闭环修正 #{pass_i} 失败（保留上一版）: {e}")
+                    if os.path.exists(tmp_fix):
+                        try:
+                            os.remove(tmp_fix)
+                        except OSError:
+                            pass
+                    break
+                if not os.path.isfile(tmp_fix) or os.path.getsize(tmp_fix) == 0:
+                    break
+                os.replace(tmp_fix, output_mp4_path)
+                loudness_corrections = pass_i
+                m0 = measure_ebur128_loudness(output_mp4_path)
+                loudness_measurements.append({"pass": pass_i, **m0})
+                print(f"[LOUDNORM] 闭环修正 #{pass_i}: delta={delta:+.2f}dB -> "
+                      f"I={m0.get('integrated_lufs')} LUFS, TP={m0.get('true_peak_dbtp')} dBTP")
+        except Exception as e:
+            print(f"[LOUDNORM] 闭环校验跳过（{e}）")
+
         # —— 5.6 叠加元素清单（QC 复测依据） -—
         zoom_c_meta = self.constraints.get("zoom_effect", {}) or {}
         magn_c_meta = self.constraints.get("magnifier_effect", {}) or {}
@@ -1700,6 +1789,8 @@ class VideoAssembler:
             "split_clips": [c["id"] for c in plan["clips"]
                             if c.get("effect") == "split"],
             "total_duration": round(total_dur, 3),
+            "loudness_measurements": loudness_measurements,
+            "loudness_corrections": loudness_corrections,
         }
         meta_path = os.path.join(self.work_dir, "video_overlay_meta.json")
         with open(meta_path, "w", encoding="utf-8") as f:

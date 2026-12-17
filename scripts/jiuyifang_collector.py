@@ -2428,6 +2428,71 @@ class JiuyifangCollector:
         }
 
 
+    def _ordered_livestream_buttons(
+        self,
+        live_boxes: Sequence[OcrBox],
+        live_edit_btns: Sequence[OcrBox],
+    ) -> List[OcrBox]:
+        """直播场次入口逻辑顺序：推荐场次置首并去重，保证 index 0/1 不会落到同一按钮。"""
+        btns = list(live_edit_btns)
+        preferred = pick_preferred_livestream_button(live_boxes, y_range=(680, 2300))
+        ordered: List[OcrBox] = []
+        if preferred is not None and any(
+            b.cx == preferred.cx and b.cy == preferred.cy for b in btns
+        ):
+            ordered.append(preferred)
+        for b in btns:
+            if not any(b.cx == o.cx and b.cy == o.cy for o in ordered):
+                ordered.append(b)
+        return ordered
+
+    def _run_category_precheck(self, dest_dir: str, product_title: str) -> Optional[Dict[str, Any]]:
+        """对已下载首段前 60s 做 ASR 品类预检，识别主讲外套、目标品为配角的串款场次。"""
+        try:
+            mp4s = sorted(
+                os.path.join(dest_dir, fn)
+                for fn in os.listdir(dest_dir)
+                if fn.lower().endswith(".mp4")
+                and os.path.getsize(os.path.join(dest_dir, fn)) > 100_000
+            )
+        except OSError:
+            return None
+        if not mp4s:
+            return None
+        try:
+            from src.core.asr_engine import AsrEngine
+            engine = AsrEngine()
+            segs = engine.transcribe_video(
+                mp4s[0],
+                cache_json_path=os.path.join(dest_dir, "asr_first60_cache.json"),
+            )
+        except Exception as e:
+            print(f"  [ASR-PRECHECK] 首段 ASR 预检跳过（{e}）")
+            return {"error": str(e), "aligned": None, "recommend_next_livestream": False}
+        window = [
+            s for s in (segs or [])
+            if float(s.get("start", 0.0) or 0.0) <= 60.0
+        ]
+        check = assess_asr_category_alignment(window, product_title)
+        print(
+            f"  [ASR-PRECHECK] 目标品类={check.get('target_category')} 命中={check.get('target_hits')} "
+            f"主导其他品类={check.get('dominant_other_category')} 对齐={check.get('aligned')}"
+        )
+        return check
+
+    def _persist_category_check(self, dest_dir: str, check: Dict[str, Any]) -> None:
+        meta_path = os.path.join(dest_dir, "product_meta.json")
+        if not os.path.isfile(meta_path):
+            return
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            meta["asr_category_check"] = check
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"  [ASR-PRECHECK] 写入 product_meta.json 失败（忽略）: {e}")
+
     def _reset_workbench_to_top(
         self,
         boxes: Sequence[OcrBox],
@@ -2435,17 +2500,15 @@ class JiuyifangCollector:
         normalized_target: Optional[str] = None,
         max_pulldowns: int = 5,
     ) -> Tuple[List[OcrBox], Optional[OcrBox]]:
-        """工作台列表回顶（Issue #34 Item 2）：连续采集时若列表停在底部，先下滑回顶避免漏检顶部 SKU。"""
+        """工作台列表回顶（Issue #34 Item 2）：连续采集时若列表停在底部，先下滑回顶避免漏检顶部 SKU。
+
+        固定顶栏文案（搜索商品/工作台/选品广场）始终存在，不能作为「已在顶部」证据；
+        改为连续两屏文本指纹完全一致才判定触底/到顶，且至少执行一次下拉。
+        """
         cur_boxes = list(boxes)
         w, h = self.adb.screen_w, self.adb.screen_h
         prev_fp: Optional[str] = None
-        for step in range(max_pulldowns):
-            # 若顶部已见到「搜索商品」/「工作台」/「有素材」顶栏，说明已在顶部区域
-            if any(
-                b.cy <= int(h * 0.32) and any(k in b.text for k in ("搜索商品", "工作台", "选品广场"))
-                for b in cur_boxes
-            ):
-                break
+        for step in range(max(1, max_pulldowns)):
             fp = "|".join(sorted(f"{b.text.strip()}@{b.cy // 40}" for b in cur_boxes if b.text.strip()))
             if prev_fp is not None and fp == prev_fp:
                 break
@@ -2664,25 +2727,92 @@ class JiuyifangCollector:
             raise CollectorError(
                 f"在直播记录中未找到任何「去剪辑」场次（策略={account_policy}, 已检查标签={available_tab_names or [chosen_account_tab]}）"
             )
-        if livestream_index >= len(live_edit_btns):
+        ordered_btns = self._ordered_livestream_buttons(live_boxes, live_edit_btns)
+        if livestream_index >= len(ordered_btns):
             livestream_index = 0
-        chosen_btn = live_edit_btns[livestream_index]
-        if livestream_index == 0:
-            preferred_btn = pick_preferred_livestream_button(live_boxes, y_range=(680, 2300))
-            if preferred_btn is not None and any(
-                b.cx == preferred_btn.cx and b.cy == preferred_btn.cy for b in live_edit_btns
-            ):
-                if (preferred_btn.cx, preferred_btn.cy) != (chosen_btn.cx, chosen_btn.cy):
-                    print(f"  [SOURCE] 优先命中「推荐剪辑」直播场次入口: y={preferred_btn.cy}")
-                chosen_btn = preferred_btn
-        self.adb.human_tap(
-            chosen_btn.cx,
-            chosen_btn.cy,
-            wait_min=4.0,
-            wait_max=4.8,
-            label=f"进入[{chosen_account_tab}]第{livestream_index + 1}场直播剪辑",
-        )
+        if ordered_btns[livestream_index].cy != live_edit_btns[min(livestream_index, len(live_edit_btns) - 1)].cy:
+            print(f"  [SOURCE] 优先命中「推荐剪辑」直播场次入口: y={ordered_btns[livestream_index].cy}")
 
+        tried_buttons: set = set()
+        attempt = 0
+        current_index = livestream_index
+        while True:
+            chosen_btn = ordered_btns[current_index]
+            tried_buttons.add((chosen_btn.cx, chosen_btn.cy))
+            self.adb.human_tap(
+                chosen_btn.cx,
+                chosen_btn.cy,
+                wait_min=4.0,
+                wait_max=4.8,
+                label=f"进入[{chosen_account_tab}]第{current_index + 1}场直播剪辑",
+            )
+            attempt_prefix = folder_prefix if attempt == 0 else f"{folder_prefix}L{attempt + 2}_"
+            res = self._collect_after_entering_livestream(
+                card_title=card_title,
+                card_sku=card_sku,
+                skip_sku_set=skip_sku_set,
+                output_root=output_root,
+                segments_spec=segments_spec,
+                product_url=product_url,
+                added_to_showcase=added_showcase,
+                chosen_account_tab=chosen_account_tab,
+                available_tab_names=available_tab_names,
+                product_index=product_index,
+                folder_prefix=attempt_prefix,
+            )
+            if res.get("skipped_processed"):
+                return res
+            dest_dir = str(res.get("dest_dir") or "")
+            check = self._run_category_precheck(dest_dir, res.get("product_name") or card_title) if dest_dir else None
+            if check:
+                self._persist_category_check(dest_dir, check)
+                res["asr_category_check"] = check
+            next_candidate = next(
+                (i for i, b in enumerate(ordered_btns) if (b.cx, b.cy) not in tried_buttons),
+                None,
+            )
+            if not (check and check.get("recommend_next_livestream")) or next_candidate is None or attempt >= 1:
+                res["sku_id"] = res.get("sku_id")
+                res["product_index"] = product_index
+                res["source_account_tab"] = chosen_account_tab
+                res["account_evaluation_required"] = ("主号" not in chosen_account_tab)
+                return res
+            print(
+                f"  [ASR-PRECHECK] 前 60s 品类与目标品不一致（主导={check.get('dominant_other_category')}），"
+                f"切换至另一场直播重试（第 {attempt + 2} 次）"
+            )
+            w, h = self.adb.screen_w, self.adb.screen_h
+            self.adb.human_tap(
+                int(w * 0.055), int(h * 0.068), wait_min=2.5, wait_max=3.2, label="返回直播记录"
+            )
+            _, live_boxes = self._capture_and_scan("live_list_after_category_mismatch")
+            live_boxes = _wait_live_list_loaded(live_boxes, "live_list_after_category_mismatch")
+            refreshed_btns = find_all_text(live_boxes, "去剪辑", y_range=(680, 2300))
+            if not refreshed_btns:
+                return res
+            ordered_btns = self._ordered_livestream_buttons(live_boxes, refreshed_btns)
+            current_index = next(
+                (i for i, b in enumerate(ordered_btns) if (b.cx, b.cy) not in tried_buttons),
+                0,
+            )
+            attempt += 1
+
+    def _collect_after_entering_livestream(
+        self,
+        *,
+        card_title: str,
+        card_sku: str,
+        skip_sku_set: set,
+        output_root: str,
+        segments_spec: str,
+        product_url: Optional[str],
+        added_to_showcase: Optional[bool],
+        chosen_account_tab: str,
+        available_tab_names: List[str],
+        product_index: int,
+        folder_prefix: str,
+    ) -> Dict[str, Any]:
+        """进入某场直播剪辑页后：SKU 正向核验与切换 → 下载片段 → 落盘汇总。"""
         # 确定落盘目录名（优先按 SKU 命名）；久一坊直播剪辑页默认打开该场第 1 个商品，
         # 采用正向 Fail-Closed 核验：仅当 SKU 精确相等（或无 SKU 时标题核心词核验通过）才放行，否则自动切换并切失败阻断防串品
         _, ed_boxes = self._capture_and_scan("clip_editor_peek")

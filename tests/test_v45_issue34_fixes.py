@@ -175,3 +175,147 @@ def test_preferred_livestream_and_asr_category_alignment_detect_sidekick():
     chk_ok = assess_asr_category_alignment(ok_segs, "三针绞花毛衣 S26793")
     assert chk_ok["aligned"] is True
     assert chk_ok["recommend_next_livestream"] is False
+
+
+def test_preview_select_skips_checked_and_enforces_two_axis_bounds():
+    """P1 回归：已勾选节点不得返回（防反选），横向越界节点不得返回。"""
+    pub = DouyinScheduledPublisher.__new__(DouyinScheduledPublisher)
+    pub._ocr_scan_items = lambda _shot: []
+
+    checked_xml = (
+        '<hierarchy><node text="选择" checked="true" bounds="[100,2100][200,2200]" /></hierarchy>'
+    )
+    assert pub._find_preview_select_node(checked_xml, shot_name="t.png") is None
+
+    right_side_xml = (
+        '<hierarchy><node text="选择" bounds="[800,2100][900,2200]" /></hierarchy>'
+    )
+    assert pub._find_preview_select_node(right_side_xml, shot_name="t.png") is None
+
+    ok_xml = '<hierarchy><node text="选择" bounds="[100,2100][200,2200]" /></hierarchy>'
+    node = pub._find_preview_select_node(ok_xml, shot_name="t.png")
+    assert node is not None and node["center_xy"] == [150, 2150]
+
+    assert pub._preview_selection_state(checked_xml) == "selected"
+    assert pub._preview_selection_state(ok_xml) == "unselected"
+    assert pub._preview_selection_state("<hierarchy><node text='下一步' bounds='[1,1][2,2]' /></hierarchy>") == "unknown"
+
+
+def test_preview_unknown_selection_state_stops_safely_after_two_next():
+    """P1 回归：勾选状态未知时不得盲点「选择」反选；连续两次「下一步」仍停留必须安全停止。"""
+    pub = DouyinScheduledPublisher.__new__(DouyinScheduledPublisher)
+    pub.user_id = 999
+    tapped = []
+    pub.tap = lambda x, y, wait=0.0: tapped.append((x, y))
+    pub._human_pause = lambda r: None
+    pub.check_human_verification_on_screen = lambda *a, **k: None
+    preview_xml = (
+        '<hierarchy><node text="剪辑" bounds="[900,400][1000,460]" />'
+        '<node text="下一步" bounds="[820,2100][1040,2220]" /></hierarchy>'
+    )
+    pub.dump_xml = lambda _name: preview_xml
+    pub._ocr_scan_items = lambda _shot: []
+    with pytest.raises(RuntimeError) as ctx:
+        pub.navigate_to_publish_page(
+            entry_mode="home_shoot", step_timeout_sec=5.0, pause_range=(0.0, 0.0)
+        )
+    assert "PREVIEW_SELECT_STATE_UNKNOWN" in str(ctx.value)
+    assert sum(1 for _x, y in tapped if y == 2160) == 2, f"只允许点两次「下一步」: {tapped}"
+    assert not any(y == 2150 for _x, y in tapped), "状态未知时不得盲点「选择」"
+
+
+def test_workbench_reset_to_top_does_not_stop_on_fixed_header():
+    """P2 回归：固定顶栏文案始终存在，不得据此跳过下拉（此前零次滑动）。"""
+    col = JiuyifangCollector.__new__(JiuyifangCollector)
+    swipes = []
+    col.adb = SimpleNamespace(
+        screen_w=1080,
+        screen_h=2340,
+        human_swipe=lambda x1, y1, x2, y2, **kw: swipes.append((y1, y2)),
+    )
+    fixed_header_boxes = [
+        _mk_box("工作台", 40, 60, 200, 120),
+        _mk_box("搜索商品", 100, 250, 400, 310),
+        _mk_box("底部商品 Z99999", 100, 1400, 600, 1460),
+    ]
+    col._capture_and_scan = lambda _name: ("shot.png", fixed_header_boxes)
+    col._reset_workbench_to_top(fixed_header_boxes, normalized_target="S26793", max_pulldowns=3)
+    assert len(swipes) >= 1, "固定标题不能作为已在顶部的证据"
+    assert len(swipes) <= 2, "两屏一致后应判定到顶停止"
+
+
+def test_ordered_livestream_buttons_dedup_preferred_so_retry_uses_other_scene():
+    """P1 回归：推荐场次置首后索引 0/1 指向不同场次，重试不会重复同一场。"""
+    col = JiuyifangCollector.__new__(JiuyifangCollector)
+    boxes = [
+        _mk_box("主号第1场 12-16", 80, 600, 500, 650),
+        _mk_box("去剪辑", 820, 600, 980, 650),
+        _mk_box("推荐剪辑", 80, 960, 260, 1010),
+        _mk_box("去剪辑", 820, 980, 980, 1030),
+    ]
+    btns = [b for b in boxes if b.text == "去剪辑"]
+    ordered = col._ordered_livestream_buttons(boxes, btns)
+    assert len(ordered) == 2
+    assert (ordered[0].cx, ordered[0].cy) != (ordered[1].cx, ordered[1].cy)
+    assert ordered[0].cy == 1005, "推荐场次必须置首"
+    assert ordered[1].cy == 625
+
+
+def test_loudness_closed_loop_reaches_target_within_tolerance(tmp_path):
+    """Item 6 回归：高瞬态合成音频经真实 ffmpeg 响度闭环后落入 -10.5±1.5 LUFS 且 TP ≤ -0.5。"""
+    import math
+    import random
+    import struct
+    import subprocess
+    import wave
+    from src.core.video_assembler import (
+        build_loudness_correction_filter,
+        measure_ebur128_loudness,
+    )
+
+    wav = tmp_path / "hi_tp.wav"
+    random.seed(7)
+    sr, dur = 48000, 6.0
+    frames = bytearray()
+    for i in range(int(sr * dur)):
+        t = i / sr
+        env = 0.55 + 0.45 * math.sin(2 * math.pi * 3.1 * t)
+        v = random.uniform(-1, 1) * 0.12 * env
+        ph = t % 0.37
+        if ph < 0.025:
+            v += random.uniform(-1, 1) * 0.55 * (1 - ph / 0.025)
+        s = int(max(-1.0, min(1.0, v)) * 32767)
+        frames += struct.pack("<hh", s, s)
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(bytes(frames))
+
+    pre = tmp_path / "pre.wav"
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-y", "-i", str(wav), "-filter_complex",
+        "[0:a]alimiter=limit=0.794:level=false,"
+        "loudnorm=I=-10.0:TP=-0.5:LRA=11:linear=false[aloud];"
+        "[aloud]alimiter=limit=0.851:level=false[a]",
+        "-map", "[a]", "-c:a", "pcm_s16le", str(pre),
+    ], capture_output=True, check=True)
+    m0 = measure_ebur128_loudness(str(pre))
+    assert m0["integrated_lufs"] is not None and m0["true_peak_dbtp"] is not None
+
+    cur = pre
+    for i in range(1, 4):
+        m = measure_ebur128_loudness(str(cur))
+        delta = -10.5 - float(m["integrated_lufs"])
+        if abs(delta) <= 0.5:
+            break
+        nxt = tmp_path / f"fix{i}.wav"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-y", "-i", str(cur),
+            "-af", build_loudness_correction_filter(delta, -0.5),
+            "-c:a", "pcm_s16le", str(nxt),
+        ], capture_output=True, check=True)
+        cur = nxt
+    final = measure_ebur128_loudness(str(cur))
+    assert abs(final["integrated_lufs"] + 10.5) <= 1.5, f"闭环后响度仍偏离目标: {final}"
+    assert final["true_peak_dbtp"] <= -0.5 + 0.05, f"真峰值超上限: {final}"
