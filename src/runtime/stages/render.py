@@ -284,9 +284,15 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
 
     copywriting_path = os.path.join(output_dir, "copywriting.md")
     hook_info = plan.get("hook_card") or plan.get("hook") or {}
-    hook_text = hook_info.get("text", "") if isinstance(hook_info, dict) else str(hook_info)
+    if isinstance(hook_info, dict):
+        hook_text = hook_info.get("text", "") if hook_info.get("enabled", True) else "(未启用)"
+    else:
+        hook_text = str(hook_info)
     cta_info = plan.get("cta") or plan.get("cta_card") or {}
-    cta_text = cta_info.get("text", "") if isinstance(cta_info, dict) else str(cta_info)
+    if isinstance(cta_info, dict):
+        cta_text = cta_info.get("text", "") if cta_info.get("enabled", True) else "(未启用)"
+    else:
+        cta_text = str(cta_info)
     prod_name = (spec.get("product") or {}).get("name", "本品")
     md_content = f"""# 带货视频文案与分镜说明
 
@@ -307,9 +313,17 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
     final_video_sha256 = compute_full_file_sha256(final_video)
     final_video_fast = compute_file_sha256(final_video)
     cover_sha256 = compute_full_file_sha256(final_cover_path) if os.path.isfile(final_cover_path) else ""
+    cover_meta_info: Dict[str, Any] = {}
+    cover_meta_candidate = os.path.splitext(final_cover_path)[0] + "_render_meta.json"
+    if os.path.isfile(cover_meta_candidate):
+        try:
+            with open(cover_meta_candidate, "r", encoding="utf-8") as f:
+                cover_meta_info = json.load(f) or {}
+        except Exception:
+            cover_meta_info = {}
 
     render_manifest = {
-        "schema_version": "3.3",
+        "schema_version": "3.4",
         "run_id": context.get("run_id"),
         "project_id": context.get("project_id"),
         "validated_plan_hash": actual_plan_hash,
@@ -318,6 +332,9 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
         "video_fast_fingerprint": final_video_fast,
         "cover_path": final_cover_path,
         "cover_sha256": cover_sha256,
+        "cover_style": cover_meta_info.get("cover_style"),
+        "cover_ab_experiment": cover_meta_info.get("ab_experiment"),
+        "cover_hook_formula": cover_meta_info.get("cover_hook_formula"),
         "opening_black_screen": opening_probe,
         "rendered_at": time.time(),
         "rendered_at_str": time.strftime("%Y-%m-%d %H:%M:%S"),

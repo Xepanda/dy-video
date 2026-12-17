@@ -847,57 +847,182 @@ def _extract_product_context(spec_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_SAFE_CTA_CATEGORIES = (
+    "鹅绒服", "羽绒服", "雪地靴", "马丁靴", "针织衫", "打底衫", "阔腿裤",
+    "半身裙", "连衣裙", "牛仔裤", "毛衣", "开衫", "大衣", "外套", "卫衣",
+    "裤子", "半裙", "女鞋", "棉服",
+)
+
+
+def _clean_product_title_for_copy(text: str) -> str:
+    """剔除 SKU 码、品牌前缀、克重规格碎片，避免派生 Hook/CTA 出现 `120g12` 残词。"""
+    s = str(text or "").strip()
+    s = re.sub(r"(?i)\b[A-Za-z]{1,4}\d{3,6}\b", " ", s)
+    s = re.sub(r"CONCISETXM|【唐小木】|唐小木", " ", s)
+    s = re.sub(r"充绒[\s\d.gG克/+~-]+", " ", s)
+    s = re.sub(r"\b\d+(?:\.\d+)?\s*(?:g|G|克|cm|CM|mm)\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ·-_，,。")
+    return s
+
+
+def _extract_safe_category_noun(full_text: str) -> Optional[str]:
+    for kw in _SAFE_CTA_CATEGORIES:
+        if kw in full_text:
+            return kw
+    return None
+
+
 def _derive_hook_text(spec_data: Dict[str, Any]) -> str:
-    """Hook 标题卡文案派生（2026-10-26：消除爆款款硬编码，零硬编码泛化）。
+    """Hook 标题卡文案派生（V4.5：防半词/规格截断 + 人群/痛点钩子兜底）。
 
     优先级：spec.options.hook_card_text 显式指定
-          → 商品名两行拼接（title_line1 · title_line2）。
-    720×168 卡片 / 40px 字号下 16 字可完整展示。超长时避免单字斩断。
+          → 清洗规格噪声后的完整核心款名 + 卖点钩子（≤16 字，绝不截出 `充绒`/`120g12`）。
     """
     opts = spec_data.get("options", {}) or {}
     explicit = str(opts.get("hook_card_text") or "").strip()
     if explicit:
         return explicit[:16]
     product = spec_data.get("product", {}) or {}
-    l1 = str(product.get("title_line1") or "").strip()
-    l2 = str(product.get("title_line2") or "").strip()
+    raw_name = str(product.get("name") or "").strip()
+    l1 = _clean_product_title_for_copy(product.get("title_line1") or "")
+    l2 = _clean_product_title_for_copy(product.get("title_line2") or "")
+    full_clean = _clean_product_title_for_copy(raw_name or f"{l1} {l2}")
+    cat = _extract_safe_category_noun(f"{raw_name} {l1} {l2}")
+
+    if full_clean and len(full_clean.replace(" ", "")) <= 12:
+        core = full_clean.replace(" ", "")
+        if cat in ("鹅绒服", "羽绒服", "大衣", "外套"):
+            cand = f"{core}·显瘦不臃肿"
+            if len(cand) <= 16:
+                return cand
+        elif cat in ("雪地靴", "马丁靴", "女鞋"):
+            cand = f"{core}·保暖显腿直"
+            if len(cand) <= 16:
+                return cand
+        return core
     if l1 and l2:
-        full_joined = f"{l1}{l2}"
-        # 优先防半词截断：若原始商品名本身 <= 16 字，直接完整展示而非被 title_line1 劈断
-        if len(full_joined) <= 16:
-            return full_joined
-        combined = f"{l1} · {l2}"
-        if len(combined) <= 16:
-            return combined
-        if len(l1) <= 16:
-            return l1
-        return l1[:16]
-    if l1 or l2:
-        cand = l1 or l2
-        return cand[:16]
-    return "今晚必看爆款"
+        joined = f"{l1}{l2}".replace(" ", "")
+        if len(joined) <= 16:
+            return joined
+    if cat:
+        if cat in ("鹅绒服", "羽绒服"):
+            return f"显瘦不臃肿·实穿{cat}"[:16]
+        if cat in ("雪地靴", "马丁靴", "女鞋"):
+            return f"保暖显腿直·冬季{cat}"[:16]
+        return f"显瘦百搭·实穿{cat}"[:16]
+    if l1:
+        return l1.replace(" ", "")[:16]
+    return "显瘦实穿·冬季穿搭推荐"
 
 
 def _derive_cta_text(spec_data: Dict[str, Any]) -> str:
-    """片尾 CTA 文案派生（2026-10-26）：优先 spec.options.cta_text；
-    否则按商品名生成行动召唤。480×100 徽章 / 28px 字号下 14 字内。"""
+    """片尾 CTA 文案派生（V4.5：优先完整品类词，杜绝 `看120g12` / `看版羽绒服` 残词截断）。"""
     opts = spec_data.get("options", {}) or {}
     explicit = str(opts.get("cta_text") or "").strip()
     if explicit:
         return explicit[:14]
     product = spec_data.get("product", {}) or {}
-    l1 = str(product.get("title_line1") or "").strip()
-    l2 = str(product.get("title_line2") or "").strip()
-    name = l2 or l1
-    if name:
-        cand = f"戳左下方小黄车看{name}"
+    raw_all = " ".join(
+        str(product.get(k) or "").strip()
+        for k in ("name", "title", "title_line1", "title_line2")
+        if str(product.get(k) or "").strip()
+    )
+    cat = _extract_safe_category_noun(raw_all)
+    if cat:
+        cand = f"点左下角小黄车看同款{cat}"
         if len(cand) <= 14:
             return cand
-        for kw in ("毛衣", "开衫", "针织衫", "大衣", "外套", "羽绒服", "卫衣", "裤子", "半裙"):
-            if kw in name or kw in l1:
-                return f"戳左下方小黄车看{kw}"
-        return cand[:14]
-    return "戳左下方小黄车查看上身搭配"
+        return f"戳左下角小黄车看{cat}"[:14]
+    clean = _clean_product_title_for_copy(product.get("title_line1") or product.get("name") or "")
+    clean_compact = clean.replace(" ", "")
+    if clean_compact and len(f"戳左下角小黄车看{clean_compact}") <= 14:
+        return f"戳左下角小黄车看{clean_compact}"
+    return "点左下角小黄车看同款穿搭"
+
+
+def enforce_opening_pacing_cuts(
+    clips: List[Dict[str, Any]],
+    constraints: Optional[Dict[str, Any]] = None,
+    *,
+    min_subclip_sec: float = 1.8,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """V4.5 开场 0–10s 强制快切门禁：消除 `首镜 > 4.5s` 或 `0–10s < 2 切` 的催眠长镜。"""
+    if not clips:
+        return clips, []
+    pc = (((constraints or {}).get("slicing_rules") or {}).get("pacing_curve") or {})
+    max_first_sec = float(pc.get("opening_max_first_shot_sec", 4.5) or 4.5)
+    min_cuts_10s = int(pc.get("opening_min_cuts_0_10s", 2) or 2)
+    notes: List[str] = []
+    out = [dict(c) for c in clips]
+
+    def _cuts_in_10s(seq: List[Dict[str, Any]]) -> int:
+        acc = 0.0
+        cuts = 0
+        for idx, c in enumerate(seq[:-1]):
+            acc += float(c.get("dur") or (float(c["end"]) - float(c["st"])))
+            if acc <= 10.0:
+                cuts += 1
+            else:
+                break
+        return cuts
+
+    def _split_clip_at(seq: List[Dict[str, Any]], idx: int, split_dur: float) -> bool:
+        c = seq[idx]
+        st = float(c["st"])
+        ed = float(c["end"])
+        dur = ed - st
+        if dur < min_subclip_sec * 2.0:
+            return False
+        cut_dur = max(min_subclip_sec, min(split_dur, dur - min_subclip_sec))
+        mid = round(st + cut_dur, 3)
+        left = dict(c)
+        left["end"] = mid
+        left["dur"] = round(mid - st, 3)
+        right = dict(c)
+        right["st"] = mid
+        right["dur"] = round(ed - mid, 3)
+        # 第二段轻推 1.12x 制造景别变化，打破同机位单调
+        if float(right.get("zoom", 1.0) or 1.0) <= 1.02:
+            right["zoom"] = 1.12
+        seq[idx:idx + 1] = [left, right]
+        return True
+
+    # 1) 首镜超长强制切分（确保首镜 <= max_first_sec）
+    guard = 0
+    while guard < 3 and out and float(out[0].get("dur") or (float(out[0]["end"]) - float(out[0]["st"]))) > max_first_sec:
+        guard += 1
+        target_d = min(3.2, max_first_sec - 0.5)
+        if _split_clip_at(out, 0, target_d):
+            notes.append(f"V4.5开场门禁：首镜超 {max_first_sec:.1f}s，已自动切分为 {out[0]['dur']:.2f}s + {out[1]['dur']:.2f}s")
+        else:
+            break
+
+    # 2) 前 10 秒切点数不足时，切分落在前 10s 内最长的片段
+    guard2 = 0
+    while guard2 < 4 and _cuts_in_10s(out) < min_cuts_10s:
+        guard2 += 1
+        acc = 0.0
+        best_idx = None
+        best_dur = 0.0
+        for idx, c in enumerate(out):
+            dur = float(c.get("dur") or (float(c["end"]) - float(c["st"])))
+            if acc >= 10.0:
+                break
+            if dur >= min_subclip_sec * 2.0 and dur > best_dur:
+                best_dur = dur
+                best_idx = idx
+            acc += dur
+        if best_idx is None:
+            break
+        if _split_clip_at(out, best_idx, best_dur / 2.0):
+            notes.append(f"V4.5开场门禁：0–10s 切点数不足 {min_cuts_10s}，已切分第 {best_idx + 1} 镜（原 {best_dur:.2f}s）")
+        else:
+            break
+
+    if notes:
+        for i, c in enumerate(out, 1):
+            c["id"] = f"c{i:02d}"
+    return out, notes
 
 
 def build_plan(
@@ -1435,6 +1560,12 @@ def build_plan(
 
     if not clips:
         raise ValueError("未能在素材中选出任何合规分镜块（可能全部命中黑名单）")
+
+    # V4.5 开场 0–10s 强制快切门禁：消除 12s 零切点催眠开场
+    clips, _opening_notes = enforce_opening_pacing_cuts(clips, constraints)
+    if _opening_notes:
+        meta["notes"].extend(_opening_notes)
+        total = round(sum(float(c.get("dur") or (float(c["end"]) - float(c["st"]))) for c in clips), 2)
 
     # ————————————————————————————————————————————————————————————
     # 特效决策（2026-10-24）：effect 从"写死常量"改为**决策变量**
