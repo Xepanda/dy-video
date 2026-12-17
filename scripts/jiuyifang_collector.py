@@ -2326,7 +2326,7 @@ class JiuyifangCollector:
         source_account_tab: str = "主号",
         available_account_tabs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """从当前已打开的「直播剪辑」页下载指定讲解片段并更新 product_meta.json / job_spec.json。"""
+        """在指定目录的独立子目录中采集本次片段，返回实际目录及任务清单。"""
         _, boxes = self._capture_and_scan("clip_editor_entry")
         state = detect_screen_state(boxes)
         if state != "CLIP_EDITOR":
@@ -2349,6 +2349,7 @@ class JiuyifangCollector:
             print(f"[INFO] auto 智能片段优选: {', '.join(picked_labels)}")
 
         os.makedirs(dest_dir, exist_ok=True)
+        dest_dir = tempfile.mkdtemp(prefix="attempt_", dir=os.path.abspath(dest_dir))
         downloaded_clips: List[Dict[str, Any]] = []
         for idx in chosen_indices:
             pill = pills[idx]
@@ -2446,19 +2447,27 @@ class JiuyifangCollector:
                 ordered.append(b)
         return ordered
 
-    def _run_category_precheck(self, dest_dir: str, product_title: str) -> Optional[Dict[str, Any]]:
-        """对已下载首段前 60s 做 ASR 品类预检，识别主讲外套、目标品为配角的串款场次。"""
-        try:
-            mp4s = sorted(
-                os.path.join(dest_dir, fn)
-                for fn in os.listdir(dest_dir)
-                if fn.lower().endswith(".mp4")
-                and os.path.getsize(os.path.join(dest_dir, fn)) > 100_000
-            )
-        except OSError:
-            return None
-        if not mp4s:
-            return None
+    @staticmethod
+    def _current_videos(dest_dir: str, clips: List[Dict[str, Any]]) -> List[str]:
+        """仅接受本次目录中成功下载的有效片段，保持清单顺序。"""
+        if not dest_dir or not isinstance(clips, list) or not clips:
+            raise CollectorError("本次下载清单为空或无效")
+        root = os.path.realpath(dest_dir)
+        videos = []
+        for clip in clips:
+            if not isinstance(clip, dict) or clip.get("skipped") or not clip.get("local_path"):
+                raise CollectorError("下载清单缺少成功下载记录")
+            path = os.path.realpath(str(clip["local_path"]))
+            if (os.path.dirname(path) != root or not path.lower().endswith(".mp4")
+                    or path in videos or not os.path.isfile(path) or os.path.getsize(path) <= 100_000):
+                raise CollectorError("下载清单包含无效或重复片段")
+            videos.append(path)
+        return videos
+
+    def _run_category_precheck(self, dest_dir: str, product_title: str,
+                               downloaded_clips: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """对本次下载首段前 60s 做 ASR 品类预检。"""
+        mp4s = self._current_videos(dest_dir, downloaded_clips)
         try:
             from src.core.asr_engine import AsrEngine
             engine = AsrEngine()
@@ -2763,7 +2772,9 @@ class JiuyifangCollector:
             if res.get("skipped_processed"):
                 return res
             dest_dir = str(res.get("dest_dir") or "")
-            check = self._run_category_precheck(dest_dir, res.get("product_name") or card_title) if dest_dir else None
+            check = self._run_category_precheck(
+                dest_dir, res.get("product_name") or card_title, res.get("downloaded_clips") or []
+            )
             if check:
                 self._persist_category_check(dest_dir, check)
                 res["asr_category_check"] = check
@@ -3020,51 +3031,27 @@ class JiuyifangCollector:
         source_account_tab: str = "主号",
         available_account_tabs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """汇总本目录所有有效 MP4，写入 product_meta.json，并可选抓取商品信息生成 job_spec.json。"""
+        """只为本次下载生成元数据与任务清单。"""
+        all_mp4s = self._current_videos(dest_dir, downloaded_clips)
+        for video in all_mp4s:
+            ffprobe_verify(video)
         meta_path = os.path.join(dest_dir, "product_meta.json")
-        existing_meta: Dict[str, Any] = {}
-        if os.path.isfile(meta_path):
-            try:
-                with open(meta_path, "r", encoding="utf-8") as f:
-                    existing_meta = json.load(f)
-            except Exception:
-                existing_meta = {}
+        final_url = product_url or ""
+        final_sku = sku_id or os.path.basename(os.path.dirname(dest_dir)).replace("jiuyifang_", "")
 
-        final_url = product_url or existing_meta.get("product_url") or ""
-        final_sku = sku_id or existing_meta.get("sku_id") or os.path.basename(dest_dir).replace("jiuyifang_", "")
-        final_name = existing_meta.get("product_name") or product_name
-
-        # 扫描目录下所有已校验 mp4（按文件名升序排列，天然保持直播时间顺序）
-        all_mp4s = sorted(
-            os.path.join(dest_dir, fn)
-            for fn in os.listdir(dest_dir)
-            if fn.lower().endswith(".mp4") and os.path.getsize(os.path.join(dest_dir, fn)) > 100_000
-        )
-        abs_dir = os.path.abspath(dest_dir)
-        abs_mp4s = [os.path.abspath(p) for p in all_mp4s]
-
-        prev_clips = list(existing_meta.get("downloaded_clips") or [])
-        by_local = {str(c.get("local_path") or c.get("filename")): c for c in prev_clips if isinstance(c, dict)}
-        for c in downloaded_clips:
-            by_local[str(c.get("local_path") or c.get("filename"))] = c
-        merged_clips = list(by_local.values())
-
-        meta = dict(existing_meta)
-        meta.update(
-            {
-                "product_name": final_name,
-                "sku_id": final_sku,
-                "product_url": final_url,
-                "source_account_tab": source_account_tab,
-                "available_account_tabs": available_account_tabs or existing_meta.get("available_account_tabs") or [source_account_tab],
-                "account_evaluation_required": ("主号" not in str(source_account_tab)),
-                "available_segments": available_segments or existing_meta.get("available_segments") or [],
-                "downloaded_clips": merged_clips,
-                "all_local_videos": abs_mp4s,
-                "phone_cleaned_count": sum(1 for c in merged_clips if c.get("cleaned_from_phone")),
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        )
+        meta = {
+            "product_name": product_name,
+            "sku_id": final_sku,
+            "product_url": final_url,
+            "source_account_tab": source_account_tab,
+            "available_account_tabs": available_account_tabs or [source_account_tab],
+            "account_evaluation_required": ("主号" not in str(source_account_tab)),
+            "available_segments": available_segments or [],
+            "downloaded_clips": downloaded_clips,
+            "all_local_videos": all_mp4s,
+            "phone_cleaned_count": sum(1 for c in downloaded_clips if c.get("cleaned_from_phone")),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
         if added_to_showcase is not None:
             meta["added_to_showcase"] = added_to_showcase
         with open(meta_path, "w", encoding="utf-8") as f:
@@ -3073,17 +3060,10 @@ class JiuyifangCollector:
         # 生成/更新 job_spec.json（使用绝对路径确保无论从何目录调用 prepare 均能精准定位）
         spec_path = os.path.join(dest_dir, "job_spec.json")
         spec: Dict[str, Any] = {}
-        if os.path.isfile(spec_path):
-            try:
-                with open(spec_path, "r", encoding="utf-8") as f:
-                    spec = json.load(f)
-            except Exception:
-                spec = {}
-
-        spec.setdefault("project_id", os.path.basename(dest_dir))
-        spec["raw_video_path"] = abs_dir
-        spec["raw_video_paths"] = abs_mp4s
-        spec.setdefault("options", {"duration_range": "45-65", "split_strategy": "force_off"})
+        spec["project_id"] = os.path.basename(dest_dir)
+        spec["raw_video_path"] = all_mp4s[0]
+        spec["raw_video_paths"] = all_mp4s
+        spec["options"] = {"duration_range": "45-65", "split_strategy": "force_off"}
 
         fetched_info = None
         if self.fetch_product_info and final_url:

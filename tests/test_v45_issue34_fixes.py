@@ -353,7 +353,11 @@ def test_collect_stops_after_two_mismatched_livestreams():
     assert [c.args[0] for c in col._persist_category_check.call_args_list] == ["one", "two"]
 
 
-def test_assemble_stops_after_three_failed_corrections(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True])
+def test_assemble_stops_after_three_failed_corrections(tmp_path, monkeypatch, existing):
+    import hashlib
+    import json
+    from src.runtime.stages.render import stage_render
     import subprocess
     from unittest.mock import Mock
     from src.core import video_assembler as va
@@ -369,8 +373,103 @@ def test_assemble_stops_after_three_failed_corrections(tmp_path, monkeypatch):
                        "desc": "测试", "text": "测试", "zoom": 1., "effect": "none"}],
             "subtitles": {"keywords": [], "replacements": {}},
             "packaging": {"hook_card_enabled": False, "cta_enabled": False, "platform_bar_enabled": False}}
-    assembler = va.VideoAssembler(str(tmp_path), constraints={})
-    with pytest.raises(RuntimeError, match="三轮响度校正"):
-        assembler.assemble_final_video(plan, str(tmp_path / "out.mp4"))
+    work = tmp_path / "work" / "run_test"
+    output = tmp_path / "output" / "run_test"
+    work.mkdir(parents=True)
+    output.mkdir(parents=True)
+    final = output / "final.mp4"
+    original = (tmp_path / "source.mp4").read_bytes()
+    if existing:
+        final.write_bytes(original)
+    plan["clips"][0]["source_id"] = "s1"
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    files = {
+        "validated_plan": plan,
+        "plan_audit": {"audit_status": "APPROVED", "passed": True, "validated_plan_hash": digest},
+        "run_context": {"run_id": "run_test", "output_dir": str(output)},
+        "spec_snapshot": {"product": {}, "options": {}},
+        "input_manifest": {"source_videos": [{"source_id": "s1", "path": src,
+                                               "sha256": hashlib.sha256(original).hexdigest()}]},
+    }
+    for name, data in files.items():
+        (work / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="FFmpeg 渲染合成失败.*三轮响度校正"):
+        stage_render(str(work))
     assert measure.call_count == 4
-    assert not (tmp_path / "violation_handling_report.json").exists()
+    assert not list(output.glob("temp_final*"))
+    assert not (output / "render_manifest.json").exists()
+    assert not (work / "violation_handling_report.json").exists()
+    if existing:
+        assert final.read_bytes() == original
+    else:
+        assert not final.exists()
+
+
+def test_retry_same_sku_uses_only_current_downloads(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from unittest.mock import Mock
+    from scripts import jiuyifang_collector as jc
+    from src.core.project_context import InputManifest, ProjectPaths
+
+    col = JiuyifangCollector.__new__(JiuyifangCollector)
+    col.fetch_product_info = False
+    col.adb = Mock()
+    col._capture_and_scan = lambda tag: (None, [])
+    monkeypatch.setattr(jc, "detect_screen_state", lambda boxes: "CLIP_EDITOR")
+    monkeypatch.setattr(jc, "parse_time_segments", lambda boxes: [SimpleNamespace(label="1", cx=1, cy=2)])
+    monkeypatch.setattr(jc, "parse_product_title_and_sku", lambda boxes: ("商品", "S12345"))
+    monkeypatch.setattr(jc, "select_segments_for_pills", lambda *args: [0])
+    monkeypatch.setattr(jc, "ffprobe_verify", lambda path: {})
+    engine = Mock()
+    engine.transcribe_video.return_value = []
+    monkeypatch.setitem(sys.modules, "src.core.asr_engine", SimpleNamespace(AsrEngine=lambda: engine))
+    base = tmp_path / "jiuyifang_S12345"
+    base.mkdir()
+    old = base / "old_wrong.mp4"
+    old.write_bytes(b"x" * 100001)
+    (base / "asr_first60_cache.json").write_text("old")
+
+    def download(pill, dest_dir, **kwargs):
+        current = Path(dest_dir) / "new_current.mp4"
+        current.write_bytes(b"y" * 100001)
+        (current.parent / "a_unlisted.mp4").write_bytes(b"x" * 100001)
+        return {"local_path": str(current)}
+
+    col.download_single_segment_from_clip_editor = download
+    attempts = [col.collect_from_clip_editor(str(base)) for _ in range(2)]
+    assert len({str(base), *(r["dest_dir"] for r in attempts)}) == 3
+    for result in attempts:
+        current = str(Path(result["dest_dir"]) / "new_current.mp4")
+        assert result["videos"] == [current]
+        spec = json.loads(Path(result["spec_path"]).read_text("utf-8"))
+        assert spec["raw_video_path"] == current
+        assert spec["raw_video_paths"] == [current]
+        paths = ProjectPaths(result["dest_dir"], materials_dir=result["dest_dir"])
+        manifest = InputManifest(paths).scan_and_resolve(explicit_video_paths=spec["raw_video_paths"])
+        assert [video["path"] for video in manifest["source_videos"]] == [current]
+        meta = json.loads(Path(result["meta_path"]).read_text("utf-8"))
+        assert meta["all_local_videos"] == [current]
+        assert [clip["local_path"] for clip in meta["downloaded_clips"]] == [current]
+        col._run_category_precheck(result["dest_dir"], "商品", result["downloaded_clips"])
+        assert engine.transcribe_video.call_args.args == (current,)
+        assert Path(engine.transcribe_video.call_args.kwargs["cache_json_path"]).parent == Path(current).parent
+    assert old.read_bytes() == b"x" * 100001
+
+
+def test_invalid_download_manifest_never_falls_back_to_directory(tmp_path):
+    from scripts.jiuyifang_collector import CollectorError
+
+    col = JiuyifangCollector.__new__(JiuyifangCollector)
+    col.fetch_product_info = False
+    old = tmp_path / "old_wrong.mp4"
+    old.write_bytes(b"x" * 100001)
+    invalid = tmp_path / "invalid.mp4"
+    invalid.write_bytes(b"broken")
+    for clips in ([], [{}], [{"local_path": str(invalid)}], [{"local_path": str(tmp_path / "missing.mp4")}],
+                  [{"local_path": str(old), "skipped": True}]):
+        with pytest.raises(CollectorError):
+            col._finalize_project_dir(dest_dir=str(tmp_path), product_name="商品", sku_id="S12345",
+                                      product_url=None, added_to_showcase=False, available_segments=[],
+                                      downloaded_clips=clips)
+    assert not (tmp_path / "job_spec.json").exists()
