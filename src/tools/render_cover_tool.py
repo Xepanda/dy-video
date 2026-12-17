@@ -39,11 +39,23 @@ def render_cover_with_meta(
         "title_en": "MIXCITY",
         "subtitle_cn": "深圳高端女装"
     })
-    product_info = spec_data.get("product", {
+    options = spec_data.get("options") or {}
+    product_info = dict(spec_data.get("product", {
         "title_line1": "半岛棉镂空钩花",
         "title_line2": "气质显瘦针织衫"
-    })
+    }) or {})
+    # 兼容顶层与 options 下覆盖参数，并把 A/B 赛马种子透传给封面渲染器
+    for k in ("ab_seed", "slot_index", "publish_date", "lookbook_no",
+              "cover_hook_title", "cover_highlight_span", "cover_subtitle",
+              "cover_series_tag", "cover_hook_formula"):
+        if k not in product_info:
+            val = spec_data.get(k) if spec_data.get(k) is not None else options.get(k)
+            if val is not None:
+                product_info[k] = val
+    if "ab_seed" not in product_info and spec_data.get("project_id"):
+        product_info["ab_seed"] = str(spec_data.get("project_id"))
 
+    resolved_style = spec_data.get("cover_style") or options.get("cover_style") or None
     renderer = MixCityCoverRenderer()
     out, meta = renderer.render_cover_with_meta(
         base_frame_path=base_frame_path,
@@ -51,7 +63,7 @@ def render_cover_with_meta(
         product_info=product_info,
         output_path=output_path,
         meta_output_path=meta_output_path,
-        cover_style=spec_data.get("cover_style") or None,
+        cover_style=resolved_style,
     )
     print(f"[COVER-TOOL] 高定封面渲染完成: {out}")
     return out, meta

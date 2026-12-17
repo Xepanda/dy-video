@@ -291,11 +291,19 @@ def inspect_cover_white_borders(cover_path: str,
     white = _white_mask(img)
 
     # —— 1) 全封面左右边缘条带 ——
+    # V4.5：clean_frame_card 底部刻意设计暖米色目录卡，全图边缘白边仅检测上半主图区（0:split_y），
+    # 防止底部目录卡经压缩后误报柱状白边，同时严查上半主图区白柱边。
+    edge_h = h
+    if str((cover_meta or {}).get("cover_style") or "") == "clean_frame_card":
+        split_y = int((cover_meta or {}).get("split_y") or 0)
+        if 100 <= split_y < h:
+            edge_h = split_y
     band = max(2, int(w * edge_band_ratio))
-    left_ratio = float(white[:, :band].mean())
-    right_ratio = float(white[:, w - band:].mean())
+    left_ratio = float(white[:edge_h, :band].mean())
+    right_ratio = float(white[:edge_h, w - band:].mean())
     result["edge"] = {
         "band_px": band,
+        "edge_height_px": edge_h,
         "left_white_ratio": round(left_ratio, 4),
         "right_white_ratio": round(right_ratio, 4),
     }
@@ -1562,11 +1570,16 @@ class QcAuditor:
                          if brand else "缺少品牌区 meta"),
                      metric_key="text.brand_bbox")
 
-        # 商品名在下方（y >= product_name_top_ratio * out_h）且底部留白 >= 60px
+        # 商品名在下方（y >= product_name_top_ratio * out_h）且底部留白达标
         prod = elements.get("product_name", {})
+        cover_style = str(meta.get("cover_style") or "")
         top_ratio = float(text_c.get("product_name_top_ratio", 0.78) or 0.78)
-        min_top_y = int(out_h * min(top_ratio, 0.78)) - 4
-        min_bottom_margin = 60 if out_h <= 1500 else 80
+        if cover_style in ("editorial_sash", "clean_frame_card"):
+            min_top_y = int(out_h * 0.68)
+            min_bottom_margin = 125 if cover_style == "clean_frame_card" else 160
+        else:
+            min_top_y = int(out_h * min(top_ratio, 0.78)) - 4
+            min_bottom_margin = 60 if out_h <= 1500 else 80
         bottom_margin = out_h - prod.get("bottom_y", out_h)
         ok_prod = bool(prod) and prod.get("top_y", 0) >= min_top_y and bottom_margin >= min_bottom_margin
         self._assert(ok_prod, "封面商品名几何",
@@ -1616,9 +1629,9 @@ class QcAuditor:
         """封面商品名区域金色色相复测（决策 2）。"""
         with open(cover_meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
-        if str(meta.get("cover_style") or "") == "clean_natural":
+        if str(meta.get("cover_style") or "") in ("clean_natural", "editorial_sash", "clean_frame_card"):
             self._skip("封面商品名金色色相",
-                       "clean_natural 自然帧封面（A/B 模式）不叠烫金大字，本项无检查对象",
+                       f"{meta.get('cover_style')} 封面模式不叠 MIXCITY 烫金大字，本项无检查对象",
                        metric_key="text.product_name_hue_range")
             return
         prod = meta.get("elements", {}).get("product_name", {})
