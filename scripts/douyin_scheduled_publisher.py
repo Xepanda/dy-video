@@ -3886,11 +3886,28 @@ class DouyinScheduledPublisher:
                         batch_id=batch_id,
                         violations=title_result.get("violations", []),
                     )
+                confirm_clicked = bool(title_result.get("confirm_clicked"))
+                returned_to_publish = bool(title_result.get("returned_to_publish_page"))
+                if not confirm_clicked or not returned_to_publish:
+                    reason = (
+                        "短标题确认按钮缺失或未能点击"
+                        if not confirm_clicked
+                        else "点击短标题确认后未返回发布页"
+                    )
+                    return fail_closed(
+                        "SHORT_TITLE_CONFIRM_FAILED",
+                        f"{reason}，已中止且不记录 SHORT_TITLE_FILLED",
+                        batch_id=batch_id,
+                        confirm_clicked=confirm_clicked,
+                        returned_to_publish_page=returned_to_publish,
+                    )
                 record(
                     "SHORT_TITLE_FILLED",
                     short_title=title_result.get("short_title", short_title),
                     truncated=bool(title_result.get("truncated")),
                     original_short_title=title_result.get("original_short_title", short_title),
+                    confirm_clicked=confirm_clicked,
+                    returned_to_publish_page=returned_to_publish,
                 )
 
             if hashtag_count > 0:
@@ -4225,6 +4242,13 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             print(json.dumps({"status": "ERROR", "message": "set-short-title 必须提供 --short-title"}, ensure_ascii=False))
             return 2
         res = pub.set_short_title(args.short_title)
+        if res.get("accepted") and not (
+            res.get("confirm_clicked") and res.get("returned_to_publish_page")
+        ):
+            res = {**res, "status": "CONFIRM_FAILED",
+                   "message": "短标题已输入但未确认返回发布页，按 fail-closed 中止"}
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 1
         print(json.dumps({"status": "OK" if res.get("accepted") else "REJECTED", **res}, ensure_ascii=False, indent=2))
         return 0 if res.get("accepted") else 1
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -200,6 +201,17 @@ def _titles_compatible(a: Any, b: Any) -> bool:
     return len(ta) >= 12 and len(tb) >= 12 and (ta[:12] in tb or tb[:12] in ta)
 
 
+def _finite_or_none(value: Any) -> Optional[float]:
+    """把任意输入转成有限浮点；NaN/Inf/非数值统一返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def parse_number(value: Any) -> Optional[float]:
     """解析数字/货币/百分数：`¥1,234.5`、`50%`、`1.2万`；占位符返回 None。"""
     if value is None:
@@ -207,7 +219,8 @@ def parse_number(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return float(value)
     if isinstance(value, (int, float)):
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else None
     s = str(value).strip()
     if not s or s in ("-", "--", "—", "–", "N/A", "n/a", "无", "/"):
         return None
@@ -225,6 +238,8 @@ def parse_number(value: Any) -> Optional[float]:
     try:
         num = float(s)
     except ValueError:
+        return None
+    if not math.isfinite(num):
         return None
     if pct:
         num = num / 100.0
@@ -254,7 +269,8 @@ def parse_duration(value: Any) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else None
     s = str(value).strip().replace(" ", "")
     if not s or s in ("-", "--", "—", "N/A"):
         return None
@@ -266,13 +282,16 @@ def parse_duration(value: Any) -> Optional[float]:
             total = 0.0
             for part in s.split(":"):
                 total = total * 60.0 + float(part)
+            if not math.isfinite(total):
+                return None
             return total
         except ValueError:
             return None
     try:
-        return float(s)
+        num = float(s)
     except ValueError:
         return None
+    return num if math.isfinite(num) else None
 
 
 def parse_datetime_minute(value: Any) -> Optional[str]:
@@ -989,7 +1008,7 @@ def _niche_tokens(niche: Optional[str]) -> List[str]:
 # ---------------------------------------------------------------- 汇总构建
 
 def _mean_or_none(values: Sequence[Optional[float]]) -> Optional[float]:
-    nums = [float(v) for v in values if v is not None]
+    nums = [v for v in (_finite_or_none(x) for x in values) if v is not None]
     if not nums:
         return None
     return round(sum(nums) / len(nums), 6)
@@ -1001,11 +1020,16 @@ def build_account_summary(daily_works: List[Dict[str, Any]],
     """由 7 日趋势 + 数据中心总览汇总 account_summary（官方总览优先）。"""
     summary: Dict[str, Any] = {}
     if daily_works:
-        summary["total_plays_7d"] = round(sum(r.get("total_plays") or 0.0 for r in daily_works), 2)
-        summary["works_count_7d"] = round(sum(r.get("publish_count") or 0.0 for r in daily_works), 2)
-        summary["total_likes_7d"] = round(sum(r.get("total_likes") or 0.0 for r in daily_works), 2)
-        summary["total_shares_7d"] = round(sum(r.get("total_shares") or 0.0 for r in daily_works), 2)
-        summary["total_comments_7d"] = round(sum(r.get("total_comments") or 0.0 for r in daily_works), 2)
+        summary["total_plays_7d"] = round(sum(_finite_or_none(r.get("total_plays")) or 0.0
+                                               for r in daily_works), 2)
+        summary["works_count_7d"] = round(sum(_finite_or_none(r.get("publish_count")) or 0.0
+                                               for r in daily_works), 2)
+        summary["total_likes_7d"] = round(sum(_finite_or_none(r.get("total_likes")) or 0.0
+                                               for r in daily_works), 2)
+        summary["total_shares_7d"] = round(sum(_finite_or_none(r.get("total_shares")) or 0.0
+                                                for r in daily_works), 2)
+        summary["total_comments_7d"] = round(sum(_finite_or_none(r.get("total_comments")) or 0.0
+                                                  for r in daily_works), 2)
         summary["completion_5s_rate_7d"] = _mean_or_none([r.get("completion_5s_rate") for r in daily_works])
         summary["bounce_2s_rate_7d"] = _mean_or_none([r.get("bounce_2s_rate") for r in daily_works])
         summary["cover_ctr_7d"] = _mean_or_none([r.get("cover_ctr") for r in daily_works])
@@ -1017,12 +1041,18 @@ def build_account_summary(daily_works: List[Dict[str, Any]],
             summary["engagement_rate_7d"] = round(engaged / plays, 6)
         summary["period"] = f"{daily_works[0]['date']} ~ {daily_works[-1]['date']}"
     if daily_fans:
-        summary["total_followers"] = daily_fans[-1].get("total_followers") or 0.0
-        summary["net_fans_7d"] = round(sum(r.get("net_fans") or 0.0 for r in daily_fans), 2)
-        summary["new_fans_7d"] = round(sum(r.get("new_fans") or 0.0 for r in daily_fans), 2)
-        summary["lost_fans_7d"] = round(sum(r.get("lost_fans") or 0.0 for r in daily_fans), 2)
-        summary["revisit_fans_7d"] = round(sum(r.get("revisit_fans") or 0.0 for r in daily_fans), 2)
+        summary["total_followers"] = _finite_or_none(daily_fans[-1].get("total_followers")) or 0.0
+        summary["net_fans_7d"] = round(sum(_finite_or_none(r.get("net_fans")) or 0.0
+                                            for r in daily_fans), 2)
+        summary["new_fans_7d"] = round(sum(_finite_or_none(r.get("new_fans")) or 0.0
+                                            for r in daily_fans), 2)
+        summary["lost_fans_7d"] = round(sum(_finite_or_none(r.get("lost_fans")) or 0.0
+                                             for r in daily_fans), 2)
+        summary["revisit_fans_7d"] = round(sum(_finite_or_none(r.get("revisit_fans")) or 0.0
+                                                for r in daily_fans), 2)
     for key, val in (overview_summary or {}).items():
+        if isinstance(val, float) and not math.isfinite(val):
+            continue
         if val is not None:
             summary[key] = val
     return summary
@@ -1036,7 +1066,7 @@ def _orders_drainage_covered(orders: List[Dict[str, Any]]) -> float:
             continue
         source = str(o.get("traffic_source") or "")
         if "橱窗" in source or "直播" in source:
-            covered += o.get("gmv") or 0.0
+            covered += _finite_or_none(o.get("gmv")) or 0.0
     return round(covered, 2)
 
 
@@ -1045,44 +1075,44 @@ def build_ecommerce_funnel(videos: List[Dict[str, Any]],
                            review: Dict[str, Any]) -> Dict[str, Any]:
     """汇总电商转化漏斗：曝光→点击→成交→净 GMV→综合 GMV（含引流）。"""
     review = review or {}
-    compass_views = sum(v.get("compass_views") or 0.0 for v in videos)
-    compass_direct = sum(v.get("direct_gmv") or 0.0 for v in videos)
-    compass_drainage = sum(v.get("drainage_gmv") or 0.0 for v in videos)
-    compass_live = sum(v.get("live_drainage_gmv") or 0.0 for v in videos)
-    compass_orders = sum(v.get("direct_orders") or 0.0 for v in videos)
+    compass_views = sum(_finite_or_none(v.get("compass_views")) or 0.0 for v in videos)
+    compass_direct = sum(_finite_or_none(v.get("direct_gmv")) or 0.0 for v in videos)
+    compass_drainage = sum(_finite_or_none(v.get("drainage_gmv")) or 0.0 for v in videos)
+    compass_live = sum(_finite_or_none(v.get("live_drainage_gmv")) or 0.0 for v in videos)
+    compass_orders = sum(_finite_or_none(v.get("direct_orders")) or 0.0 for v in videos)
 
-    views = review.get("views")
+    views = _finite_or_none(review.get("views"))
     if views is None:
-        views = review.get("total_views")
+        views = _finite_or_none(review.get("total_views"))
     if views is None:
         views = compass_views
 
-    exposure = review.get("product_exposure")
-    clicks = review.get("product_clicks")
-    orders_count = review.get("orders")
+    exposure = _finite_or_none(review.get("product_exposure"))
+    clicks = _finite_or_none(review.get("product_clicks"))
+    orders_count = _finite_or_none(review.get("orders"))
     if orders_count is None:
         orders_count = compass_orders if compass_orders else float(len(orders))
 
-    product_ctr = review.get("product_ctr")
+    product_ctr = _finite_or_none(review.get("product_ctr"))
     if product_ctr is None and exposure and clicks is not None:
         product_ctr = round(clicks / exposure, 6)
-    click_to_pay_cvr = review.get("click_to_pay_cvr")
+    click_to_pay_cvr = _finite_or_none(review.get("click_to_pay_cvr"))
     if click_to_pay_cvr is None and clicks and orders_count is not None:
         click_to_pay_cvr = round(orders_count / clicks, 6)
 
-    direct_gmv = review.get("direct_gmv")
+    direct_gmv = _finite_or_none(review.get("direct_gmv"))
     if direct_gmv is None:
         direct_gmv = compass_direct
-    drainage_gmv = review.get("drainage_gmv")
+    drainage_gmv = _finite_or_none(review.get("drainage_gmv"))
     if drainage_gmv is None:
         drainage_gmv = compass_drainage
-    live_drainage_gmv = review.get("live_drainage_gmv")
+    live_drainage_gmv = _finite_or_none(review.get("live_drainage_gmv"))
     if live_drainage_gmv is None:
         live_drainage_gmv = compass_live
-    window_drainage_gmv = review.get("window_drainage_gmv")
-    other_drainage_gmv = review.get("other_drainage_gmv") or 0.0
+    window_drainage_gmv = _finite_or_none(review.get("window_drainage_gmv"))
+    other_drainage_gmv = _finite_or_none(review.get("other_drainage_gmv")) or 0.0
 
-    net_paid_gmv = round(sum(o.get("gmv") or 0.0 for o in orders
+    net_paid_gmv = round(sum(_finite_or_none(o.get("gmv")) or 0.0 for o in orders
                              if str(o.get("status") or "paid") != "refunded"), 2)
     refunded_orders = sum(1 for o in orders if str(o.get("status") or "paid") == "refunded")
     total_attributed = round((direct_gmv or 0.0) + (drainage_gmv or 0.0), 2)
@@ -1102,7 +1132,7 @@ def build_ecommerce_funnel(videos: List[Dict[str, Any]],
         "product_ctr": round(product_ctr, 6) if product_ctr is not None else None,
         "orders": orders_count,
         "click_to_pay_cvr": round(click_to_pay_cvr, 6) if click_to_pay_cvr is not None else None,
-        "exposure_to_pay_rate": review.get("exposure_to_pay_rate"),
+        "exposure_to_pay_rate": _finite_or_none(review.get("exposure_to_pay_rate")),
         "direct_gmv": round(direct_gmv or 0.0, 2),
         "drainage_gmv": round(drainage_gmv or 0.0, 2),
         "live_drainage_gmv": round(live_drainage_gmv or 0.0, 2),
@@ -1440,7 +1470,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[WARN] {prev_warning}", file=sys.stderr)
 
     if args.output:
-        _write_text_atomic(args.output, json.dumps(payload, ensure_ascii=False, indent=2))
+        _write_text_atomic(args.output,
+                           json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
 
     if args.diagnose_out_md or args.guidance_out:
         from src.tools.account_analytics_diagnostician import (
@@ -1454,7 +1485,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.guidance_out:
             _write_text_atomic(
                 args.guidance_out,
-                json.dumps(result["next_batch_guidance"], ensure_ascii=False, indent=2),
+                json.dumps(result["next_batch_guidance"], ensure_ascii=False, indent=2,
+                           allow_nan=False),
             )
 
     summary = {
@@ -1465,7 +1497,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "click_to_pay_cvr": payload["ecommerce_funnel"].get("click_to_pay_cvr"),
         "drainage_gmv": payload["ecommerce_funnel"].get("drainage_gmv"),
     }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 
