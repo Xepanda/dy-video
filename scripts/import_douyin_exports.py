@@ -87,7 +87,8 @@ COMPASS_VIDEO_FIELDS: Dict[str, Tuple[str, ...]] = {
 }
 
 BUYIN_ORDER_FIELDS: Dict[str, Tuple[str, ...]] = {
-    "order_id": ("订单id", "订单号"),
+    "sub_order_id": ("子订单id", "子订单号", "子单号", "子单id", "子订单编号", "订单明细id"),
+    "order_id": ("订单id", "订单号", "主订单号", "父订单号"),
     "product_id": ("商品id", "商品编号"),
     "title": ("商品名称", "商品标题"),
     "status_raw": ("订单状态",),
@@ -532,15 +533,30 @@ def parse_compass_videos(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) 
 def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) -> List[Dict[str, Any]]:
     """巨量百应 · 联盟订单明细。"""
     out: List[Dict[str, Any]] = []
+    seen = {}
+    labels = {"合计", "总计", "汇总", "小计"}
     for raw in _project(headers, rows, BUYIN_ORDER_FIELDS):
+        child = str(raw.get("sub_order_id") or "").strip()
         order_id = str(raw.get("order_id") or "").strip()
         title = str(raw.get("title") or "").strip()
-        if not order_id and not title:
+        if any(v.rstrip("：:") in labels for v in (child, order_id, title, str(raw.get("product_id") or ""))):
             continue
+        if not order_id and not child and not title:
+            continue
+        product_id = str(raw.get("product_id") or "").strip()
+        key = (order_id, child, "" if child else product_id)
+        if not (order_id or child):
+            key = ("", "", product_id, title)
+        if key in seen:
+            if not (order_id or child) or seen[key] != raw:
+                raise ValueError("百应订单明细存在歧义，请核对订单号、子订单号和商品ID")
+            continue
+        seen[key] = raw
         status_raw = str(raw.get("status_raw") or "").strip()
         gmv = parse_number(raw.get("gmv"))
         out.append({
-            "order_id": order_id or None,
+            "order_id": order_id or child or None,
+            "sub_order_id": child or None,
             "product_id": str(raw.get("product_id") or "").strip() or None,
             "title": title,
             "sku": extract_sku(title),
@@ -571,12 +587,13 @@ def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) ->
 
 def parse_works_7d(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) -> List[Dict[str, Any]]:
     """创作者中心 · 近 7 天短视频日趋势。"""
-    out: List[Dict[str, Any]] = []
+    seen = {}
     for raw in _project(headers, rows, WORKS_7D_FIELDS):
         day = parse_datetime_minute(raw.get("date"))
-        if not day:
+        if not day or day.rstrip("：:") in {"合计", "总计", "汇总", "小计"}:
             continue
-        out.append({
+        day = day.split()[0]
+        record = {
             "date": day,
             "publish_count": parse_number(raw.get("publish_count")) or 0.0,
             "total_plays": parse_number(raw.get("total_plays")) or 0.0,
@@ -587,9 +604,11 @@ def parse_works_7d(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) -> Lis
             "bounce_2s_rate": parse_rate(raw.get("bounce_2s_rate")),
             "cover_ctr": parse_rate(raw.get("cover_ctr")),
             "avg_watch_sec": parse_duration(raw.get("avg_watch_sec")),
-        })
-    out.sort(key=lambda r: r["date"])
-    return out
+        }
+        if day in seen and seen[day] != record:
+            raise ValueError(f"作品趋势同日数据冲突 {day}")
+        seen[day] = record
+    return sorted(seen.values(), key=lambda r: r["date"])
 
 
 def parse_fans_7d(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) -> List[Dict[str, Any]]:

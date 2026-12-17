@@ -2746,7 +2746,7 @@ class JiuyifangCollector:
                 wait_max=4.8,
                 label=f"进入[{chosen_account_tab}]第{current_index + 1}场直播剪辑",
             )
-            attempt_prefix = folder_prefix if attempt == 0 else f"{folder_prefix}L{attempt + 2}_"
+            attempt_prefix = folder_prefix if attempt == 0 else f"{folder_prefix}L{attempt + 1}_"
             res = self._collect_after_entering_livestream(
                 card_title=card_title,
                 card_sku=card_sku,
@@ -2771,12 +2771,14 @@ class JiuyifangCollector:
                 (i for i, b in enumerate(ordered_btns) if (b.cx, b.cy) not in tried_buttons),
                 None,
             )
-            if not (check and check.get("recommend_next_livestream")) or next_candidate is None or attempt >= 1:
+            if not (check and check.get("recommend_next_livestream")):
                 res["sku_id"] = res.get("sku_id")
                 res["product_index"] = product_index
                 res["source_account_tab"] = chosen_account_tab
                 res["account_evaluation_required"] = ("主号" not in chosen_account_tab)
                 return res
+            if next_candidate is None or attempt >= 1:
+                raise CollectorError("直播品类不一致，停止采集")
             print(
                 f"  [ASR-PRECHECK] 前 60s 品类与目标品不一致（主导={check.get('dominant_other_category')}），"
                 f"切换至另一场直播重试（第 {attempt + 2} 次）"
@@ -2789,12 +2791,14 @@ class JiuyifangCollector:
             live_boxes = _wait_live_list_loaded(live_boxes, "live_list_after_category_mismatch")
             refreshed_btns = find_all_text(live_boxes, "去剪辑", y_range=(680, 2300))
             if not refreshed_btns:
-                return res
+                raise CollectorError("直播品类不一致，刷新后无可选场次")
             ordered_btns = self._ordered_livestream_buttons(live_boxes, refreshed_btns)
             current_index = next(
                 (i for i, b in enumerate(ordered_btns) if (b.cx, b.cy) not in tried_buttons),
-                0,
+                None,
             )
+            if current_index is None:
+                raise CollectorError("直播品类不一致，无未尝试场次")
             attempt += 1
 
     def _collect_after_entering_livestream(

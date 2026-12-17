@@ -1668,6 +1668,16 @@ class VideoAssembler:
         except Exception as e:
             print(f"[LOUDNORM] 闭环校验跳过（{e}）")
 
+        if loudness_corrections == 3:
+            if loudness_measurements[-1]["pass"] != 3:
+                raise RuntimeError("三轮响度校正后复测失败")
+            final_i = m0.get("integrated_lufs")
+            final_tp = m0.get("true_peak_dbtp")
+            tolerance = float(audio_c.get("loudness_tolerance", 1.5))
+            if (final_i is None or not abs(final_i - target_lufs) <= tolerance
+                    or final_tp is None or not final_tp <= tp_max):
+                raise RuntimeError(f"三轮响度校正后未达标 I={final_i} LUFS, TP={final_tp} dBTP")
+
         # —— 5.6 叠加元素清单（QC 复测依据） -—
         zoom_c_meta = self.constraints.get("zoom_effect", {}) or {}
         magn_c_meta = self.constraints.get("magnifier_effect", {}) or {}

@@ -332,3 +332,45 @@ def test_loudness_closed_loop_reaches_target_within_tolerance(tmp_path):
     final = measure_ebur128_loudness(str(cur))
     assert abs(final["integrated_lufs"] + 10.5) <= 1.5, f"闭环后响度仍偏离目标: {final}"
     assert final["true_peak_dbtp"] <= -0.5 + 0.05, f"真峰值超上限: {final}"
+
+
+def test_collect_stops_after_two_mismatched_livestreams():
+    from unittest.mock import Mock
+    from scripts.jiuyifang_collector import CollectorError
+
+    col = JiuyifangCollector.__new__(JiuyifangCollector)
+    col.adb = SimpleNamespace(screen_w=1080, screen_h=2340, human_tap=Mock())
+    buttons = [_mk_box("去剪辑", 800, y, 950, y + 60) for y in (1300, 1600, 1900)]
+    col.ensure_workbench_with_materials = lambda: buttons
+    col._capture_and_scan = lambda tag: (None, buttons)
+    col._collect_after_entering_livestream = Mock(side_effect=[{"dest_dir": "one"}, {"dest_dir": "two"}])
+    col._run_category_precheck = Mock(return_value={"aligned": False, "recommend_next_livestream": True})
+    col._persist_category_check = Mock()
+    with pytest.raises(CollectorError, match="品类不一致"):
+        col.collect_from_workbench(skip_showcase=True)
+    assert [c.kwargs["folder_prefix"] for c in col._collect_after_entering_livestream.call_args_list] == [
+        "jiuyifang_", "jiuyifang_L2_"]
+    assert [c.args[0] for c in col._persist_category_check.call_args_list] == ["one", "two"]
+
+
+def test_assemble_stops_after_three_failed_corrections(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+    from src.core import video_assembler as va
+
+    src = str(tmp_path / "source.mp4")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=360x640:d=3",
+                    "-f", "lavfi", "-i", "sine=duration=3", "-c:v", "libx264", "-c:a", "aac", src],
+                   check=True)
+    measure = Mock(return_value={"integrated_lufs": -15.0, "true_peak_dbtp": -0.1})
+    monkeypatch.setattr(va, "measure_ebur128_loudness", measure)
+    plan = {"project_id": "offline", "raw_video_path": src,
+            "clips": [{"id": "c01", "st": 0., "end": 3., "dur": 3., "source_file": src,
+                       "desc": "测试", "text": "测试", "zoom": 1., "effect": "none"}],
+            "subtitles": {"keywords": [], "replacements": {}},
+            "packaging": {"hook_card_enabled": False, "cta_enabled": False, "platform_bar_enabled": False}}
+    assembler = va.VideoAssembler(str(tmp_path), constraints={})
+    with pytest.raises(RuntimeError, match="三轮响度校正"):
+        assembler.assemble_final_video(plan, str(tmp_path / "out.mp4"))
+    assert measure.call_count == 4
+    assert not (tmp_path / "violation_handling_report.json").exists()

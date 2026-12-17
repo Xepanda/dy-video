@@ -989,3 +989,28 @@ def test_scorer_blocks_lowercase_high_refund_sku_after_uppercase_merge():
     assert any("高退款" in r for r in ranked[0]["block_reasons"])
     assert any("penalize_skus" in r for r in ranked[0]["breakdown"]["history_feedback"]["reasons"])
 
+
+
+def test_duplicate_exports_do_not_inflate_totals(tmp_path):
+    order = ["O1", "商品", "订单付款", 139.9]
+    _write_xlsx(tmp_path / "buyin_orders_test.xlsx",
+                ["订单号", "商品名称", "订单状态", "成交金额"],
+                [order, order, ["合计", "", "订单付款", 279.8]])
+    _write_xlsx(tmp_path / "creator_works_7d_test.xlsx", ["日期", "总播放量"],
+                [["2026/12/02", 100], ["2026-12-02 00:00", 100], ["合计", 200]])
+    data = importer.build_payload(export_dir=str(tmp_path))
+    assert data["ecommerce_funnel"]["net_paid_gmv"] == pytest.approx(139.9)
+    assert data["account_summary"]["total_plays_7d"] == 100
+    assert len(data["daily_works_trend"]) == 1
+
+
+def test_order_identity_and_ambiguous_exports():
+    headers = ["订单号", "子订单号", "商品ID", "成交金额"]
+    rows = [["A", "1", "P", 10], ["A", "2", "P", 10], ["B", "3", "P", 10]]
+    assert len(importer.parse_buyin_orders(headers, rows + rows)) == 3
+    with pytest.raises(ValueError, match="歧义"):
+        importer.parse_buyin_orders(headers, rows + [["A", "1", "P", 20]])
+    with pytest.raises(ValueError, match="歧义"):
+        importer.parse_buyin_orders(["商品名称", "成交金额"], [["商品", 10]] * 2)
+    with pytest.raises(ValueError, match="冲突"):
+        importer.parse_works_7d(["日期", "总播放量"], [["2026-12-01", 1], ["2026-12-01", 2]])
