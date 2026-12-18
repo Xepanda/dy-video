@@ -84,3 +84,17 @@ def test_copy_before_device(tmp_path, monkeypatch):
         dsp.validate_local_media_template(video, str(job), str(frozen))
     copy.write_text(plan["publish_copy"], encoding="utf8")
     assert dsp.validate_local_media_template(video, str(job), str(frozen))["publish_copy"] == plan["publish_copy"]
+
+
+@pytest.mark.parametrize("body,code", [("商品实拍 #条纹 #实穿", 0), ("未审核 #条纹 #实穿", 1), ("", 1)])
+def test_terminal_verify_copy(monkeypatch, body, code):
+    from unittest.mock import Mock
+    from scripts import douyin_scheduled_publisher as dsp
+    expected = "看拉链\n商品实拍 #条纹 #实穿"
+    monkeypatch.setattr(dsp, "validate_local_media_template", lambda *args: {"publish_copy": expected})
+    pub = Mock()
+    pub.verify_publish_copy_on_screen.return_value = dict(screen_text_found=bool(body), passed=True,
+        has_dual_fields=True, title_text="看拉链", description_text=body)
+    args = dsp.build_arg_parser().parse_args(["--action", "verify-copy", "--video", "final.mp4",
+        "--spec-path", "spec.json", "--plan-path", "plan.json"])
+    assert dsp._dispatch_device_action(pub, args) == code

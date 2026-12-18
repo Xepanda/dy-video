@@ -4015,7 +4015,7 @@ class DouyinScheduledPublisher:
                     returned_to_publish_page=returned_to_publish,
                 )
 
-            if hashtag_count > 0:
+            if hashtag_count > 0 and not checked_media.get("publish_copy"):
                 cur_xml = self.dump_xml("_assist_before_hashtags.xml")
                 if detect_douyin_publish_screen(cur_xml) == "PUBLISH_PAGE":
                     t_step = time.monotonic()
@@ -4374,8 +4374,18 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
 
     if args.action == "verify-copy":
         # V4.2 P1-B：显式透传已核实商品标题；缺失时话题兜底只补中性词
+        expected = None
+        if args.spec_path or args.plan_path:
+            if not (args.video and args.spec_path and args.plan_path):
+                raise ValueError("终审文案需要视频、规格与计划文件")
+            expected = validate_local_media_template(Path(args.video), args.spec_path, args.plan_path).get("publish_copy")
         report = pub.verify_publish_copy_on_screen(
             min_hashtags=args.min_hashtags, product_hint=args.product_title)
+        if expected:
+            from src.core.editorial_templates import screen_matches_copy
+            if not screen_matches_copy(expected, report):
+                report["passed"] = False
+                report.setdefault("problems", []).append("页面与签署文案不一致或无法读取")
         print(
             json.dumps(
                 {"status": "OK" if report.get("passed") else "FAILED", **report},
