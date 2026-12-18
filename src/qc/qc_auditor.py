@@ -682,6 +682,18 @@ class QcAuditor:
     ) -> bool:
         if spec:
             self.spec = spec
+        from src.core.editorial_templates import resolve_template
+        template_id, template = resolve_template(self.spec or {})
+        if plan_path and os.path.isfile(plan_path):
+            with open(plan_path, "r", encoding="utf-8") as pf:
+                _plan_meta = json.load(pf)
+            if _plan_meta.get("editorial_template") != template_id:
+                self._assert(False, "剪辑模板一致性", f"计划模板与任务模板不一致或缺失: {_plan_meta.get('editorial_template')!r} != {template_id!r}", metric_key="editorial_template")
+                return False
+        else:
+            self._assert(False, "剪辑模板一致性", "缺少带模板标识的计划文件", metric_key="editorial_template")
+            return False
+        self.constraints.setdefault("video", {})["duration_range"] = list(template["duration_range"])
         print("\n=======================================================")
         print("启动自动化量化质检门禁 v2（constraints 驱动）...")
         print("=======================================================")

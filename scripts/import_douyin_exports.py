@@ -92,14 +92,17 @@ BUYIN_ORDER_FIELDS: Dict[str, Tuple[str, ...]] = {
     "product_id": ("商品id", "商品编号"),
     "title": ("商品名称", "商品标题"),
     "status_raw": ("订单状态",),
+    "status_updated_at": ("状态更新时间", "订单状态更新时间", "退款时间", "售后完成时间"),
     "author_nickname": ("达人昵称",),
     "author_douyin_id": ("达人抖音号",),
     "gmv": ("成交金额", "计佣金额"),
+    "actual_paid_amount": ("实付金额", "实际支付金额", "订单实付金额"),
     "commission_rate": ("佣金率",),
     "commission": ("预估总佣金收入", "总佣金", "预估佣金收入"),
     "agency_commission": ("预估佣金收入-机构",),
     "talent_commission": ("预估佣金收入-达人(税前)",),
     "settle_amount": ("结算金额",),
+    "personal_settled_commission": ("个人已结算佣金", "已结算佣金"),
     "paid_at": ("订单支付时间", "付款时间", "订单时间"),
     "traffic_sub_source": ("流量细分来源", "流量细分渠道"),
     "traffic_source": ("流量来源", "流量渠道"),
@@ -544,14 +547,19 @@ def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) ->
         if not order_id and not child and not title:
             continue
         product_id = str(raw.get("product_id") or "").strip()
-        key = (order_id, child, "" if child else product_id)
-        if not (order_id or child):
-            key = ("", "", product_id, title)
-        if key in seen:
-            if not (order_id or child) or seen[key] != raw:
-                raise ValueError("百应订单明细存在歧义，请核对订单号、子订单号和商品ID")
-            continue
-        seen[key] = raw
+        key = child if child else ((order_id, product_id, title) if order_id else None)
+        if key is not None and key in seen:
+            if seen[key] == raw:
+                continue
+            if not child:
+                raise ValueError(f"联盟订单身份歧义：缺少可靠子订单键 {order_id}")
+        elif key is None:
+            anonymous_signature = tuple(str(value or "").strip() for value in raw.values())
+            if anonymous_signature in seen:
+                raise ValueError("联盟订单身份歧义：重复记录缺少可靠订单键")
+            seen[anonymous_signature] = raw
+        if key is not None:
+            seen[key] = raw
         status_raw = str(raw.get("status_raw") or "").strip()
         gmv = parse_number(raw.get("gmv"))
         out.append({
@@ -564,13 +572,18 @@ def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) ->
             "status": normalize_order_status(status_raw),
             "raw_status": status_raw or None,
             "gmv": gmv if gmv is not None else 0.0,
-            "pay_amount": gmv if gmv is not None else 0.0,
+            "pay_amount": parse_number(raw.get("actual_paid_amount")),
+            "actual_paid_amount": parse_number(raw.get("actual_paid_amount")),
             "price": gmv if gmv is not None else 0.0,
             "commission_rate": parse_rate(raw.get("commission_rate")),
-            "commission": parse_number(raw.get("commission")) or 0.0,
-            "agency_commission": parse_number(raw.get("agency_commission")) or 0.0,
-            "talent_commission": parse_number(raw.get("talent_commission")) or 0.0,
-            "settle_amount": parse_number(raw.get("settle_amount")) or 0.0,
+            "commission": parse_number(raw.get("commission")),
+            "agency_commission": parse_number(raw.get("agency_commission")),
+            "talent_commission": parse_number(raw.get("talent_commission")),
+            "settle_amount": parse_number(raw.get("settle_amount")),
+            "estimated_settlement_amount": parse_number(raw.get("settle_amount")),
+            "estimated_commission": parse_number(raw.get("commission")),
+            "personal_settled_commission": parse_number(raw.get("personal_settled_commission")),
+            "status_updated_at": parse_datetime_minute(raw.get("status_updated_at")),
             "paid_at": parse_datetime_minute(raw.get("paid_at")),
             "traffic_source": str(raw.get("traffic_source") or "").strip() or None,
             "traffic_sub_source": str(raw.get("traffic_sub_source") or "").strip() or None,
@@ -582,7 +595,23 @@ def parse_buyin_orders(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) ->
             "author_douyin_id": str(raw.get("author_douyin_id") or "").strip() or None,
             "source": "buyin",
         })
-    return out
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    passthrough: List[Dict[str, Any]] = []
+    for item in out:
+        parent, child = str(item.get("order_id") or "").strip(), str(item.get("sub_order_id") or "").strip()
+        if child:
+            grouped.setdefault(child, []).append(item)
+        else:
+            passthrough.append(item)
+    for versions in grouped.values():
+        if len(versions) > 1 and all(not x.get("status_updated_at") for x in versions):
+            signatures = {(x.get("gmv"), x.get("commission"), x.get("settle_amount"), x.get("actual_paid_amount")) for x in versions}
+            if len(signatures) > 1:
+                raise ValueError("联盟订单身份歧义：同一子订单存在冲突快照但无状态时间")
+        versions.sort(key=lambda x: (str(x.get("status_updated_at") or ""),
+                                     1 if x.get("status") == "refunded" else 0))
+        passthrough.append(versions[-1])
+    return passthrough
 
 
 def parse_works_7d(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) -> List[Dict[str, Any]]:

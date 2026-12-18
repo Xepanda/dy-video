@@ -159,9 +159,10 @@ class TestPublisherCleanup(unittest.TestCase):
                 ["sh", "-c", a[1]], check=True, capture_output=True
             ) if len(a) == 2 and a[0] == "shell" else None)
             local = Path(td) / "input"
-            local.touch()
-            id_a, video_a, cover_a = p.push_and_scan_media(local, local, tag="same-sku")
-            id_b, video_b, cover_b = p.push_and_scan_media(local, local, tag="same-sku")
+            local.write_bytes(b"temporary-video-fixture")
+            with patch.object(publisher, "validate_local_media_template", return_value={"duration_sec": 50.0}):
+                id_a, video_a, cover_a = p.push_and_scan_media(local, local, tag="same-sku")
+                id_b, video_b, cover_b = p.push_and_scan_media(local, local, tag="same-sku")
             self.assertNotEqual(id_a, id_b)
             for f in (video_a, cover_a, video_b, cover_b):
                 Path(f).touch()

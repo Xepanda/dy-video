@@ -925,7 +925,7 @@ def test_verify_publish_copy_wires_five_dim_audit_and_pinned_comment():
     assert any("违禁词" in p for p in bad_rep["problems"])
 
 
-def test_publish_assist_blocks_forbidden_pinned_comment():
+def test_publish_assist_blocks_forbidden_pinned_comment(tmp_path, monkeypatch):
     """publish_assist 集成测试：命中置顶评论违禁词时 fail-closed 阻断并返回明确状态。"""
     from scripts.douyin_scheduled_publisher import DouyinScheduledPublisher
 
@@ -941,7 +941,14 @@ def test_publish_assist_blocks_forbidden_pinned_comment():
     pub.screencap = lambda out_png: str(out_png)
     pub.set_short_title = lambda _t: {"accepted": True, "violations": []}
 
+    import subprocess
+
+    video = tmp_path / "fixture.mp4"
+    video.write_bytes(b"fixture")
+    probe = subprocess.CompletedProcess(["ffprobe"], 0, '{"format":{"duration":"52"}}', "")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: probe)
     res_ok = pub.publish_assist(
+        video=str(video),
         sku_id="",
         short_title="",
         product_title="CONCISETXM【唐小木】冬季长款厚底雪地靴",
@@ -956,6 +963,7 @@ def test_publish_assist_blocks_forbidden_pinned_comment():
     assert "CONCISETXM" not in res_ok["pinned_comment"]
 
     res_bad = pub.publish_assist(
+        video=str(video),
         sku_id="",
         short_title="",
         product_title="雪地靴加微信领福利",

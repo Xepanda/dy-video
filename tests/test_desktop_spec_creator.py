@@ -293,7 +293,7 @@ def test_html_content_embedded_js_syntax() -> None:
     # 2. 若本地存在 node 环境，执行严格的编译器语法验证 (node -c)
     node_bin = shutil.which("node")
     if node_bin:
-        res = subprocess.run([node_bin, "-c", "-"], input=script, text=True, capture_output=True)
+        res = subprocess.run([node_bin, "-c", "-"], input=script, text=True, encoding="utf-8", capture_output=True)
         assert res.returncode == 0, f"内嵌 JavaScript 语法错误:\n{res.stderr}"
         print("  [PASS] get_html_content：内嵌 JavaScript 经 node -c 编译器语法验证 100% 通过")
     else:

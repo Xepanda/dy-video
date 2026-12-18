@@ -25,6 +25,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import math
 import os
@@ -270,8 +271,19 @@ def compute_order_metrics(orders: List[Dict[str, Any]]) -> Dict[str, Any]:
     total_gmv = 0.0
     total_paid = 0
     total_refunded = 0
+    settlement_total = Decimal("0.00")
+    commission_total = Decimal("0.00")
+    effective_commission = Decimal("0.00")
+    effective_paid = Decimal("0.00")
+    personal_settled = Decimal("0.00")
+    personal_known = True
+    settlement_known = True
+    commission_known = True
+    effective_commission_known = True
+    effective_paid_known = True
+    unique_orders = _dedupe_order_snapshots(orders or [])
 
-    for o in orders or []:
+    for o in unique_orders:
         if not isinstance(o, dict):
             continue
         sku = str(o.get("sku") or "").strip()
@@ -281,6 +293,36 @@ def compute_order_metrics(orders: List[Dict[str, Any]]) -> Dict[str, Any]:
         status = str(o.get("status") or "paid").lower()
         gmv = _num(o.get("gmv"))
         commission = _num(o.get("commission"))
+        settle_raw = o.get("estimated_settlement_amount", o.get("settle_amount"))
+        commission_raw = o.get("estimated_commission", o.get("commission"))
+        settled_raw = o.get("personal_settled_commission")
+        refunded = status == "refunded"
+        settle_value = _money(settle_raw)
+        commission_value = _money(commission_raw)
+        if settle_value is not None:
+            settlement_total += settle_value
+        else:
+            settlement_known = False
+        if commission_value is not None:
+            commission_total += commission_value
+            if not refunded:
+                effective_commission += commission_value
+        else:
+            commission_known = False
+            if not refunded:
+                effective_commission_known = False
+        paid_amount = o.get("actual_paid_amount", o.get("pay_amount"))
+        if not refunded:
+            paid_value = _money(paid_amount)
+            if paid_value is not None:
+                effective_paid += paid_value
+            else:
+                effective_paid_known = False
+        settled_value = _money(settled_raw)
+        if settled_value is None:
+            personal_known = False
+        else:
+            personal_settled += settled_value
 
         for bucket, key in ((by_category, cat), (by_band, band)):
             slot = bucket.setdefault(key, {"gmv": 0.0, "commission": 0.0,
@@ -339,7 +381,55 @@ def compute_order_metrics(orders: List[Dict[str, Any]]) -> Dict[str, Any]:
         "by_category": _finalize(by_category),
         "by_price_band": _finalize(by_band),
         "by_sku": sku_out,
+        "order_financials": {
+            "estimated_settlement_amount": _money_out(settlement_total) if settlement_known else None,
+            "estimated_commission": _money_out(commission_total) if commission_known else None,
+            "effective_commission_after_refunds": _money_out(effective_commission) if effective_commission_known else None,
+            "effective_paid_amount": _money_out(effective_paid) if effective_paid_known else None,
+            "personal_settled_commission": _money_out(personal_settled) if personal_known else None,
+        },
     }
+
+
+def _money(value: Any) -> Optional[Decimal]:
+    if value is None:
+        return None
+    try:
+        result = Decimal(str(value))
+        if not result.is_finite():
+            return None
+        return result.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _money_out(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _dedupe_order_snapshots(orders: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    latest: Dict[str, Dict[str, Any]] = {}
+    anonymous: List[Dict[str, Any]] = []
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        parent = str(order.get("order_id") or "").strip()
+        child = str(order.get("sub_order_id") or "").strip()
+        source = str(order.get("source") or "jiuyifang").strip()
+        if not child:
+            anonymous.append(order)
+            continue
+        key = child
+        previous = latest.get(key)
+        stamp = str(order.get("status_updated_at") or order.get("updated_at") or "")
+        old_stamp = str((previous or {}).get("status_updated_at") or (previous or {}).get("updated_at") or "")
+        status = str(order.get("status") or "").lower()
+        old_status = str((previous or {}).get("status") or "").lower()
+        if previous is None or (stamp, status == "refunded", source == "buyin") > (
+                old_stamp, old_status == "refunded",
+                str(previous.get("source") or "jiuyifang").strip() == "buyin"):
+            latest[key] = order
+    return anonymous + list(latest.values())
 
 
 def compute_gpm(works: List[Dict[str, Any]],
@@ -1112,7 +1202,7 @@ def diagnose_account_performance(payload: Dict[str, Any],
     payload = payload or {}
     mode = mode if mode in ("ecommerce", "ip") else "ecommerce"
     works = _pick(payload, WORKS_KEY_ALIASES) or []
-    orders = _pick(payload, ORDERS_KEY_ALIASES) or []
+    orders = _dedupe_order_snapshots(_pick(payload, ORDERS_KEY_ALIASES) or [])
     fan_profile = _pick(payload, FAN_KEY_ALIASES) or {}
     account_summary = payload.get("account_summary") or {}
     daily_works = payload.get("daily_works_trend") or []
@@ -1183,6 +1273,12 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     lines.append(f"| 订单数 | {om.get('orders_count', 0)} |")
     lines.append(f"| 总 GMV | {_num(om.get('total_gmv')):.2f} 元 |")
     lines.append(f"| 整体退款率 | {_num(om.get('refund_rate')):.1%} |")
+    order_financials = om.get("order_financials") or {}
+    lines.append(f"| 订单预估结算额 | {_fmt_opt_num(order_financials.get('estimated_settlement_amount'))} 元 |")
+    lines.append(f"| 订单预估佣金 | {_fmt_opt_num(order_financials.get('estimated_commission'))} 元 |")
+    lines.append(f"| 退款后有效佣金 | {_fmt_opt_num(order_financials.get('effective_commission_after_refunds'))} 元 |")
+    lines.append(f"| 有效订单实付 | {_fmt_opt_num(order_financials.get('effective_paid_amount'))} 元 |")
+    lines.append(f"| 个人已结算佣金 | {_fmt_opt_num(order_financials.get('personal_settled_commission'))} 元 |")
     lines.append(f"| 老粉画像错配指数 | {_num(fan.get('index')):.2f} |")
     lines.append("")
 

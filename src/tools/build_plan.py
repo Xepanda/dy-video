@@ -1222,12 +1222,16 @@ def build_plan(
                     break
         return got or None
 
-    # spec 的 duration_range 可收窄（如 "48-55"），但不允许超出 [45,65]
-    spec_range = (spec_data.get("options", {}) or {}).get("duration_range", "45-55")
+    from src.core.editorial_templates import resolve_template
+    template_id, template = resolve_template(spec_data)
+    dur_min, dur_max = map(float, template["duration_range"])
+    default_range = "15-25" if template_id == "b0807_original_segmented_15_25" else "45-55"
+    spec_range = (spec_data.get("options", {}) or {}).get("duration_range", default_range)
     try:
         s_min, s_max = [float(x) for x in str(spec_range).split("-")]
-        dur_min = max(dur_min, s_min)
-        dur_max = min(dur_max, s_max)
+        if s_min < dur_min or s_max > template["duration_range"][1] or s_min > s_max:
+            raise ValueError(f"duration_range 超出模板 {template_id} 白名单边界")
+        dur_min, dur_max = s_min, s_max
     except (ValueError, AttributeError):
         pass
 
@@ -1775,6 +1779,9 @@ def build_plan(
         print(f"[BUILD-PLAN][WARN] 切片规则评估失败（不阻断）: {e}")
     plan = {
         "project_id": spec_data.get("project_id", "demo"),
+        "editorial_template": template_id,
+        "opening_question": options.get("opening_question", ""),
+        "segment_observations": options.get("segment_observations", []),
         "raw_video_path": os.path.abspath(raw_video_path),
         "multi_source": len(sources_in_plan) > 1,
         "sources_used": sources_in_plan,

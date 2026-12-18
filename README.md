@@ -72,6 +72,25 @@ python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --action cle
 > 仅读取公开商品/作品基础信息 / 执行纯外部拟人触控，绝不绕过登录墙或验证码；遇到风控拦截会立即熔断并明确上报 `BLOCKED`。
 > AI Agent 主导的每日生产流程与按日目录规范见 [每日 Agent 生产流程与资产目录规范](docs/daily_automation_and_asset_management_plan.md)。
 
+### V4.6 选品配对与模板发布前检查
+
+评分时用人工核验的资格证据生成 `scored_pool.json`；库存与授权素材必须有可追溯证据，不能根据试穿视频推断。证据文件示例：
+
+```json
+{"items":{"SKU123":{"in_stock":true,"stock_evidence_ref":"库存页/核验记录","authorized_material":true,"authorization_evidence_ref":"授权单号","reviewer":"复核人","verified_at":"2026-12-18T09:00:00+08:00"}}}
+```
+
+```bash
+python -m src.tools.jiuyifang_product_scorer --candidates candidates.json --eligibility-evidence eligibility.json --out scored_pool.json
+python scripts/douyin_scheduled_publisher.py --action queue-plan --daily-quota 2 --scored-pool scored_pool.json
+```
+
+`queue-plan` 仅从评分结果中推荐、在库、授权且有有效价格的候选按当日高低档配对；旧任务没有评分池时仍可查配额和结转，但不会产生新制商品指派。发布前通过 `--spec-path job_spec.json --plan-path plan.json` 将模板声明带到发布门禁；计划可含 `editorial_template`，任务规格在 `options.editorial_template` 声明。省略模板的旧任务按 `legacy_45_65` 检查 45–65 秒；`b0807_original_segmented_15_25` 仅接受 15–25 秒。示例：
+
+```bash
+python scripts/douyin_scheduled_publisher.py --serial <LAN_IP:PORT> --user 999 --action publish-assist --video "<03_publish/video.mp4>" --cover "<03_publish/cover.jpg>" --sku-id <SKU> --spec-path "<job_spec.json>" --plan-path "<plan.json>"
+```
+
 ### 1. 初始化环境与资产白名单（`prepare`）
 ```bash
 python -m src.cli prepare --spec "<path_to_job_spec.json>"
