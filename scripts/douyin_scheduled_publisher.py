@@ -49,6 +49,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="strict")
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -75,6 +80,32 @@ def _batch_media_paths(batch_id: str) -> Tuple[str, str]:
         f"{DEFAULT_REMOTE_DRAFT_DIR}/{batch_id}.mp4",
         f"{DEFAULT_REMOTE_DRAFT_DIR}/{batch_id}_cover.jpg",
     )
+
+
+def validate_local_media_template(video_path: Path, spec_path: str = "", plan_path: str = "") -> Dict[str, Any]:
+    """Fail closed on task/plan template conflict and measured media duration before device access."""
+    from src.core.editorial_templates import resolve_template
+    spec = {}
+    plan = {}
+    if spec_path:
+        with open(spec_path, "r", encoding="utf-8-sig") as f:
+            spec = json.load(f)
+    if plan_path:
+        with open(plan_path, "r", encoding="utf-8-sig") as f:
+            plan = json.load(f)
+    template_id, template = resolve_template(spec)
+    plan_id = plan.get("editorial_template") if plan else None
+    if plan_id and plan_id != template_id:
+        raise ValueError(f"模板标识冲突: job_spec={template_id}, plan={plan_id}")
+    if not video_path.is_file():
+        raise FileNotFoundError(f"视频文件不存在: {video_path}")
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(video_path)],
+                           capture_output=True, text=True, encoding="utf-8", errors="strict", check=True)
+    duration = float(json.loads(probe.stdout)["format"]["duration"])
+    low, high = template["duration_range"]
+    if not low <= duration <= high:
+        raise ValueError(f"实测媒体时长 {duration:.3f}s 超出模板 {template_id} 范围 {low:g}~{high:g}s")
+    return {"editorial_template": template_id, "duration_sec": duration}
 
 # 女装带货短视频次日三档错峰黄金发布时间（Asia/Shanghai 北京时间）
 # 避开 12:00 / 18:00 / 20:00 整点扎堆发片潮，提前 15-25 分钟完成审核与冷启动：
@@ -1946,6 +1977,7 @@ def plan_daily_quota_allocation(
     custom_slots: Optional[Sequence[str]] = None,
     now: Optional[_dt.datetime] = None,
     verify_files_exist: bool = True,
+    scored_pool_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """按账号每日挂车额度生成次日排期分配计划：扣除次日已排槽位、优先消耗结转队列，剩余再安排新采新剪。"""
     slots = plan_next_day_slots(count=daily_quota, custom_slots=custom_slots, now=now)
@@ -1955,17 +1987,32 @@ def plan_daily_quota_allocation(
     already_scheduled_for_target: List[Dict[str, Any]] = []
     occupied_times: set = set()
     missing_files: List[Dict[str, Any]] = []
+    occupied_skus: set = set()
+    already_published_for_target: List[Dict[str, Any]] = []
     for it in q["items"]:
         st = str(it.get("status") or "").upper()
+        sku = str(it.get("sku_id") or "").strip()
+        if st in ("PUBLISHED", "POSTED", "DELIVERED"):
+            pdt = str(it.get("published_datetime") or it.get("publish_datetime") or "").strip()
+            if target_date_iso and pdt.startswith(target_date_iso) and (not sku or sku not in occupied_skus):
+                already_published_for_target.append(it)
+                if sku:
+                    occupied_skus.add(sku)
+            continue
         if st == "SCHEDULED":
             sdt = str(it.get("scheduled_datetime") or "").strip()
             if target_date_iso and sdt.startswith(target_date_iso):
-                already_scheduled_for_target.append(it)
+                if not sku or sku not in occupied_skus:
+                    already_scheduled_for_target.append(it)
+                    if sku:
+                        occupied_skus.add(sku)
                 m_hm = re.search(r"(\d{1,2}:\d{2})", sdt)
                 if m_hm:
                     occupied_times.add(m_hm.group(1).zfill(5))
             continue
         if st not in ("QUOTA_DEFERRED", "READY_TO_SCHEDULE"):
+            continue
+        if sku and sku in occupied_skus:
             continue
         vp = Path(str(it.get("video_path") or ""))
         cp = Path(str(it.get("cover_path") or ""))
@@ -1973,28 +2020,60 @@ def plan_daily_quota_allocation(
             missing_files.append({"sku_id": it.get("sku_id"), "video_path": str(vp), "cover_path": str(cp)})
             continue
         pending.append(it)
+        if sku:
+            occupied_skus.add(sku)
 
-    remaining_quota = max(0, daily_quota - len(already_scheduled_for_target))
+    remaining_quota = max(0, daily_quota - len(already_scheduled_for_target) - len(already_published_for_target))
     free_slots = [s for s in slots if s["time_hm"] not in occupied_times][:remaining_quota]
 
+    pair_plan: Dict[str, Any] = {"pair": [], "gaps": ["low", "high"], "reason": "无候选价格资料"}
     carryover_assigned: List[Dict[str, Any]] = []
-    new_slots: List[Dict[str, str]] = []
-    for idx, slot in enumerate(free_slots):
-        if idx < len(pending):
-            carryover_assigned.append({**slot, "source": "carryover_queue", "item": pending[idx]})
-        else:
-            new_slots.append(slot)
+    new_slots: List[Dict[str, Any]] = []
+    if free_slots:
+        try:
+            from src.tools.jiuyifang_product_scorer import select_daily_price_pair
+            if scored_pool_path:
+                with Path(scored_pool_path).open("r", encoding="utf-8-sig") as f:
+                    pool_payload = json.load(f)
+                scored_all = pool_payload.get("ranked", []) if isinstance(pool_payload, dict) else []
+                recommended_skus = {"".join(ch for ch in str(x.get("sku") or x.get("sku_id") or "").upper() if ch.isalnum())
+                                    for x in pool_payload.get("recommended", []) if isinstance(x, dict)}
+                scored = [x for x in scored_all if isinstance(x, dict)]
+                for x in scored:
+                    sku_key = "".join(ch for ch in str(x.get("sku") or x.get("sku_id") or "").upper() if ch.isalnum())
+                    x["recommend"] = bool(x.get("recommend")) and sku_key in recommended_skus
+            else:
+                scored = []
+            pair_plan = select_daily_price_pair(scored, target_date_iso,
+                                                already_scheduled_for_target)
+            def _sku(v: Any) -> str:
+                return "".join(ch for ch in str(v or "").upper() if ch.isalnum())
+            pending_by_sku = {_sku(it.get("sku_id")): it for it in pending}
+            for slot, pick in zip(free_slots, pair_plan.get("pair", [])):
+                sku = _sku(pick.get("sku"))
+                item = pending_by_sku.get(sku)
+                if item:
+                    carryover_assigned.append({**slot, "source": "carryover_queue",
+                                               "price_tier": pick["tier"], "item": item})
+                else:
+                    new_slots.append({**slot, "source": "new_production",
+                                      "price_tier": pick["tier"], "candidate": pick})
+            pair_plan["unfilled_slots"] = max(0, len(free_slots) - len(pair_plan.get("pair", [])))
+        except (ImportError, TypeError, ValueError):
+            pair_plan["reason"] = "配对计算失败，阻止盲目补位"
 
     return {
         "daily_quota": daily_quota,
         "total_slots": len(slots),
         "already_scheduled_count": len(already_scheduled_for_target),
+        "already_published_count": len(already_published_for_target),
         "remaining_quota": remaining_quota,
         "carryover_assigned": carryover_assigned,
         "remaining_deferred_count": max(0, len(pending) - len(carryover_assigned)),
         "new_production_needed": len(new_slots),
         "new_production_slots": new_slots,
         "missing_queue_files": missing_files,
+        "pair_plan": pair_plan,
     }
 
 
@@ -2027,13 +2106,23 @@ def check_local_daily_quota(
     target_date_iso = _resolve_target_date_iso(schedule_date, now=now)
     q = load_publish_queue(queue_path, strict=False)
     scheduled_skus: List[str] = []
+    published_skus: List[str] = []
+    seen_skus: set = set()
     for it in q.get("items", []):
-        if str(it.get("status") or "").upper() != "SCHEDULED":
+        sku = str(it.get("sku_id") or "").strip()
+        if not sku:
             continue
+        status = str(it.get("status") or "").upper()
         sdt = str(it.get("scheduled_datetime") or "").strip()
-        if sdt.startswith(target_date_iso):
-            scheduled_skus.append(str(it.get("sku_id") or "").strip())
-    scheduled_count = len(scheduled_skus)
+        published_at = str(it.get("published_datetime") or it.get("publish_datetime") or "").strip()
+        if status in ("PUBLISHED", "POSTED", "DELIVERED") and published_at.startswith(target_date_iso):
+            if sku not in seen_skus:
+                published_skus.append(sku)
+                seen_skus.add(sku)
+        elif status == "SCHEDULED" and sdt.startswith(target_date_iso) and sku not in seen_skus:
+            scheduled_skus.append(sku)
+            seen_skus.add(sku)
+    scheduled_count = len(scheduled_skus) + len(published_skus)
     remaining = max(0, quota - scheduled_count)
     return {
         "target_date": target_date_iso,
@@ -2042,6 +2131,7 @@ def check_local_daily_quota(
         "remaining": remaining,
         "quota_full": scheduled_count >= quota,
         "scheduled_skus": scheduled_skus,
+        "published_skus": published_skus,
     }
 
 
@@ -2838,12 +2928,13 @@ class DouyinScheduledPublisher:
             self.dismiss_keyboard_safe(wait=0.8)
         return {"added_hashtags": added, "count": len(added)}
 
-    def push_and_scan_media(self, video_path: Path, cover_path: Path, tag: str) -> Tuple[str, str, str]:
+    def push_and_scan_media(self, video_path: Path, cover_path: Path, tag: str, *, spec_path: str = "", plan_path: str = "") -> Tuple[str, str, str]:
         """推送成片与 3:4 封面至手机中转相册并调用 Android 13 MediaStore scan_file 即时刷新。"""
         if not video_path.exists():
             raise FileNotFoundError(f"视频文件不存在: {video_path}")
         if not cover_path.exists():
             raise FileNotFoundError(f"封面文件不存在: {cover_path}")
+        validate_local_media_template(video_path, spec_path, plan_path)
 
         prefix = re.sub(r"[^A-Za-z0-9_-]", "_", tag)[:48] or "video"
         batch_id = f"{prefix}-{uuid.uuid4().hex}"
@@ -3080,6 +3171,8 @@ class DouyinScheduledPublisher:
         entry_mode: str = "home_shoot",
         allow_entry_fallback: bool = False,
         draft_policy: str = "save_draft",
+        spec_path: str = "",
+        plan_path: str = "",
     ) -> Dict[str, Any]:
         """从分身抖音拟人自动导航至发布页。
 
@@ -3631,6 +3724,8 @@ class DouyinScheduledPublisher:
         daily_quota: int = 2,
         pause_range: Tuple[float, float] = (1.2, 2.2),
         draft_policy: str = "save_draft",
+        spec_path: str = "",
+        plan_path: str = "",
     ) -> Dict[str, Any]:
         """单进程复用长连接与常驻 OCR 的发布辅助状态机（Fail-Closed，绝不自动点击最终「发布」）。
 
@@ -3645,6 +3740,8 @@ class DouyinScheduledPublisher:
         step_timings_ms: Dict[str, int] = {}
         # 已核实商品标题（供话题兜底取证）；运行中可能被 SKU_MATCHED 补全
         verified_product_title = str(product_title or "").strip()
+        if video:
+            validate_local_media_template(Path(video), spec_path, plan_path)
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
@@ -4014,6 +4111,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--slots", type=str, default="", help="自定义逗号分隔时间槽，默认 2槽=11:45,20:20 / 3槽=11:45,17:35,20:20")
     p.add_argument("--daily-quota", type=int, default=2, help="当前账号每日可发购物车视频硬限额（默认 2）")
     p.add_argument("--queue-path", type=str, default=DEFAULT_PUBLISH_QUEUE_PATH, help="跨日结转待排期队列 JSON 路径")
+    p.add_argument("--spec-path", type=str, default="", help="发布前核对任务模板的 job_spec.json")
+    p.add_argument("--plan-path", type=str, default="", help="发布前核对模板一致性的 plan.json")
+    p.add_argument("--target-date", type=str, default="", help="queue-plan 目标日 YYYY-MM-DD（默认明天；测试/人工预览可指定）")
+    p.add_argument("--scored-pool", type=str, default="", help="选品评分器输出 scored_pool.json；缺省时仅做配额预检，不产生新制指派")
     p.add_argument("--sku-id", type=str, default="", help="队列登记/回写时的精确 SKU 编号")
     p.add_argument("--copywriting", type=str, default="", help="队列登记时的文案文件路径（可选）")
     p.add_argument("--defer-reason", type=str, default="QUOTA_EXCEEDED", help="队列延期原因")
@@ -4131,10 +4232,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 3 if report["quota_full"] else 0
 
     if args.action == "queue-plan":
+        plan_now = None
+        if args.target_date:
+            target_day = _dt.date.fromisoformat(args.target_date)
+            target_tz = ZoneInfo("Asia/Shanghai") if ZoneInfo is not None else None
+            plan_now = _dt.datetime.combine(target_day - _dt.timedelta(days=1), _dt.time(12, 0), tzinfo=target_tz)
         alloc = plan_daily_quota_allocation(
             Path(args.queue_path),
             daily_quota=args.daily_quota,
             custom_slots=custom_slots,
+            now=plan_now,
+            scored_pool_path=Path(args.scored_pool) if args.scored_pool else None,
         )
         print(json.dumps({"status": "OK", "timezone": "Asia/Shanghai", **alloc}, ensure_ascii=False, indent=2))
         return 0
@@ -4284,6 +4392,8 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
             queue_path=args.queue_path,
             daily_quota=args.daily_quota,
             draft_policy=args.draft_policy,
+            spec_path=args.spec_path,
+            plan_path=args.plan_path,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") == "AWAITING_FINAL_CONFIRM" else 3
@@ -4294,7 +4404,8 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
         return 0
 
     if args.action == "push-media":
-        batch_id, rv, rc = pub.push_and_scan_media(Path(args.video), Path(args.cover), tag=args.tag)
+        batch_id, rv, rc = pub.push_and_scan_media(Path(args.video), Path(args.cover), tag=args.tag,
+                                                   spec_path=args.spec_path, plan_path=args.plan_path)
         print(json.dumps({"status": "OK", "batch_id": batch_id, "remote_video": rv, "remote_cover": rc, "serial": pub.serial}, ensure_ascii=False))
         return 0
 

@@ -597,6 +597,19 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         self.assertTrue(res_today["quota_full"])
         self.assertEqual(res_today["scheduled_skus"], ["DY26651", "S26576"])
 
+    def test_quota_deduplicates_scheduled_skus_and_counts_target_day_published(self):
+        qpath = Path(self.tmp.name) / "dedupe_queue.json"
+        qpath.write_text(json.dumps({"items": [
+            {"sku_id": "LOW", "status": "PUBLISHED", "published_datetime": "2026-12-13 09:00"},
+            {"sku_id": "LOW", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 11:45"},
+            {"sku_id": "HIGH", "status": "SCHEDULED", "scheduled_datetime": "2026-12-13 20:20"},
+            {"sku_id": "CARRY", "status": "QUOTA_DEFERRED", "deferred_date": "2026-12-13"},
+        ]}), encoding="utf-8")
+        result = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="today", now=self.now)
+        self.assertEqual(result["published_skus"], ["LOW"])
+        self.assertEqual(result["scheduled_skus"], ["HIGH"])
+        self.assertTrue(result["quota_full"])
+
         res_tmr = dsp.check_local_daily_quota(qpath, daily_quota=2, schedule_date="tomorrow", now=self.now)
         self.assertEqual(res_tmr["target_date"], "2026-12-14")
         self.assertFalse(res_tmr["quota_full"])
@@ -739,6 +752,10 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
 
     def test_publish_assist_full_auto_navigate_happy_path_and_finally_closes_backend(self):
         qpath = Path(self.tmp.name) / "empty_queue.json"
+        video_path = Path(self.tmp.name) / "v.mp4"
+        cover_path = Path(self.tmp.name) / "c.jpg"
+        video_path.write_bytes(b"synthetic video fixture")
+        cover_path.write_bytes(b"synthetic cover fixture")
         pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
         pub._backend.close = mock.Mock()
         pub.tap = lambda x, y, wait=0.0, **kw: None
@@ -777,16 +794,18 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         )
         pub.dump_xml = lambda name: next(xml_seq)
 
-        res = pub.publish_assist(
-            video="v.mp4",
-            cover="c.jpg",
-            sku_id="DY26651",
-            short_title="立领腰带中长大衣",
-            publish_mode="immediate",
-            entry_mode="home_shoot",
-            queue_path=str(qpath),
-            pause_range=(0.0, 0.0),
-        )
+        probe_ok = subprocess.CompletedProcess(["ffprobe"], 0, '{"format":{"duration":"52.0"}}', "")
+        with mock.patch.object(dsp.subprocess, "run", return_value=probe_ok):
+            res = pub.publish_assist(
+                video=str(video_path),
+                cover=str(cover_path),
+                sku_id="DY26651",
+                short_title="立领腰带中长大衣",
+                publish_mode="immediate",
+                entry_mode="home_shoot",
+                queue_path=str(qpath),
+                pause_range=(0.0, 0.0),
+            )
         self.assertEqual(res["status"], "AWAITING_FINAL_CONFIRM")
         self.assertFalse(res["final_publish_clicked"])
         self.assertIn("navigate_to_publish_page", res["step_timings_ms"])

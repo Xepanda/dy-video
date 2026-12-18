@@ -1210,6 +1210,8 @@ class VideoAssembler:
         fade_c = self.constraints.get("fade_effect", {}) or {}
         fade_in = float(fade_c.get("fade_in_sec", 0.3) or 0.0) if fade_c.get("enabled", True) else 0.0
         fade_out = float(fade_c.get("fade_out_sec", 0.3) or 0.0) if fade_c.get("enabled", True) else 0.0
+        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+            fade_out = 0.0
 
         # —— 统一开关：成片形态（2026-11-01）——
         # plain = 全片无字幕/无文字/无贴纸（Hook 卡、CTA、品牌条、挂角贴纸一并旁路）。
@@ -1226,6 +1228,14 @@ class VideoAssembler:
 
         n_clips = len(plan["clips"])
         timeline, sub_events = self.render_clips(plan, transition_sec=trans_d)
+        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+            from src.core.editorial_templates import build_segment_prompts
+            prompt_duration = float(plan.get("total_expected_duration", 0)) / max(1.0, float(plan.get("playback_speed", 1.0) or 1.0))
+            prompt_events = build_segment_prompts(
+                plan["editorial_template"], plan.get("opening_question"),
+                plan.get("segment_observations"), prompt_duration)
+            sub_events.extend({"t_start": e["start"], "t_end": e["end"], "text": e["text"]}
+                              for e in prompt_events)
 
         # —— 违规词：字幕删词（2026-10-30 用户要求）——
         # 只从字幕文本里删掉违禁词（不显示即可），声音继续、画面不打码。
@@ -1318,6 +1328,8 @@ class VideoAssembler:
         hook_cfg_plan = plan.get("hook_card") if isinstance(plan.get("hook_card"), dict) else {}
         cta_cfg_plan = plan.get("cta") if isinstance(plan.get("cta"), dict) else {}
         hook_enabled = bool(hook_cfg_plan.get("enabled", pkg_cfg.get("hook_card_enabled", True)))
+        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+            hook_enabled = False
         cta_enabled = bool(cta_cfg_plan.get("enabled", pkg_cfg.get("cta_enabled", True)))
 
         hook_text = hook_cfg_plan.get("text", "今晚必看爆款")

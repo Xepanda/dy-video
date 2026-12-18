@@ -305,6 +305,9 @@ class AgentDirector:
         self.brand_info = self.spec.get("brand", {})
         self.product_info = self.spec.get("product", {})
         self.options = self.spec.get("options", {})
+        from src.core.editorial_templates import resolve_template
+        self.editorial_template_id, self.editorial_template = resolve_template(self.spec)
+        self.constraints.setdefault("video", {})["duration_range"] = list(self.editorial_template["duration_range"])
 
         # —— 商品位占位兜底（需求 1：2026-10-21，绝不修改用户磁盘 spec）——
         self._ensure_product_cards()
@@ -1324,6 +1327,10 @@ class AgentDirector:
             print(f"  [CONTINUITY][WARN] 连续性审计异常（跳过）: {ce}")
 
         plan_path = os.path.join(self.work_dir, "plan.json")
+        planned_template = plan.get("editorial_template")
+        if planned_template and planned_template != self.editorial_template_id:
+            raise ValueError(f"计划模板 {planned_template} 与任务模板 {self.editorial_template_id} 冲突")
+        plan["editorial_template"] = self.editorial_template_id
         with open(plan_path, "w", encoding="utf-8") as f:
             json.dump(plan, f, ensure_ascii=False, indent=2)
 

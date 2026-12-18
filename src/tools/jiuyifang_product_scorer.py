@@ -373,12 +373,67 @@ def score_jiuyifang_candidates(candidates: List[Dict[str, Any]],
             "breakdown": breakdown,
             "recommend": bool(recommend),
             "cold_start_blocked": bool(d3["cold_start_blocked"]),
+            "in_stock": cand.get("in_stock") if isinstance(cand.get("in_stock"), bool) else None,
+            "authorized_material": cand.get("authorized_material") if isinstance(cand.get("authorized_material"), bool) else None,
+            "stock_evidence_ref": str(cand.get("stock_evidence_ref") or ""),
+            "authorization_evidence_ref": str(cand.get("authorization_evidence_ref") or ""),
             "block_reasons": block_reasons,
             "reasons": reasons,
         })
 
     results.sort(key=lambda r: r["total_score"], reverse=True)
     return results
+
+
+def select_daily_price_pair(scored: List[Dict[str, Any]], target_date: str,
+                            occupied: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """为目标日从合格商品中选出动态低/高档配对，缺档时只返回可补档位。"""
+    occupied = occupied or []
+    by_sku = {str(x.get("sku") or x.get("sku_id") or "").strip(): x for x in scored
+              if str(x.get("sku") or x.get("sku_id") or "").strip()}
+    norm = lambda s: "".join(ch for ch in str(s or "").upper() if ch.isalnum())
+    used = {norm(x.get("sku_id") or x.get("sku")) for x in occupied}
+    eligible = [x for x in scored if x.get("recommend") and x.get("in_stock") is True
+                and x.get("authorized_material") is True
+                and isinstance(x.get("price"), (int, float)) and x.get("price", 0) > 0]
+    candidates = [x for x in eligible if norm(x.get("sku") or x.get("sku_id")) not in used]
+    if not eligible:
+        return {"pair": [], "gaps": ["low", "high"], "reason": "无合格且可核价库存候选"}
+    prices = sorted({float(x["price"]) for x in eligible})
+    if len(prices) < 2:
+        return {"pair": [], "gaps": ["low", "high"], "reason": "候选价格同价，无法形成异档"}
+    cut = (prices[(len(prices) - 1) // 2] + prices[len(prices) // 2]) / 2
+    low = sorted((x for x in candidates if float(x["price"]) <= cut),
+                 key=lambda x: (-float(x.get("total_score", 0)), str(x.get("sku") or x.get("sku_id"))))
+    high = sorted((x for x in candidates if float(x["price"]) > cut),
+                  key=lambda x: (-float(x.get("total_score", 0)), str(x.get("sku") or x.get("sku_id"))))
+    occupied_tiers = set()
+    for item in occupied:
+        price = item.get("price")
+        if isinstance(price, (int, float)):
+            occupied_tiers.add("low" if float(price) <= cut else "high")
+        else:
+            sku = str(item.get("sku_id") or item.get("sku") or "").strip()
+            matches = [v for k, v in by_sku.items() if norm(k) == norm(sku)]
+            old = next((v for v in matches if isinstance(v.get("price"), (int, float))
+                        and v.get("price", 0) > 0), None)
+            if old and isinstance(old.get("price"), (int, float)) and old.get("price", 0) > 0:
+                occupied_tiers.add("low" if old["price"] <= cut else "high")
+            else:
+                return {"pair": [], "gaps": ["low", "high"], "reason": f"已占 SKU {sku or '?'} 价格档未知"}
+    gaps = [tier for tier in ("low", "high") if tier not in occupied_tiers]
+    day_parity = int(target_date[-2:]) % 2 if target_date[-2:].isdigit() else 0
+    # 日期奇偶切换档位与午晚对应关系，保持同日结果确定。
+    tier_order = ("high", "low") if day_parity else ("low", "high")
+    picks = []
+    for tier in tier_order:
+        if tier not in gaps:
+            continue
+        pool = low if tier == "low" else high
+        if pool:
+            picks.append({"tier": tier, **pool[0]})
+    return {"pair": picks, "gaps": [g for g in gaps if not any(p["tier"] == g for p in picks)],
+            "price_cut": cut, "reason": "" if picks else "缺少可核价的不同价格档候选"}
 
 
 # ---------------------------------------------------------------- CLI
@@ -393,6 +448,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--candidates", required=True, help="候选商品 JSON 列表路径")
     ap.add_argument("--guidance", default=None,
                     help="next_batch_guidance.json（数据反哺）路径")
+    ap.add_argument("--eligibility-evidence", default=None,
+                    help="人工核验 JSON：SKU->in_stock/authorized_material；授权须含 evidence_ref、reviewer、verified_at，不可由试穿/有视频推断")
     ap.add_argument("--out", default=None, help="结果 JSON 输出路径")
     ap.add_argument("--no-cold-start", action="store_true",
                     help="关闭冷启动强拦截（账号度过冷启动期后使用）")
@@ -401,6 +458,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     candidates = _load_json(args.candidates)
     if isinstance(candidates, dict):
         candidates = candidates.get("candidates") or candidates.get("items") or []
+    if args.eligibility_evidence:
+        evidence = _load_json(args.eligibility_evidence)
+        records = evidence.get("items", evidence) if isinstance(evidence, dict) else {}
+        by_sku = {"".join(ch for ch in str(k).upper() if ch.isalnum()): v
+                  for k, v in records.items() if isinstance(v, dict)}
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            key = "".join(ch for ch in str(candidate.get("sku") or candidate.get("sku_id") or "").upper() if ch.isalnum())
+            proof = by_sku.get(key, {})
+            candidate["in_stock"] = proof.get("in_stock") is True and bool(proof.get("stock_evidence_ref"))
+            candidate["authorized_material"] = (proof.get("authorized_material") is True
+                and bool(proof.get("authorization_evidence_ref")) and bool(proof.get("reviewer"))
+                and bool(proof.get("verified_at")))
+            candidate["stock_evidence_ref"] = proof.get("stock_evidence_ref") or ""
+            candidate["authorization_evidence_ref"] = proof.get("authorization_evidence_ref") or ""
     guidance = _load_json(args.guidance) if args.guidance else None
 
     ranked = score_jiuyifang_candidates(

@@ -62,7 +62,18 @@ class TestV39ReliabilityAndShiftLeft(unittest.TestCase):
             self.assertEqual(entry["sku_id"], "X26516")
             self.assertEqual(entry["status"], "QUOTA_DEFERRED")
 
-            alloc = dsp.plan_daily_quota_allocation(q_path, daily_quota=2, now=self.now)
+            scored_pool = Path(td) / "scored_pool.json"
+            eligible = [
+                {"sku": "X26516", "price": 139.9, "total_score": 80,
+                 "recommend": True, "in_stock": True, "authorized_material": True},
+                {"sku": "Y26517", "price": 299.9, "total_score": 75,
+                 "recommend": True, "in_stock": True, "authorized_material": True},
+            ]
+            scored_pool.write_text(json.dumps({"ranked": eligible, "recommended": eligible}),
+                                   encoding="utf-8")
+
+            alloc = dsp.plan_daily_quota_allocation(
+                q_path, daily_quota=2, now=self.now, scored_pool_path=scored_pool)
             self.assertEqual(len(alloc["carryover_assigned"]), 1)
             self.assertEqual(alloc["carryover_assigned"][0]["time_hm"], "11:45")
             self.assertEqual(alloc["carryover_assigned"][0]["item"]["sku_id"], "X26516")
@@ -71,7 +82,8 @@ class TestV39ReliabilityAndShiftLeft(unittest.TestCase):
 
             # 排期完成后状态转为 SCHEDULED：同日再次规划次日配额应自动扣除已占用的 11:45 槽位，避免重复排期
             self.assertTrue(dsp.mark_queue_item_scheduled(q_path, "X26516", "2026-12-04 11:45", now=self.now))
-            alloc_after = dsp.plan_daily_quota_allocation(q_path, daily_quota=2, now=self.now)
+            alloc_after = dsp.plan_daily_quota_allocation(
+                q_path, daily_quota=2, now=self.now, scored_pool_path=scored_pool)
             self.assertEqual(alloc_after["already_scheduled_count"], 1)
             self.assertEqual(alloc_after["remaining_quota"], 1)
             self.assertEqual(len(alloc_after["carryover_assigned"]), 0)
