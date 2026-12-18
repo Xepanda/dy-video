@@ -211,3 +211,7 @@ python -u scripts/run_regression.py --quick
 | **气口与切片风格** | `src/tools/detect_speech_pauses.py` · `extract_shot_features.py` · `slicing_rules.py` · `cut_style_rules.py` | 相对凹陷气口、全身景别/视角多样性、R1–R10 剪辑风格量化 |
 | **成片 ASR 与压脸安全** | `src/tools/verify_final_video_asr.py` · `check_overlay_face_safety.py` | 成片原声二次转写复核、贴纸/Hook 卡防压脸几何检查 |
 | **时间线双向桥接** | `src/tools/chatcut_bridge.py` | `plan.json` ↔ OpenChatCut 多轨时间线双向导出/回注 |
+
+### V4.7 选购讲解的发布文案
+
+Agent 在 prepare 前把审核后的标题和正文写入 job_spec.json 的 options.editorial_brief.title 与 caption。各占一行，话题放在正文。另填 audience、opening_action、detail_evidence、decision。热点需附 trend_tag 和 trend_source。decision_28_40 的 validate-plan 将两行原文冻结进计划哈希。render 在 final.mp4 同目录生成 copywriting.md，第一行标题，第二行正文。QC、deliver 和手机预检均会复核文件。归档和推送须保留同目录关系，传入对应 --spec-path 与 --plan-path。发布页分栏逐项填写，单栏用换行连接，禁止再自动改写。助手只对可读且匹配的页面进入终审，仍需终审确认。改文案须从新任务重新签署。

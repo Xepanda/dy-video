@@ -105,7 +105,11 @@ def validate_local_media_template(video_path: Path, spec_path: str = "", plan_pa
     low, high = template["duration_range"]
     if not low <= duration <= high:
         raise ValueError(f"实测媒体时长 {duration:.3f}s 超出模板 {template_id} 范围 {low:g}~{high:g}s")
-    return {"editorial_template": template_id, "duration_sec": duration}
+    result = {"editorial_template": template_id, "duration_sec": duration}
+    if template_id == "decision_28_40":
+        from src.core.editorial_templates import verify_copy_file
+        result["publish_copy"] = verify_copy_file(spec, plan, video_path.with_name("copywriting.md"))
+    return result
 
 # 女装带货短视频次日三档错峰黄金发布时间（Asia/Shanghai 北京时间）
 # 避开 12:00 / 18:00 / 20:00 整点扎堆发片潮，提前 15-25 分钟完成审核与冷启动：
@@ -3745,7 +3749,7 @@ class DouyinScheduledPublisher:
         verified_product_title = str(product_title or "").strip()
         if not isinstance(video, str) or not video.strip():
             raise ValueError("发布前必须提供非空视频路径")
-        validate_local_media_template(Path(video), spec_path, plan_path)
+        checked_media = validate_local_media_template(Path(video), spec_path, plan_path)
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
@@ -4025,6 +4029,10 @@ class DouyinScheduledPublisher:
                 min_hashtags=hashtag_count,
                 product_hint=verified_product_title,
             )
+            if checked_media.get("publish_copy"):
+                from src.core.editorial_templates import screen_matches_copy
+                if not screen_matches_copy(checked_media["publish_copy"], copy_report):
+                    return fail_closed("COPY_VERIFY_FAILED", "发布页面与签署文案不一致或无法读取", batch_id=batch_id)
             step_timings_ms["verify_copy"] = int((time.monotonic() - t_step) * 1000)
             target_pub_time = schedule_time or ("11:45" if publish_mode in ("today", "tomorrow") else "")
             norm_topics = (copy_report.get("normalized") or {}).get("topics") or extract_topics(

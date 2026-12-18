@@ -72,8 +72,49 @@ def check_decision(spec, plan, manifest):
     for key in ("audience", "opening_action", "detail_evidence", "decision", "title", "caption"):
         if not isinstance(brief.get(key), str) or not brief[key].strip().strip("#") or brief[key].strip().startswith("#"):
             raise ValueError(f"缺少有效内容 {key}")
+    decision_copy(spec)
     tags = re.findall(r"#([^#\s]+)", brief["caption"])
     if not 2 <= len(tags) <= 5 or len(tags) != len(set(tags)):
         raise ValueError("需附二至五个不重复的相关话题")
     if brief.get("trend_tag") and (brief["trend_tag"] not in tags or not str(brief.get("trend_source") or "").strip()):
         raise ValueError("热点缺少来源或与文案不一致")
+
+
+def decision_copy(spec):
+    """Canonical two-line publication text, sourced from the reviewed job brief."""
+    from src.tools.detect_violation import ViolationDetector
+    brief = (spec.get("options") or {}).get("editorial_brief") or {}
+    detector = ViolationDetector()
+    lines = []
+    for field in ("title", "caption"):
+        value = brief.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value.splitlines()) != 1 or value != value.strip():
+            raise ValueError(f"发布文案缺失或格式异常 {field}")
+        if any(hit["severity"] == "BLOCK" for hit in detector.scan_text(value)):
+            raise ValueError(f"发布文案违规 {field}")
+        lines.append(value)
+    return "\n".join(lines)
+
+
+def frozen_copy(spec, plan):
+    expected = decision_copy(spec)
+    if plan.get("editorial_template") != "decision_28_40" or plan.get("publish_copy") != expected:
+        raise ValueError("发布文案与冻结计划不一致")
+    return expected
+
+
+def verify_copy_file(spec, plan, path):
+    from pathlib import Path
+    expected = frozen_copy(spec, plan)
+    if Path(path).read_text(encoding="utf-8-sig").removesuffix("\n") != expected:
+        raise ValueError("交付文案与冻结计划不一致")
+    return expected
+
+
+def screen_matches_copy(expected, report):
+    if not report.get("screen_text_found") or not report.get("passed"):
+        return False
+    actual = report.get("description_text") or ""
+    if report.get("has_dual_fields"):
+        actual = (report.get("title_text") or "") + "\n" + actual
+    return actual.replace("\r\n", "\n") == expected

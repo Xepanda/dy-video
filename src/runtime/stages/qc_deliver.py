@@ -88,6 +88,9 @@ def stage_qc(run_arg: str) -> Dict[str, Any]:
 
     from src.core.editorial_templates import check_decision
     check_decision(spec, plan, render_manifest)
+    if plan.get("editorial_template") == "decision_28_40":
+        from src.core.editorial_templates import verify_copy_file
+        verify_copy_file(spec, plan, os.path.join(output_dir, "copywriting.md"))
 
     profile_path = os.path.join(work_dir, "product_profile.json")
     with open(profile_path, "r", encoding="utf-8") as f:
@@ -353,6 +356,9 @@ def stage_deliver(run_arg: str) -> Dict[str, Any]:
     if os.path.isfile(plan_path):
         with open(plan_path, "r", encoding="utf-8") as pf:
             plan_obj = json.load(pf)
+        if plan_obj.get("editorial_template") == "decision_28_40" and os.path.isfile(spec_path) and os.path.isfile(manifest_path):
+            from src.core.editorial_templates import verify_copy_file
+            verify_copy_file(spec, plan_obj, os.path.join(output_dir, "copywriting.md"))
         if plan_obj.get("run_id") and plan_obj.get("run_id") != context.get("run_id"):
             rejections.append(f"执行计划 run_id ({plan_obj.get('run_id')}) 与当前运行 ({context.get('run_id')}) 不符")
         plan_to_hash = {k: v for k, v in plan_obj.items() if k != "validated_plan_hash"}

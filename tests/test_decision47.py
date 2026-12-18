@@ -31,3 +31,56 @@ def test_reject_regression(key, value):
     target[key] = value
     with pytest.raises(ValueError):
         check_decision(spec, plan, manifest)
+
+@pytest.mark.parametrize("field", ["title", "caption"])
+def test_blocked_publish_copy(field):
+    spec, plan, manifest = fixture()
+    spec["options"]["editorial_brief"][field] = "销量第一 #家居服 #条纹"
+    with pytest.raises(ValueError, match="违规"):
+        check_decision(spec, plan, manifest)
+
+
+def test_frozen_file_and_screen(tmp_path):
+    from src.core.editorial_templates import decision_copy, verify_copy_file, screen_matches_copy
+    spec, plan, _ = fixture()
+    expected = decision_copy(spec)
+    path = tmp_path / "copywriting.md"
+    with pytest.raises(ValueError):
+        verify_copy_file(spec, plan, path)
+    plan["publish_copy"] = expected
+    with pytest.raises(FileNotFoundError):
+        verify_copy_file(spec, plan, path)
+    path.write_text(expected + "\n", encoding="utf8")
+    assert verify_copy_file(spec, plan, path) == expected
+    title, body = expected.splitlines()
+    report = dict(screen_text_found=True, passed=True, has_dual_fields=True, title_text=title, description_text=body)
+    assert screen_matches_copy(expected, report)
+    assert not screen_matches_copy(expected, {})
+    assert not screen_matches_copy(expected, dict(report, description_text=body+"变更"))
+    assert not screen_matches_copy(expected, dict(report, title_text="其他"))
+    assert screen_matches_copy(expected, dict(report, has_dual_fields=False, description_text=expected))
+    for bad in ("", "销量第一", expected+"其他"):
+        path.write_text(bad, encoding="utf8")
+        with pytest.raises(ValueError):
+            verify_copy_file(spec, plan, path)
+
+
+def test_copy_before_device(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts import douyin_scheduled_publisher as dsp
+    from src.core.editorial_templates import decision_copy
+    spec, plan, _ = fixture()
+    plan["publish_copy"] = decision_copy(spec)
+    video, job, frozen, copy = [tmp_path / name for name in ("final.mp4", "spec.json", "plan.json", "copywriting.md")]
+    job.write_text(json.dumps(spec))
+    frozen.write_text(json.dumps(plan))
+    video.write_bytes(b"video")
+    monkeypatch.setattr(dsp.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout='{"format":{"duration":"32"}}'))
+    with pytest.raises(FileNotFoundError):
+        dsp.validate_local_media_template(video, str(job), str(frozen))
+    copy.write_text("销量第一", encoding="utf8")
+    with pytest.raises(ValueError):
+        dsp.validate_local_media_template(video, str(job), str(frozen))
+    copy.write_text(plan["publish_copy"], encoding="utf8")
+    assert dsp.validate_local_media_template(video, str(job), str(frozen))["publish_copy"] == plan["publish_copy"]

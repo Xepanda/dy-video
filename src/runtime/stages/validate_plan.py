@@ -746,6 +746,9 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
     from src.core.editorial_templates import resolve_template, build_segment_prompts
     _template_id, _template = resolve_template(spec)
     compiled_plan["editorial_template"] = _template_id
+    if _template_id == "decision_28_40":
+        from src.core.editorial_templates import decision_copy
+        compiled_plan["publish_copy"] = decision_copy(spec)
     if _template_id in ("b0807_original_segmented_15_25", "decision_28_40"):
         _options = (spec or {}).get("options") or {}
         compiled_plan["opening_question"] = _options.get("opening_question", "")
