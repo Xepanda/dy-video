@@ -215,3 +215,7 @@ python -u scripts/run_regression.py --quick
 ### V4.7 选购讲解的发布文案
 
 Agent 在 prepare 前把审核后的标题和正文写入 job_spec.json 的 options.editorial_brief.title 与 caption。各占一行，话题放在正文。另填 audience、opening_action、detail_evidence、decision。热点需附 trend_tag 和 trend_source。decision_28_40 的 validate-plan 将两行原文冻结进计划哈希。render 在 final.mp4 同目录生成 copywriting.md，第一行标题，第二行正文。QC、deliver 和手机预检均会复核文件。归档和推送须保留同目录关系，传入对应 --spec-path 与 --plan-path。发布页分栏逐项填写，单栏用换行连接，禁止再自动改写。助手只对可读且匹配的页面进入终审，仍需终审确认。改文案须从新任务重新签署。
+
+### 单作品后台快照复核（离线导入）
+
+`import_douyin_exports.py` 在兼容旧 `videos` 字段的同时，为每个作品保留 `snapshot_observations`，分别记录创作者中心与电商罗盘来源及观察时长；相同作品 ID 可以重复导入不同快照。缺失值保持 `null`，显式零保持 `0`，未列出的来源不作为零值。诊断报告仅提示推荐来源稀少/缺失和小样本，不据低播放推断处罚或算法原因，也不自动调整 A/B 策略。跨作品比较须使用相同观察窗及品类；缺少基线时明示缺失，报告提供 24/72 小时复核提示。

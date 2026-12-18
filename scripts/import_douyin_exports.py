@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
 import re
 import sys
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timezone, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,6 +42,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 SCHEMA_VERSION = "v4.4"
+OBSERVATION_SCHEMA_VERSION = "v1"
 
 # ---------------------------------------------------------------- 表头别名
 
@@ -489,6 +491,17 @@ def parse_creator_videos(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) 
             "sku": extract_sku(title),
             "category": coarse_category(title),
             "source": "creator_center",
+            "snapshot_observations": [{
+                "source": "creator_center", "observation_hours": None,
+                "audit_status": str(raw.get("audit_status") or "").strip() or None,
+                "plays": parse_number(raw.get("plays")),
+                "likes": parse_number(raw.get("likes")),
+                "shares": parse_number(raw.get("shares")),
+                "comments": parse_number(raw.get("comments")),
+                "saves": parse_number(raw.get("saves")),
+                "profile_visits": parse_number(raw.get("profile_visits")),
+                "source_rows": {"creator_center": True},
+            }],
         })
     return videos
 
@@ -517,6 +530,18 @@ def parse_compass_videos(headers: Sequence[Any], rows: Iterable[Sequence[Any]]) 
             "compass_views": parse_number(raw.get("compass_views")) or 0.0,
             "live_drainage_gmv": parse_number(raw.get("live_drainage_gmv")) or 0.0,
             "live_drainage_views": parse_number(raw.get("live_drainage_views")) or 0.0,
+            "source": "compass",
+            "snapshot_observations": [{
+                "source": "compass", "observation_hours": None,
+                "video_id": video_id or None,
+                "plays": parse_number(raw.get("compass_views")),
+                "product_exposure": parse_number(raw.get("product_exposure")),
+                "product_clicks": parse_number(raw.get("product_clicks")),
+                "direct_gmv": parse_number(raw.get("direct_gmv")),
+                "direct_orders": parse_number(raw.get("direct_orders")),
+                "drainage_gmv": parse_number(raw.get("drainage_gmv")),
+                "source_rows": {"compass": True},
+            }],
         }
         for key in ("product_exposure", "product_clicks"):
             val = parse_number(raw.get(key))
@@ -684,6 +709,7 @@ def _video_from_compass_only(cv: Dict[str, Any]) -> Dict[str, Any]:
         "sku": extract_sku(title),
         "category": coarse_category(title),
         "source": "compass_only",
+        "snapshot_observations": cv.get("snapshot_observations", []),
         "video_id": cv.get("video_id"),
         "play_url": cv.get("play_url"),
         "work_type": cv.get("work_type"),
@@ -829,6 +855,7 @@ def merge_creator_and_compass(creator_videos: List[Dict[str, Any]],
                 f"{video.get('published_at') or '-'} {str(video.get('title') or '')[:24]}")
         else:
             used.add(match_pos)
+            video["snapshot_observations"].extend(compass_videos[match_pos].get("snapshot_observations", []))
             _apply_compass_fields(video, compass_videos[match_pos])
         merged.append(video)
 
@@ -1450,6 +1477,128 @@ def _write_text_atomic(path: str, text: str) -> None:
         raise
 
 
+def load_snapshot_records(path: str) -> List[Dict[str, Any]]:
+    """Read normalized observations from an optional JSON or CSV file."""
+    if path.lower().endswith(".csv"):
+        with open(path, "r", encoding="utf-8-sig", newline="") as stream:
+            records = list(csv.DictReader(stream))
+    else:
+        with open(path, "r", encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        records = data.get("observations", data) if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        raise ValueError("快照 JSON 须为数组或含 observations 数组的对象")
+    out = []
+    aliases = {
+        "platform": ("平台",), "video_id": ("作品ID", "视频ID"), "category": ("品类", "类目"),
+        "source": ("来源", "后台来源"), "audit_status": ("状态", "审核状态"),
+        "published_at": ("发布时间", "作品发布时间"), "snapshot_at": ("快照时间", "观察时间", "抓取时间"),
+        "observation_hours": ("观察小时", "观察时长小时", "自报观察小时"),
+        "plays": ("播放", "播放量", "观看次数"), "recommend_views": ("推荐次数", "推荐播放"),
+        "source_counts": ("来源次数", "流量来源次数"), "source_shares": ("来源占比", "流量来源占比"),
+        "likes": ("点赞", "点赞量"), "comments": ("评论", "评论量"), "shares": ("分享", "分享量"),
+        "saves": ("收藏", "收藏量"), "product_exposure": ("商品曝光", "商品曝光次数"),
+        "product_clicks": ("商品点击", "商品点击次数"),
+    }
+    for raw in records:
+        row = dict(raw)
+        for key, names in aliases.items():
+            if key not in row:
+                for name in names:
+                    if name in row:
+                        row[key] = row[name]
+                        break
+        row["platform"] = str(row.get("platform") or "douyin")
+        row["video_id"] = str(row.get("video_id") or row.get("作品ID") or "").strip()
+        row["source"] = str(row.get("source") or row.get("来源") or "unknown")
+        row["category"] = str(row.get("category") or "unknown")
+        row["snapshot_at"] = str(row.get("snapshot_at") or row.get("observed_at") or "").strip()
+        row["published_at"] = str(row.get("published_at") or "").strip() or None
+        row["observation_hours"] = parse_number(row.get("observation_hours"))
+        if not row["video_id"] or not row["snapshot_at"]:
+            raise ValueError("每条快照必须包含 video_id 与 snapshot_at")
+        for key in ("plays", "likes", "shares", "comments", "saves", "profile_visits",
+                    "product_exposure", "product_clicks", "direct_gmv", "direct_orders",
+                    "recommend_views", "home_views", "friend_views", "other_views"):
+            if key in row:
+                row[key] = parse_number(row[key])
+        for key in ("source_counts", "source_shares"):
+            if isinstance(row.get(key), str):
+                try:
+                    row[key] = json.loads(row[key])
+                except ValueError:
+                    row[key] = None
+        is_douyin = row["platform"].strip().lower() in ("douyin", "抖音")
+        row["timezone_assumption"] = "Asia/Shanghai (UTC+08:00)" if is_douyin else "UTC"
+        row["snapshot_at_utc"] = _normalize_snapshot_time(row["snapshot_at"], assume_beijing=is_douyin)
+        row["published_at_utc"] = _normalize_snapshot_time(row["published_at"], assume_beijing=is_douyin) if row["published_at"] else None
+        elapsed = None
+        if row["snapshot_at_utc"] and row["published_at_utc"]:
+            elapsed = (datetime.fromisoformat(row["snapshot_at_utc"]) -
+                       datetime.fromisoformat(row["published_at_utc"])).total_seconds() / 3600
+        row["elapsed_hours"] = elapsed
+        row["hours_basis"] = "calculated" if elapsed is not None else ("self_reported" if row["observation_hours"] is not None else "unknown")
+        row["cohort_eligible"] = bool(elapsed is not None and elapsed >= 0 and
+                                       (row["observation_hours"] is None or abs(elapsed - row["observation_hours"]) <= 1))
+        row["cohort_exclusion"] = ("unknown_elapsed" if elapsed is None and row["observation_hours"] is None else
+                                   "self_report_only" if elapsed is None else
+                                   "negative_elapsed" if elapsed < 0 else
+                                   "reported_elapsed_conflict" if not row["cohort_eligible"] else None)
+        canonical = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+        row["observation_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
+        out.append(row)
+    return out
+
+
+def _normalize_snapshot_time(value: Optional[str], assume_beijing: bool = False) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone(timedelta(hours=8)) if assume_beijing else timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def merge_snapshot_history(path: Optional[str], records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    history = []
+    if path and os.path.isfile(path):
+        with open(path, "r", encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+        history = data.get("observations", []) if isinstance(data, dict) else data
+    by_key = {}
+    for row in list(history) + list(records):
+        key = (row.get("platform"), row.get("video_id"), row.get("source"),
+               row.get("snapshot_at_utc") or row.get("snapshot_at"))
+        previous = by_key.get(key, {})
+        merged_row = dict(previous)
+        merged_row.update({k: v for k, v in row.items() if v is not None})
+        by_key[key] = merged_row
+    merged = sorted(by_key.values(), key=lambda r: (str(r.get("platform")), str(r.get("video_id")), str(r.get("snapshot_at"))))
+    if path:
+        _write_text_atomic(path, json.dumps({"schema_version": "observation-v1", "observations": merged},
+                                            ensure_ascii=False, indent=2, allow_nan=False))
+    return merged
+
+
+def attach_snapshot_records(payload: Dict[str, Any], records: List[Dict[str, Any]]) -> None:
+    works = payload.setdefault("videos", [])
+    by_id = {str(w.get("video_id")): w for w in works if w.get("video_id")}
+    for row in records:
+        work = by_id.get(str(row["video_id"]))
+        if work is None:
+            work = {"video_id": row["video_id"], "title": row.get("title", ""),
+                    "category": row.get("category"), "plays": row.get("plays") or 0,
+                    "source": row["source"], "snapshot_observations": []}
+            works.append(work)
+            by_id[str(row["video_id"])] = work
+        observations = work.setdefault("snapshot_observations", [])
+        if not any(o.get("observation_id") == row["observation_id"] for o in observations):
+            observations.append(row)
+
+
 def _load_guidance_json(path: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not path:
         return None, None
@@ -1490,6 +1639,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="串联输出 next_batch_guidance.json 路径")
     ap.add_argument("--merge-prev-guidance", default=None,
                     help="可选历史 next_batch_guidance.json 路径：继承滚动窗口外的高退款/降权 SKU（允许与 --guidance-out 同路径）")
+    ap.add_argument("--snapshot-input", default=None, help="可选作品快照 JSON/CSV 文件")
+    ap.add_argument("--snapshot-history", default=None, help="可选本地快照 JSON 历史文件（独立于导出文件）")
     return ap
 
 
@@ -1511,6 +1662,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     payload = build_payload(export_dir=args.export_dir, explicit=explicit,
                             mode=args.mode, account_name=args.account_name,
                             target_niche=args.target_niche)
+    if args.snapshot_input:
+        records = load_snapshot_records(args.snapshot_input)
+        stored = merge_snapshot_history(args.snapshot_history, records) if args.snapshot_history else records
+        attach_snapshot_records(payload, stored)
+        payload["import_meta"]["snapshot_records"] = len(records)
+        payload["import_meta"]["snapshot_history_records"] = len(stored)
 
     prev_guidance, prev_warning = _load_guidance_json(args.merge_prev_guidance)
     if prev_warning:

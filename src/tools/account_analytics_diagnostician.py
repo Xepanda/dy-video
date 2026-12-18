@@ -1219,6 +1219,7 @@ def diagnose_account_performance(payload: Dict[str, Any],
         "traffic": compute_traffic_sources(payload.get("traffic_sources")),
         "ecommerce_funnel": compute_ecommerce_funnel(works, orders, funnel_input),
     }
+    metrics["observation_review"] = build_observation_review(payload)
     if account_summary:
         metrics["account_summary"] = _sanitize_numbers(account_summary)
     diagnoses = build_diagnoses(metrics, mode=mode)
@@ -1230,6 +1231,78 @@ def diagnose_account_performance(payload: Dict[str, Any],
         "next_batch_guidance": guidance,
         "health_card": build_health_card(metrics, mode=mode),
     })
+
+
+def build_observation_review(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize per-source snapshots without treating absent rows as zero."""
+    works = payload.get("videos") or payload.get("works") or []
+    rows = []
+    source_counts: Dict[str, int] = {}
+    for work in works:
+        if not isinstance(work, dict):
+            continue
+        for obs in work.get("snapshot_observations") or []:
+            if not isinstance(obs, dict):
+                continue
+            source = str(obs.get("source") or "unknown")
+            source_counts[source] = source_counts.get(source, 0) + 1
+            rows.append({"video_id": work.get("video_id") or obs.get("video_id"),
+                         "title": work.get("title"), "category": work.get("category"),
+                         **obs})
+    recommend_known = [r for r in rows if isinstance(r.get("recommend_views"), (int, float))]
+    recommend_total = sum(r["recommend_views"] for r in recommend_known)
+    notes = []
+    if not recommend_known:
+        notes.append("罗盘推荐来源数据缺失；未列出的来源不代表数值为零")
+    elif recommend_total == 0:
+        notes.append("观察快照中推荐来源显式为零；样本不足以判断分发原因")
+    if len(works) < 5:
+        notes.append(f"作品样本较小（{len(works)} 条），不据此判断处罚或算法原因")
+    by_age = {}
+    for target in (24, 72):
+        lower, upper = ((23, 25) if target == 24 else (71, 73))
+        selected = [r for r in rows if r.get("cohort_eligible") and
+                    isinstance(r.get("elapsed_hours"), (int, float)) and
+                    lower <= r["elapsed_hours"] < upper]
+        groups = {}
+        for row in selected:
+            key = (row.get("platform"), row.get("category"))
+            groups.setdefault(key, []).append(row)
+        summaries = []
+        for key, group in groups.items():
+            by_work = {}
+            for row in group:
+                by_work.setdefault(row.get("video_id"), []).append(row)
+            work_rows = []
+            for video_id, observations in by_work.items():
+                primary = sorted(observations, key=lambda x: str(x.get("source")))[0]
+                plays = [x.get("plays") for x in observations if isinstance(x.get("plays"), (int, float))]
+                recs = [x.get("recommend_views") for x in observations if isinstance(x.get("recommend_views"), (int, float))]
+                work_rows.append({"video_id": video_id, "plays": max(plays) if plays else None,
+                                  "recommend_views": max(recs) if recs else None,
+                                  "source_counts": {x.get("source"): x.get("source_counts") for x in observations},
+                                  "product_exposure": primary.get("product_exposure"),
+                                  "product_clicks": primary.get("product_clicks")})
+            play_values = sorted(x["plays"] for x in work_rows if x["plays"] is not None)
+            known_rec_works = [x for x in work_rows if x["recommend_views"] is not None and x["plays"] is not None]
+            median = (play_values[len(play_values)//2] if len(play_values)%2 else
+                      (play_values[len(play_values)//2-1] + play_values[len(play_values)//2])/2) if play_values else None
+            rec_play_sum = sum(x["plays"] for x in known_rec_works)
+            summaries.append({"platform": key[0], "category": key[1], "window_hours": [lower, upper],
+                              "distinct_works": len(by_work), "play_median": median,
+                              "recommend_known_works": len(known_rec_works),
+                              "recommend_views": sum(x["recommend_views"] for x in known_rec_works) if known_rec_works else None,
+                              "recommend_play_share": sum(x["recommend_views"] for x in known_rec_works) / rec_play_sum if rec_play_sum else None,
+                              "recommend_denominator_plays": rec_play_sum if known_rec_works else None,
+                              "works": work_rows})
+        by_age[str(target)] = summaries or None
+        if not selected:
+            by_age[str(target)] = None
+    return {"works_count": len(works), "source_counts": source_counts,
+            "observations": rows, "recommend_views": recommend_total if recommend_known else None,
+            "recommend_observed_rows": len(recommend_known), "notes": notes,
+            "comparison": "按作品发布时间与快照时间统一到 UTC 计算经过时长；24小时窗为[23,25)，72小时窗为[71,73)。跨来源每平台作品品类每窗每作品只计一次播放；占比不反推次数。自报小时仅标注，不进入同龄统计。",
+            "follow_up": by_age}
 
 
 def render_markdown_report(result: Dict[str, Any]) -> str:
@@ -1246,6 +1319,14 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
     lines: List[str] = []
     lines.append("# 短视频账号数据分析与反哺诊断报告（V4.4）")
     lines.append("")
+    review = metrics.get("observation_review") or {}
+    if review:
+        lines.extend(["## 单作品来源与复盘", "", review.get("comparison", "")])
+        lines.extend(["", f"作品数：{review.get('works_count', 0)}；推荐观看：" +
+                      (str(review.get("recommend_views")) if review.get("recommend_views") is not None else "缺失")])
+        lines.extend(["", f"24 小时同平台/品类分组：{json.dumps((review.get('follow_up') or {}).get('24'), ensure_ascii=False) if (review.get('follow_up') or {}).get('24') is not None else '缺数据'}",
+                      f"72 小时同平台/品类分组：{json.dumps((review.get('follow_up') or {}).get('72'), ensure_ascii=False) if (review.get('follow_up') or {}).get('72') is not None else '缺数据'}"])
+        lines.extend(["", *[f"- {n}" for n in review.get("notes", [])], ""])
     card = result.get("health_card") or build_health_card(
         metrics, result.get("mode") or metrics.get("mode") or "ecommerce")
     if card:
