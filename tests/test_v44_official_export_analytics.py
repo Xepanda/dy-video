@@ -234,6 +234,105 @@ def test_parse_rates_dash_percent_and_currency():
     assert importer.parse_duration("1:05") == pytest.approx(65.0)
 
 
+def test_snapshot_observations_keep_source_and_missing_distinct(tmp_path):
+    export_dir = _make_export_dir(tmp_path)
+    payload = importer.build_payload(export_dir=export_dir)
+    work = next(w for w in payload["videos"] if w.get("video_id") == "7717846561775173732")
+    observations = work["snapshot_observations"]
+    assert {row["source"] for row in observations} == {"creator_center", "compass"}
+    assert observations[0]["observation_hours"] is None
+    assert observations[1]["product_clicks"] is None
+    review = diagnose_account_performance(payload)["metrics"]["observation_review"]
+    assert review["recommend_views"] is None
+    assert any("未列出的来源" in note for note in review["notes"])
+    md = render_markdown_report(diagnose_account_performance(payload))
+    assert "24 小时" in md and "72 小时" in md
+
+
+def test_snapshot_cli_history_idempotent_across_processes(tmp_path):
+    rows = [
+        {"platform": "douyin", "video_id": "SYNTH-1", "title": "雪地靴", "category": "女鞋",
+         "source": "creator_center", "snapshot_at": "2026-12-18T21:36:00", "observation_hours": 24,
+         "audit_status": "正常", "plays": 1, "source_counts": {"主页": 1},
+         "source_shares": {"主页": 0.667, "朋友": 0.333}, "recommend_views": None},
+        {"platform": "douyin", "video_id": "SYNTH-1", "title": "雪地靴", "category": "女鞋",
+         "source": "compass", "snapshot_at": "2026-12-18T21:36:00", "observation_hours": 24,
+         "plays": 10, "source_counts": {"推荐": 0, "主页": 6, "其他": 3}, "recommend_views": 0,
+         "product_exposure": 9, "product_clicks": 0},
+        {"platform": "douyin", "video_id": "SYNTH-2", "title": "合成样例", "category": "女鞋",
+         "source": "compass", "snapshot_at": "2026-12-19T21:36:00", "observation_hours": 24,
+         "plays": 1169, "recommend_views": 1153},
+        {"platform": "douyin", "video_id": "SYNTH-3", "title": "合成样例", "category": "女鞋",
+         "source": "compass", "snapshot_at": "2026-12-19T21:36:00", "observation_hours": 72,
+         "plays": 1169, "recommend_views": 1153},
+    ]
+    source = tmp_path / "snapshots.json"
+    source.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    history = tmp_path / "history.json"
+    output = tmp_path / "payload.json"
+    report = tmp_path / "report.md"
+    import subprocess
+    command = [sys.executable, os.path.join(ROOT, "scripts", "import_douyin_exports.py"),
+               "--snapshot-input", str(source), "--snapshot-history", str(history),
+               "--output", str(output), "--diagnose-out-md", str(report)]
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    stored = json.loads(history.read_text(encoding="utf-8"))["observations"]
+    assert len(stored) == 4
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    result = diagnose_account_performance(payload)["metrics"]["observation_review"]
+    assert result["recommend_views"] == 2306
+    assert result["follow_up"]["24"] is None and result["follow_up"]["72"] is None
+    assert "24 小时同平台/品类分组" in report.read_text(encoding="utf-8")
+
+
+def test_snapshot_elapsed_timezone_conflict_and_chinese_csv(tmp_path):
+    csv_path = tmp_path / "中文快照.csv"
+    csv_path.write_text(
+        "平台,作品ID,品类,来源,发布时间,快照时间,观察小时,播放量,推荐次数,来源次数,商品曝光,商品点击\n"
+        "抖音,C1,鞋,罗盘,2026-12-17T21:36:00+08:00,2026-12-18T13:36:00Z,24,10,0,\"{\\\"推荐\\\":0}\",9,0\n"
+        "抖音,C1,鞋,罗盘,2026-12-17T21:36:00+08:00,2026-12-18T13:36:00Z,48,10,0,{},9,0\n"
+        "抖音,C2,家居,罗盘,2026-12-19T00:00:00Z,2026-12-18T00:00:00Z,,5,,{},,\n"
+        "抖音,C3,鞋,罗盘,2026-12-17T00:00:00Z,2026-12-18T00:00:00Z,,20,,{},,\n",
+        encoding="utf-8")
+    rows = importer.load_snapshot_records(str(csv_path))
+    assert rows[0]["elapsed_hours"] == 24
+    assert rows[0]["cohort_eligible"] is True
+    assert rows[1]["cohort_exclusion"] == "reported_elapsed_conflict"
+    assert rows[2]["cohort_exclusion"] == "negative_elapsed"
+    assert rows[3]["elapsed_hours"] == 24
+    assert rows[0]["recommend_views"] == 0
+    assert rows[3]["recommend_views"] is None
+
+
+def test_douyin_naive_beijing_and_utc_equivalent_72h_deduplicate(tmp_path):
+    records = [
+        {"platform": "抖音", "video_id": "BEIJING-72", "category": "女鞋", "source": "compass",
+         "published_at": "2026-12-15T12:00:00", "snapshot_at": "2026-12-18T12:00:00",
+         "plays": 100, "recommend_views": None},
+        {"platform": "抖音", "video_id": "BEIJING-72", "category": "女鞋", "source": "compass",
+         "published_at": "2026-12-15T04:00:00Z", "snapshot_at": "2026-12-18T04:00:00Z",
+         "plays": 100, "recommend_views": 0},
+    ]
+    path = tmp_path / "equivalent.json"
+    path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    parsed = importer.load_snapshot_records(str(path))
+    assert parsed[0]["timezone_assumption"] == "Asia/Shanghai (UTC+08:00)"
+    assert parsed[0]["snapshot_at_utc"] == parsed[1]["snapshot_at_utc"]
+    assert parsed[0]["elapsed_hours"] == parsed[1]["elapsed_hours"] == 72
+    merged = importer.merge_snapshot_history(str(tmp_path / "history.json"), parsed)
+    assert len(merged) == 1
+    payload = {"videos": [{"video_id": "BEIJING-72", "category": "女鞋",
+                            "snapshot_observations": merged}]}
+    review = diagnose_account_performance(payload)["metrics"]["observation_review"]
+    group = review["follow_up"]["72"][0]
+    assert group["distinct_works"] == 1
+    assert group["recommend_known_works"] == 1
+    assert group["recommend_views"] == 0
+    assert group["recommend_denominator_plays"] == 100
+    assert group["recommend_play_share"] == 0
+
+
 def test_extract_sku_only_when_explicit_in_title():
     """仅标题中显式出现的规范 SKU 才提取，不编造。"""
     assert importer.extract_sku("CONCISETXM【唐小木】雪地靴 B0807") == "B0807"
