@@ -105,7 +105,11 @@ def validate_local_media_template(video_path: Path, spec_path: str = "", plan_pa
     low, high = template["duration_range"]
     if not low <= duration <= high:
         raise ValueError(f"实测媒体时长 {duration:.3f}s 超出模板 {template_id} 范围 {low:g}~{high:g}s")
-    return {"editorial_template": template_id, "duration_sec": duration}
+    result = {"editorial_template": template_id, "duration_sec": duration}
+    if template_id == "decision_28_40":
+        from src.core.editorial_templates import verify_copy_file
+        result["publish_copy"] = verify_copy_file(spec, plan, video_path.with_name("copywriting.md"))
+    return result
 
 # 女装带货短视频次日三档错峰黄金发布时间（Asia/Shanghai 北京时间）
 # 避开 12:00 / 18:00 / 20:00 整点扎堆发片潮，提前 15-25 分钟完成审核与冷启动：
@@ -3745,7 +3749,7 @@ class DouyinScheduledPublisher:
         verified_product_title = str(product_title or "").strip()
         if not isinstance(video, str) or not video.strip():
             raise ValueError("发布前必须提供非空视频路径")
-        validate_local_media_template(Path(video), spec_path, plan_path)
+        checked_media = validate_local_media_template(Path(video), spec_path, plan_path)
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})
@@ -3793,7 +3797,7 @@ class DouyinScheduledPublisher:
             if video and cover:
                 t_step = time.monotonic()
                 batch_id, remote_video, remote_cover = self.push_and_scan_media(
-                    Path(video), Path(cover), tag=tag
+                    Path(video), Path(cover), tag=tag, **({"spec_path": spec_path, "plan_path": plan_path} if spec_path or plan_path else {})
                 )
                 step_timings_ms["push_media"] = int((time.monotonic() - t_step) * 1000)
                 record("MEDIA_PUSHED", batch_id=batch_id, remote_video=remote_video, remote_cover=remote_cover)
@@ -4011,7 +4015,7 @@ class DouyinScheduledPublisher:
                     returned_to_publish_page=returned_to_publish,
                 )
 
-            if hashtag_count > 0:
+            if hashtag_count > 0 and not checked_media.get("publish_copy"):
                 cur_xml = self.dump_xml("_assist_before_hashtags.xml")
                 if detect_douyin_publish_screen(cur_xml) == "PUBLISH_PAGE":
                     t_step = time.monotonic()
@@ -4025,6 +4029,10 @@ class DouyinScheduledPublisher:
                 min_hashtags=hashtag_count,
                 product_hint=verified_product_title,
             )
+            if checked_media.get("publish_copy"):
+                from src.core.editorial_templates import screen_matches_copy
+                if not screen_matches_copy(checked_media["publish_copy"], copy_report):
+                    return fail_closed("COPY_VERIFY_FAILED", "发布页面与签署文案不一致或无法读取", batch_id=batch_id)
             step_timings_ms["verify_copy"] = int((time.monotonic() - t_step) * 1000)
             target_pub_time = schedule_time or ("11:45" if publish_mode in ("today", "tomorrow") else "")
             norm_topics = (copy_report.get("normalized") or {}).get("topics") or extract_topics(
@@ -4366,8 +4374,18 @@ def _dispatch_device_action(pub: DouyinScheduledPublisher, args: argparse.Namesp
 
     if args.action == "verify-copy":
         # V4.2 P1-B：显式透传已核实商品标题；缺失时话题兜底只补中性词
+        expected = None
+        if args.spec_path or args.plan_path:
+            if not (args.video and args.spec_path and args.plan_path):
+                raise ValueError("终审文案需要视频、规格与计划文件")
+            expected = validate_local_media_template(Path(args.video), args.spec_path, args.plan_path).get("publish_copy")
         report = pub.verify_publish_copy_on_screen(
             min_hashtags=args.min_hashtags, product_hint=args.product_title)
+        if expected:
+            from src.core.editorial_templates import screen_matches_copy
+            if not screen_matches_copy(expected, report):
+                report["passed"] = False
+                report.setdefault("problems", []).append("页面与签署文案不一致或无法读取")
         print(
             json.dumps(
                 {"status": "OK" if report.get("passed") else "FAILED", **report},

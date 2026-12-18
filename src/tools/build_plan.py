@@ -1225,7 +1225,7 @@ def build_plan(
     from src.core.editorial_templates import resolve_template
     template_id, template = resolve_template(spec_data)
     dur_min, dur_max = map(float, template["duration_range"])
-    default_range = "15-25" if template_id == "b0807_original_segmented_15_25" else "45-55"
+    default_range = "28-40" if template_id == "decision_28_40" else "15-25" if template_id == "b0807_original_segmented_15_25" else "45-55"
     spec_range = (spec_data.get("options", {}) or {}).get("duration_range", default_range)
     try:
         s_min, s_max = [float(x) for x in str(spec_range).split("-")]

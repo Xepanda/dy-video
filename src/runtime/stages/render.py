@@ -321,6 +321,9 @@ def stage_render(run_arg: str) -> Dict[str, Any]:
     for i, clip in enumerate(plan.get("clips", []), 1):
         md_content += f"{i}. [{clip.get('st', clip.get('start', 0)):.1f}s ~ {clip.get('end', 0):.1f}s] {clip.get('text', '')}\n"
 
+    if plan.get("editorial_template") == "decision_28_40":
+        from src.core.editorial_templates import frozen_copy
+        md_content = frozen_copy(spec, plan) + "\n"
     with open(copywriting_path, "w", encoding="utf-8") as f:
         f.write(md_content)
 
