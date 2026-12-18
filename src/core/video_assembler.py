@@ -273,6 +273,7 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
                            timeline: Dict[str, Any] = None,
                            clip_ids: List[str] = None,
                            micro_afade_sec: float = 0.0,
+                           sync_short: bool = False,
                            ) -> Tuple[List[str], str, str]:
     """构建切片间的转场/拼接滤镜链，返回 (滤镜片段, 视频末标签, 音频末标签)。
 
@@ -341,6 +342,8 @@ def build_transition_chain(n_clips: int, trans_on: bool, trans_d: float,
                 dur = float(clip_info["end"]) - float(clip_info["start"])
             fade_d = min(micro_afade_sec, round(dur / 2.0, 3)) if dur > 0.0 else micro_afade_sec
             fades = [f"afade=t=in:st=0:d={fade_d:.3f}"]
+            if sync_short and dur > 0.0:
+                fades.insert(0, f"atrim=end_sample={round(dur * FPS) * 48000 // FPS}")
             if dur > 0.0:
                 st_out = max(0.0, round(dur - fade_d, 3))
                 fades.append(f"afade=t=out:st={st_out:.3f}:d={fade_d:.3f}")
@@ -849,7 +852,7 @@ class VideoAssembler:
             return {}
 
     def _extract_clip(self, c: Dict[str, Any], src: str,
-                      out_clip: str, playback_speed: float = 1.0) -> None:
+                      out_clip: str, playback_speed: float = 1.0, *, sync_short: bool = False) -> None:
         """抽取单个分镜：主滤镜链 + 放大镜 + 违规消音 + 违规打码 + 可选倍速。
 
         简单路径（无放大镜/打码）：-vf 主链 + -af 消音/倍速链（原速时与旧行为完全一致）。
@@ -886,12 +889,18 @@ class VideoAssembler:
             vf = build_clip_filter(
                 c, self.constraints.get("zoom_effect", {}) or {}, playback_speed=speed
             )
+            if sync_short:
+                frames = round(out_dur * FPS)
+                vf = vf.replace(f"fps={FPS}", f"fps={FPS}:start_time=0", 1)
+                vf += f",tpad=stop_mode=clone:stop_duration=0.1,trim=end_frame={frames},setpts=N/({FPS}*TB)"
+                af_chain.insert(0, "aresample=48000:async=1:first_pts=0")
+                af_chain.extend(["apad", f"atrim=end_sample={frames * 48000 // FPS}"])
             self._run_cmd([
                 "ffmpeg", "-y",
                 "-ss", f"{c['st']:.3f}",
                 "-t", f"{dur:.3f}",
                 "-i", src,
-                "-avoid_negative_ts", "make_zero",
+                *([] if sync_short else ["-avoid_negative_ts", "make_zero"]),
                 "-vf", vf,
                 "-af", ",".join(af_chain),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
@@ -1112,7 +1121,8 @@ class VideoAssembler:
                     except OSError:
                         pass
             else:
-                self._extract_clip(c, src, out_clip, playback_speed=clip_speed)
+                sync_short = plan.get("editorial_template") in ("b0807_original_segmented_15_25", "decision_28_40")
+                self._extract_clip(c, src, out_clip, playback_speed=clip_speed, sync_short=sync_short)
 
                 if c.get("effect") == "hflip":
                     self._apply_mirror_occlusion(c, out_clip)
@@ -1210,7 +1220,7 @@ class VideoAssembler:
         fade_c = self.constraints.get("fade_effect", {}) or {}
         fade_in = float(fade_c.get("fade_in_sec", 0.3) or 0.0) if fade_c.get("enabled", True) else 0.0
         fade_out = float(fade_c.get("fade_out_sec", 0.3) or 0.0) if fade_c.get("enabled", True) else 0.0
-        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+        if plan.get("editorial_template") in ("b0807_original_segmented_15_25", "decision_28_40"):
             fade_out = 0.0
 
         # —— 统一开关：成片形态（2026-11-01）——
@@ -1228,13 +1238,13 @@ class VideoAssembler:
 
         n_clips = len(plan["clips"])
         timeline, sub_events = self.render_clips(plan, transition_sec=trans_d)
-        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+        if plan.get("editorial_template") in ("b0807_original_segmented_15_25", "decision_28_40"):
             from src.core.editorial_templates import build_segment_prompts
-            prompt_duration = float(plan.get("total_expected_duration", 0)) / max(1.0, float(plan.get("playback_speed", 1.0) or 1.0))
+            prompt_duration = float(plan.get("total_expected_duration", 0))
             prompt_events = build_segment_prompts(
                 plan["editorial_template"], plan.get("opening_question"),
                 plan.get("segment_observations"), prompt_duration)
-            sub_events.extend({"t_start": e["start"], "t_end": e["end"], "text": e["text"]}
+            sub_events.extend({"t_start": e["start"], "t_end": e["end"], "text": e["text"], "guide": plan["editorial_template"] == "decision_28_40"}
                               for e in prompt_events)
 
         # —— 违规词：字幕删词（2026-10-30 用户要求）——
@@ -1328,7 +1338,7 @@ class VideoAssembler:
         hook_cfg_plan = plan.get("hook_card") if isinstance(plan.get("hook_card"), dict) else {}
         cta_cfg_plan = plan.get("cta") if isinstance(plan.get("cta"), dict) else {}
         hook_enabled = bool(hook_cfg_plan.get("enabled", pkg_cfg.get("hook_card_enabled", True)))
-        if plan.get("editorial_template") == "b0807_original_segmented_15_25":
+        if plan.get("editorial_template") in ("b0807_original_segmented_15_25", "decision_28_40"):
             hook_enabled = False
         cta_enabled = bool(cta_cfg_plan.get("enabled", pkg_cfg.get("cta_enabled", True)))
 
@@ -1477,7 +1487,8 @@ class VideoAssembler:
         _chain, cur_v, cur_a = build_transition_chain(
             n_clips, trans_on and n_clips >= 2, trans_d, audio_xfade,
             timeline=timeline, clip_ids=_ids,
-            micro_afade_sec=micro_afade_sec)
+            micro_afade_sec=micro_afade_sec,
+            sync_short=plan.get("editorial_template") in ("b0807_original_segmented_15_25", "decision_28_40"))
         fc += _chain
         if trans_on and n_clips >= 2:
             print(f"[ASSEMBLER] 转场链: {n_clips} 切片 xfade/acrossfade "

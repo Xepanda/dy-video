@@ -86,6 +86,9 @@ def stage_qc(run_arg: str) -> Dict[str, Any]:
     with open(spec_path, "r", encoding="utf-8") as f:
         spec = json.load(f)
 
+    from src.core.editorial_templates import check_decision
+    check_decision(spec, plan, render_manifest)
+
     profile_path = os.path.join(work_dir, "product_profile.json")
     with open(profile_path, "r", encoding="utf-8") as f:
         product_profile = json.load(f)

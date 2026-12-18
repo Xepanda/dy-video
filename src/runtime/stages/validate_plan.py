@@ -656,7 +656,9 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
             violations.append(f"playback_speed 非法取值: {proposal['playback_speed']!r}")
     playback_speed = resolve_playback_speed(proposal, spec, constraints)
 
-    dur_range_str = str(spec.get("options", {}).get("duration_range", "45-65"))
+    from src.core.editorial_templates import resolve_template
+    bounds = resolve_template(spec)[1]["duration_range"]
+    dur_range_str = str(spec.get("options", {}).get("duration_range", f"{bounds[0]}-{bounds[1]}"))
     try:
         min_s, max_s = [float(x.strip()) for x in dur_range_str.split("-")]
     except Exception:
@@ -740,6 +742,20 @@ def stage_validate_plan(run_arg: str, proposal_path: str) -> Dict[str, Any]:
         spec_data=spec,
         constraints=constraints,
     )
+
+    from src.core.editorial_templates import resolve_template, build_segment_prompts
+    _template_id, _template = resolve_template(spec)
+    compiled_plan["editorial_template"] = _template_id
+    if _template_id in ("b0807_original_segmented_15_25", "decision_28_40"):
+        _options = (spec or {}).get("options") or {}
+        compiled_plan["opening_question"] = _options.get("opening_question", "")
+        compiled_plan["segment_observations"] = _options.get("segment_observations", [])
+        build_segment_prompts(
+            _template_id,
+            compiled_plan["opening_question"],
+            compiled_plan["segment_observations"],
+            compiled_plan.get("total_expected_duration", 0),
+        )
 
     # 5.5 V3.9 门禁左移：在进入 FFmpeg 渲染前即校验「面料占比 ≤25%」（与 qc_auditor 严格同口径）与「哑铃节奏/收束」
     compiled_clips_pre = compiled_plan.get("clips") or []

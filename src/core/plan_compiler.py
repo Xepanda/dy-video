@@ -125,6 +125,9 @@ def resolve_playback_speed(
             feats = opts.get("features") or {}
             if isinstance(feats, dict) and feats.get("speech_rate") is not None:
                 cand_val = feats.get("speech_rate")
+    if cand_val is None and isinstance(spec_data, dict):
+        from src.core.editorial_templates import resolve_template
+        cand_val = resolve_template(spec_data)[1].get("playback_speed")
     if cand_val is None and isinstance(constraints, dict):
         v_cfg = constraints.get("video") or {}
         if v_cfg.get("playback_speed") is not None:

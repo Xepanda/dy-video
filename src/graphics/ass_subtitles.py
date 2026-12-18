@@ -110,6 +110,8 @@ def generate_ass_subtitles(
         colored_text = highlight_keywords_in_text(
             ev["text"], keywords or [], max_highlights=max_hl
         )
+        if ev.get("guide"):
+            colored_text = r"{\an8\pos(540,156)\fs68\bord5\shad2\fad(60,120)}" + colored_text
         dialogues.append(
             f"Dialogue: 0,{t_start},{t_end},DouyinSubtitle,,0,0,0,,{colored_text}"
         )

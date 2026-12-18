@@ -3793,7 +3793,7 @@ class DouyinScheduledPublisher:
             if video and cover:
                 t_step = time.monotonic()
                 batch_id, remote_video, remote_cover = self.push_and_scan_media(
-                    Path(video), Path(cover), tag=tag
+                    Path(video), Path(cover), tag=tag, **({"spec_path": spec_path, "plan_path": plan_path} if spec_path or plan_path else {})
                 )
                 step_timings_ms["push_media"] = int((time.monotonic() - t_step) * 1000)
                 record("MEDIA_PUSHED", batch_id=batch_id, remote_video=remote_video, remote_cover=remote_cover)
