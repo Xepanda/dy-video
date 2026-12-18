@@ -352,6 +352,7 @@ def score_jiuyifang_candidates(candidates: List[Dict[str, Any]],
         high_refund_set = {str(s).strip().upper() for s in (guidance.get("high_refund_skus") or []) if str(s).strip()}
         if sku and sku.upper() in high_refund_set:
             block_reasons.append(f"SKU {sku} 高退款，拦截")
+        block_reasons.extend(cand.get("eligibility_evidence_reasons") or [])
 
         recommend = (not block_reasons) and total >= 60.0
 
@@ -377,6 +378,9 @@ def score_jiuyifang_candidates(candidates: List[Dict[str, Any]],
             "authorized_material": cand.get("authorized_material") if isinstance(cand.get("authorized_material"), bool) else None,
             "stock_evidence_ref": str(cand.get("stock_evidence_ref") or ""),
             "authorization_evidence_ref": str(cand.get("authorization_evidence_ref") or ""),
+            "reviewer": cand.get("reviewer", ""),
+            "verified_at": cand.get("verified_at", ""),
+            "eligibility_evidence_reasons": list(cand.get("eligibility_evidence_reasons") or []),
             "block_reasons": block_reasons,
             "reasons": reasons,
         })
@@ -398,7 +402,8 @@ def select_daily_price_pair(scored: List[Dict[str, Any]], target_date: str,
                 and isinstance(x.get("price"), (int, float)) and x.get("price", 0) > 0]
     candidates = [x for x in eligible if norm(x.get("sku") or x.get("sku_id")) not in used]
     if not eligible:
-        return {"pair": [], "gaps": ["low", "high"], "reason": "无合格且可核价库存候选"}
+        reasons = sorted({reason for row in scored for reason in row.get("eligibility_evidence_reasons", [])})
+        return {"pair": [], "gaps": ["low", "high"], "reason": "、".join(reasons) or "无合格且可核价库存候选"}
     prices = sorted({float(x["price"]) for x in eligible})
     if len(prices) < 2:
         return {"pair": [], "gaps": ["low", "high"], "reason": "候选价格同价，无法形成异档"}
@@ -443,6 +448,24 @@ def _load_json(path: str) -> Any:
         return json.load(f)
 
 
+def validate_eligibility_evidence(proof: Any) -> Tuple[bool, List[str]]:
+    reasons = []
+    if not isinstance(proof, dict):
+        return False, ["缺少资格核验证据"]
+    if proof.get("in_stock") is not True:
+        reasons.append("库存未核验为在库")
+    if not isinstance(proof.get("stock_evidence_ref"), str) or not proof["stock_evidence_ref"].strip():
+        reasons.append("缺少有效库存证据引用")
+    if proof.get("authorized_material") is not True:
+        reasons.append("素材授权未核验")
+    if not isinstance(proof.get("authorization_evidence_ref"), str) or not proof["authorization_evidence_ref"].strip():
+        reasons.append("缺少有效授权证据引用")
+    for field, label in (("reviewer", "核验人"), ("verified_at", "核验时间")):
+        if not isinstance(proof.get(field), str) or not proof[field].strip():
+            reasons.append(f"缺少{label}")
+    return not reasons, reasons
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="久一坊专属选品评分器（V4.3）")
     ap.add_argument("--candidates", required=True, help="候选商品 JSON 列表路径")
@@ -458,22 +481,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     candidates = _load_json(args.candidates)
     if isinstance(candidates, dict):
         candidates = candidates.get("candidates") or candidates.get("items") or []
+    records = {}
     if args.eligibility_evidence:
         evidence = _load_json(args.eligibility_evidence)
         records = evidence.get("items", evidence) if isinstance(evidence, dict) else {}
-        by_sku = {"".join(ch for ch in str(k).upper() if ch.isalnum()): v
-                  for k, v in records.items() if isinstance(v, dict)}
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            key = "".join(ch for ch in str(candidate.get("sku") or candidate.get("sku_id") or "").upper() if ch.isalnum())
-            proof = by_sku.get(key, {})
-            candidate["in_stock"] = proof.get("in_stock") is True and bool(proof.get("stock_evidence_ref"))
-            candidate["authorized_material"] = (proof.get("authorized_material") is True
-                and bool(proof.get("authorization_evidence_ref")) and bool(proof.get("reviewer"))
-                and bool(proof.get("verified_at")))
-            candidate["stock_evidence_ref"] = proof.get("stock_evidence_ref") or ""
-            candidate["authorization_evidence_ref"] = proof.get("authorization_evidence_ref") or ""
+    by_sku = {"".join(ch for ch in str(k).upper() if ch.isalnum()): v
+              for k, v in records.items() if isinstance(v, dict)}
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        key = "".join(ch for ch in str(candidate.get("sku") or candidate.get("sku_id") or "").upper() if ch.isalnum())
+        proof = by_sku.get(key, {})
+        eligible, evidence_reasons = validate_eligibility_evidence(proof)
+        candidate["in_stock"] = eligible
+        candidate["authorized_material"] = eligible
+        candidate["stock_evidence_ref"] = proof.get("stock_evidence_ref") if eligible else ""
+        candidate["authorization_evidence_ref"] = proof.get("authorization_evidence_ref") if eligible else ""
+        candidate["reviewer"] = proof.get("reviewer", "") if eligible else ""
+        candidate["verified_at"] = proof.get("verified_at", "") if eligible else ""
+        candidate["eligibility_evidence_reasons"] = evidence_reasons
     guidance = _load_json(args.guidance) if args.guidance else None
 
     ranked = score_jiuyifang_candidates(

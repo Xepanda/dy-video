@@ -2039,9 +2039,12 @@ def plan_daily_quota_allocation(
                 recommended_skus = {"".join(ch for ch in str(x.get("sku") or x.get("sku_id") or "").upper() if ch.isalnum())
                                     for x in pool_payload.get("recommended", []) if isinstance(x, dict)}
                 scored = [x for x in scored_all if isinstance(x, dict)]
+                from src.tools.jiuyifang_product_scorer import validate_eligibility_evidence
                 for x in scored:
                     sku_key = "".join(ch for ch in str(x.get("sku") or x.get("sku_id") or "").upper() if ch.isalnum())
-                    x["recommend"] = bool(x.get("recommend")) and sku_key in recommended_skus
+                    valid, evidence_reasons = validate_eligibility_evidence(x)
+                    x["eligibility_evidence_reasons"] = evidence_reasons
+                    x["recommend"] = bool(x.get("recommend")) and sku_key in recommended_skus and valid
             else:
                 scored = []
             pair_plan = select_daily_price_pair(scored, target_date_iso,
@@ -3740,8 +3743,9 @@ class DouyinScheduledPublisher:
         step_timings_ms: Dict[str, int] = {}
         # 已核实商品标题（供话题兜底取证）；运行中可能被 SKU_MATCHED 补全
         verified_product_title = str(product_title or "").strip()
-        if video:
-            validate_local_media_template(Path(video), spec_path, plan_path)
+        if not isinstance(video, str) or not video.strip():
+            raise ValueError("发布前必须提供非空视频路径")
+        validate_local_media_template(Path(video), spec_path, plan_path)
 
         def record(state: str, **extra: Any) -> None:
             states.append({"state": state, "at": time.strftime("%H:%M:%S"), **extra})

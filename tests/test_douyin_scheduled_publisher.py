@@ -19,6 +19,15 @@ if str(ROOT) not in sys.path:
 from scripts import douyin_scheduled_publisher as dsp
 
 
+def _assist_with_media(pub, **kwargs):
+    with tempfile.TemporaryDirectory() as td:
+        video = Path(td) / "fixture.mp4"
+        video.write_bytes(b"fixture")
+        probe = subprocess.CompletedProcess(["ffprobe"], 0, '{"format":{"duration":"52"}}', "")
+        with mock.patch.object(dsp.subprocess, "run", return_value=probe):
+            return pub.publish_assist(video=str(video), **kwargs)
+
+
 class TestDouyinScheduledPublisher(unittest.TestCase):
     def setUp(self):
         self.tz_bj = dt.timezone(dt.timedelta(hours=8))
@@ -341,7 +350,7 @@ class TestV4FastPhoneControl(unittest.TestCase):
             '<node text="无库存" bounds="[900,600][1050,640]" /></hierarchy>'
         )
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(
+        result = _assist_with_media(pub,
             sku_id="DY26651", publish_mode="immediate", auto_navigate=False, ignore_local_quota=True
         )
         self.assertEqual(result["status"], "NO_IN_STOCK_SKU")
@@ -359,7 +368,7 @@ class TestV4FastPhoneControl(unittest.TestCase):
             '<node text="CONCISETXM【唐小木】大衣 DY26651 尺码M" bounds="[396,841][1058,896]" /></hierarchy>'
         )
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(sku_id="DY26651", auto_navigate=False, ignore_local_quota=True)
+        result = _assist_with_media(pub, sku_id="DY26651", auto_navigate=False, ignore_local_quota=True)
         self.assertEqual(result["status"], "AMBIGUOUS_SKU")
         self.assertEqual(len(result["candidates"]), 2)
 
@@ -373,7 +382,7 @@ class TestV4FastPhoneControl(unittest.TestCase):
 
         pub.check_quota_limit_on_screen = raise_quota
         pub.screencap = lambda name: Path(self.tmp.name) / "assist.png"
-        result = pub.publish_assist(publish_mode="immediate", auto_navigate=False, ignore_local_quota=True)
+        result = _assist_with_media(pub, publish_mode="immediate", auto_navigate=False, ignore_local_quota=True)
         self.assertEqual(result["status"], "QUOTA_EXCEEDED")
         self.assertFalse(result["final_publish_clicked"])
 
@@ -738,7 +747,7 @@ class TestV41NavigationAndPrecheck(unittest.TestCase):
         pub = dsp.DouyinScheduledPublisher("adb", "mock", debug_dir=self.tmp.name, backend="adb")
         pub._backend.close = mock.Mock()
         pub.launch_cloned_douyin = mock.Mock()
-        res = pub.publish_assist(
+        res = _assist_with_media(pub,
             queue_path=str(qpath),
             daily_quota=2,
             publish_mode="immediate",
@@ -1233,7 +1242,7 @@ class TestGrowthPlanEntryNavigation(unittest.TestCase):
             "growth_plan_used": False,
             "steps": [],
         }
-        res = pub2.publish_assist(
+        res = _assist_with_media(pub2,
             publish_mode="immediate",
             entry_mode="growth_plan",
             ignore_local_quota=True,
@@ -1418,7 +1427,7 @@ class TestV432UiSpeedup(unittest.TestCase):
             ]
         )
         pub.dump_xml = lambda name: next(xml_seq)
-        res = pub.publish_assist(
+        res = _assist_with_media(pub,
             sku_id="DY26651", publish_mode="immediate", auto_navigate=False, ignore_local_quota=True
         )
         self.assertTrue(any(s["state"] == "CLIPBOARD_POPUP_DISMISSED" for s in res["states"]))
@@ -1869,7 +1878,7 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
         pub_assist.launch_cloned_douyin = lambda: None
         pub_assist.dump_xml = lambda name: '<hierarchy><node text="请完成安全验证" bounds="[100,200][500,300]" /></hierarchy>'
         pub_assist.screencap = lambda name: Path(self.tmp.name) / name
-        res = pub_assist.publish_assist(ignore_local_quota=True, auto_navigate=True, pause_range=(0.0, 0.0))
+        res = _assist_with_media(pub_assist, ignore_local_quota=True, auto_navigate=True, pause_range=(0.0, 0.0))
         self.assertEqual(res["status"], "HUMAN_VERIFICATION_REQUIRED")
         self.assertFalse(res["final_publish_clicked"])
         self.assertEqual(taps, [])
@@ -1985,7 +1994,7 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
         seq = iter([sku_card_xml, edit_mismatch_xml])
         pub2.dump_xml = lambda name: next(seq)
         pub2.tap = lambda *a, **kw: None
-        pa_res = pub2.publish_assist(
+        pa_res = _assist_with_media(pub2,
             sku_id="YR26331",
             short_title="显瘦羽绒服",
             auto_navigate=False,
@@ -2106,7 +2115,7 @@ class TestDouyinPublisherV434Issue31Fixes(unittest.TestCase):
                 "pinned_comment": "测试置顶评论",
                 "normalized": {"topics": [], "category": ""},
             }
-            res = pub.publish_assist(
+            res = _assist_with_media(pub,
                 short_title="显瘦羽绒服",
                 hashtag_count=0,
                 publish_mode="immediate",

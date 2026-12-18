@@ -69,6 +69,8 @@ class TestV39ReliabilityAndShiftLeft(unittest.TestCase):
                 {"sku": "Y26517", "price": 299.9, "total_score": 75,
                  "recommend": True, "in_stock": True, "authorized_material": True},
             ]
+            for row in eligible:
+                row.update(stock_evidence_ref="stock:" + row["sku"], authorization_evidence_ref="auth:" + row["sku"], reviewer="qa", verified_at="2026-12-18T10:00:00+08:00")
             scored_pool.write_text(json.dumps({"ranked": eligible, "recommended": eligible}),
                                    encoding="utf-8")
 

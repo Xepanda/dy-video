@@ -62,6 +62,18 @@ def test_missing_video_is_rejected_before_any_adb_call(tmp_path, entry):
     pub.adb.assert_not_called()
 
 
+@pytest.mark.parametrize("video", ["", "   "])
+def test_publish_assist_rejects_blank_video_before_any_device_call(video, monkeypatch):
+    pub = object.__new__(dsp.DouyinScheduledPublisher)
+    pub.adb = Mock()
+    gate = Mock()
+    monkeypatch.setattr(dsp, "validate_local_media_template", gate)
+    with pytest.raises(ValueError, match="非空视频路径"):
+        pub.publish_assist(video=video)
+    pub.adb.assert_not_called()
+    gate.assert_not_called()
+
+
 def test_offline_short_video_passes_only_explicit_short_template():
     sample = Path("D:/tmp/txm_b0807/out_no_video_fade.mp4")
     if not sample.is_file():

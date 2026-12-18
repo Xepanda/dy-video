@@ -4,7 +4,7 @@ import sys
 import datetime as dt
 from pathlib import Path
 
-from src.tools.jiuyifang_product_scorer import select_daily_price_pair
+from src.tools.jiuyifang_product_scorer import select_daily_price_pair, validate_eligibility_evidence
 
 
 def _item(sku, price, score=80, recommend=True, in_stock=True):
@@ -50,7 +50,7 @@ def test_real_queue_plan_cli_assigns_pair_and_leaves_unfillable_slots(tmp_path):
     ranked = [{"sku": x["sku_id"], "title": x["title"], "category": x["category"],
                "price": x["price"], "total_score": 90, "recommend": True,
                "cold_start_blocked": False, "block_reasons": [], "in_stock": True,
-               "authorized_material": True} for x in candidates]
+               "authorized_material": True, "stock_evidence_ref": "stock:" + x["sku_id"], "authorization_evidence_ref": "auth:" + x["sku_id"], "reviewer": "reviewer", "verified_at": "2026-12-18T10:00:00+08:00"} for x in candidates]
     pool.write_text(json.dumps({"recommended": ranked, "ranked": ranked}, ensure_ascii=False), encoding="utf-8")
     child_env = dict(__import__("os").environ, PYTHONIOENCODING="utf-8")
     proc = subprocess.run([sys.executable, "scripts/douyin_scheduled_publisher.py", "--action", "queue-plan",
@@ -82,7 +82,7 @@ def _cli_plan(tmp_path, items, quota=2, slots="11:45,20:20", target_date="2026-1
                     for i in items if i.get("sku_id") and i.get("status") not in ("SCHEDULED", "PUBLISHED")]
         ranked = [{"sku": i["sku_id"], "title": i["title"], "category": i["category"], "price": i["price"],
                    "total_score": 90, "recommend": i.get("recommend", True), "cold_start_blocked": i.get("cold_start_blocked", False), "block_reasons": i.get("block_reasons", []),
-                   "in_stock": i["in_stock"], "authorized_material": i["authorized_material"]} for i in eligible]
+                   "in_stock": i["in_stock"], "authorized_material": i["authorized_material"], "stock_evidence_ref": "stock:" + i["sku_id"], "authorization_evidence_ref": "auth:" + i["sku_id"], "reviewer": "reviewer", "verified_at": "2026-12-18T10:00:00+08:00"} for i in eligible]
         pool = tmp_path / "scored_pool.json"
         pool.write_text(json.dumps({"recommended": [x for x in ranked if x["recommend"]], "ranked": ranked}, ensure_ascii=False), encoding="utf-8")
         args = ["--scored-pool", str(pool)]
@@ -185,4 +185,50 @@ def test_scorer_cli_requires_explicit_stock_and_authorization_evidence(tmp_path)
                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True)
     payload = json.loads(output.read_text(encoding="utf-8"))
     assert all(x["in_stock"] is True and x["authorized_material"] is True for x in payload["ranked"])
+    assert len(payload["ranked"]) == 2
+    assert all(validate_eligibility_evidence(row) == (True, []) for row in payload["ranked"])
     assert all(x["authorization_evidence_ref"].startswith("consent:") for x in payload["ranked"])
+
+
+def test_scorer_cli_explains_missing_and_blank_evidence(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    candidates = tmp_path / "candidates.json"
+    evidence = tmp_path / "evidence.json"
+    output = tmp_path / "scored.json"
+    candidates.write_text(json.dumps({"items": [_candidate("BOOL", 139.9), _candidate("BLANK", 199.9)]}), encoding="utf-8")
+    valid = {"in_stock": True, "stock_evidence_ref": "stock:ok", "authorized_material": True,
+             "authorization_evidence_ref": "auth:ok", "reviewer": "R", "verified_at": "2026-12-18"}
+    evidence.write_text(json.dumps({"items": {"BOOL": {"in_stock": True, "authorized_material": True},
+        "BLANK": {**valid, "stock_evidence_ref": "  ", "authorization_evidence_ref": ""}}}), encoding="utf-8")
+    import os
+    subprocess.run([sys.executable, "-m", "src.tools.jiuyifang_product_scorer", "--candidates", str(candidates),
+                    "--eligibility-evidence", str(evidence), "--out", str(output)], cwd=root,
+                   env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True, capture_output=True)
+    rows = {x["sku"]: x for x in json.loads(output.read_text(encoding="utf-8"))["ranked"]}
+    assert not rows["BOOL"]["recommend"]
+    assert "缺少有效库存证据引用" in rows["BOOL"]["block_reasons"]
+    assert "缺少有效授权证据引用" in rows["BOOL"]["block_reasons"]
+    assert not rows["BLANK"]["recommend"]
+    assert rows["BLANK"]["eligibility_evidence_reasons"]
+
+
+def test_real_queue_plan_excludes_bool_only_evidence_and_reports_reason(tmp_path):
+    plan = _cli_plan(tmp_path, [_candidate("LOW", 139.9), _candidate("HIGH", 199.9)])
+    # Re-run queue-plan with evidence stripped from otherwise recommended pool rows.
+    pool_path = tmp_path / "scored_pool.json"
+    payload = json.loads(pool_path.read_text(encoding="utf-8"))
+    for row in payload["ranked"]:
+        row.pop("stock_evidence_ref", None)
+        row.pop("authorization_evidence_ref", None)
+        row.pop("reviewer", None)
+        row.pop("verified_at", None)
+    payload["recommended"] = payload["ranked"]
+    pool_path.write_text(json.dumps(payload), encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run([sys.executable, "scripts/douyin_scheduled_publisher.py", "--action", "queue-plan",
+        "--queue-path", str(tmp_path / "queue.json"), "--scored-pool", str(pool_path), "--daily-quota", "2",
+        "--target-date", "2026-12-19"], cwd=root, capture_output=True, text=True, encoding="utf-8", check=True)
+    result = json.loads(proc.stdout)
+    assert result["new_production_slots"] == []
+    assert "缺少有效库存证据引用" in result["pair_plan"]["reason"]
+    assert result["pair_plan"]["pair"] == []
